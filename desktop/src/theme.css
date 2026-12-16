@@ -1,75 +1,114 @@
 /*
- * ForensicDB Viewer — Glacial Cyan Mist Theme Tokens
+ * ForensicDB Viewer — Sky Glass & Glacial Theme Tokens
  *
  * Design principles:
- * 1. Fresh, airy cyan-tinted light palette as the default theme.
- * 2. Higher-translucency frosted-glass floating surfaces with minimal/no hard borders;
- *    hierarchy relies on tonal elevation, soft ambient shadows, and whitespace.
- * 3. Performance guardrail: backdrop-filter is reserved for chrome/sidebars/modals;
- *    the high-frequency data table scroll area uses a crisp, non-blurred translucent surface.
- * 4. Every visual parameter is tokenized on :root so future theme plugins can override cleanly.
+ * 1. Fresh sky-blue translucent palette designed to pair cleanly with custom wallpapers.
+ * 2. Full-interface opacity coupling: panels, table body, headers, inputs, and chrome all
+ *    derive their alpha from `--panel-opacity` (down to 0.08 for high transparency).
+ * 3. High-contrast deep ocean ink typography with subtle light halo when a background image
+ *    is active, keeping forensic tables and hex dumps crisp at low opacity.
  */
 
 :root {
   /* Core tunable tokens (updated dynamically by theme.ts) */
-  --accent: #06a6bd;
-  --accent-rgb: 6, 166, 189;
-  --panel-opacity: 0.64;
+  --accent: #0ea5e9;
+  --accent-rgb: 14, 165, 233;
+  --panel-opacity: 0.22;
   --radius-panel: 14px;
   --radius-control: 9px;
   --radius-pill: 999px;
   --font-size: 13px;
   --row-py: 7px;
   --layout-gap: 8px;
-  --glass-blur: 16px;
+  --glass-blur: 6px;
+  --bg-image: none;
+  --bg-blur: 1px;
+  --bg-tint-opacity: 0.12;
 
-  /* Atmospheric fresh cyan canvas */
+  /* Atmospheric light sky-blue fallback canvas */
   --canvas-bg:
-    radial-gradient(ellipse 68% 58% at 8% 0%, rgba(103, 232, 249, 0.56) 0%, transparent 64%),
-    radial-gradient(ellipse 58% 52% at 94% 96%, rgba(94, 234, 212, 0.46) 0%, transparent 64%),
-    radial-gradient(ellipse 46% 42% at 52% 48%, rgba(165, 243, 252, 0.34) 0%, transparent 70%),
-    linear-gradient(148deg, #d7f4f7 0%, #eafbfc 48%, #d4f1f5 100%);
+    radial-gradient(ellipse 70% 58% at 12% 0%, rgba(125, 211, 252, 0.62) 0%, transparent 64%),
+    radial-gradient(ellipse 60% 52% at 92% 94%, rgba(147, 197, 253, 0.52) 0%, transparent 66%),
+    radial-gradient(ellipse 48% 42% at 50% 45%, rgba(224, 242, 254, 0.45) 0%, transparent 72%),
+    linear-gradient(150deg, #dbeffe 0%, #eef8ff 48%, #d4ecfe 100%);
 
-  /* Translucent & elevated surfaces (borderless hierarchy, more cyan + transparent) */
-  --surface-glass: rgba(246, 254, 255, var(--panel-opacity));
-  --surface-glass-strong: rgba(248, 254, 255, 0.84);
-  --surface-table: rgba(248, 254, 255, 0.72);
-  --surface-subtle: rgba(165, 243, 252, 0.36);
-  --surface-hover: rgba(var(--accent-rgb), 0.11);
-  --surface-active: rgba(var(--accent-rgb), 0.17);
-  --surface-input: rgba(224, 249, 252, 0.66);
-  --surface-header: rgba(232, 251, 253, 0.82);
+  /* Translucent sky-blue surfaces coupled to --panel-opacity */
+  --surface-glass: rgba(232, 246, 255, var(--panel-opacity));
+  --surface-glass-strong: rgba(238, 249, 255, min(0.88, calc(var(--panel-opacity) + 0.46)));
+  --surface-table: rgba(236, 248, 255, calc(var(--panel-opacity) * 0.92));
+  --surface-subtle: rgba(186, 230, 253, min(0.55, calc(var(--panel-opacity) + 0.12)));
+  --surface-hover: rgba(var(--accent-rgb), 0.16);
+  --surface-active: rgba(var(--accent-rgb), 0.24);
+  --surface-input: rgba(236, 249, 255, min(0.76, calc(var(--panel-opacity) + 0.16)));
+  --surface-header: rgba(220, 243, 255, min(0.82, calc(var(--panel-opacity) + 0.16)));
 
-  /* Ultra-subtle hairlines & diffused shadows (no heavy borders) */
-  --hairline: rgba(8, 145, 178, 0.08);
-  --hairline-strong: rgba(8, 145, 178, 0.14);
+  /* Subtle ice-blue hairlines & diffused shadows */
+  --hairline: rgba(14, 116, 180, 0.14);
+  --hairline-strong: rgba(14, 116, 180, 0.22);
   --shadow-panel:
-    0 6px 24px rgba(8, 145, 178, 0.08),
-    0 1px 3px rgba(8, 145, 178, 0.04),
-    inset 0 1px 0 rgba(255, 255, 255, 0.82);
+    0 6px 24px rgba(12, 74, 110, 0.10),
+    0 1px 3px rgba(12, 74, 110, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.68);
   --shadow-float:
-    0 16px 42px rgba(8, 145, 178, 0.15),
-    0 2px 10px rgba(8, 145, 178, 0.06),
-    inset 0 1px 0 rgba(255, 255, 255, 0.88);
-  --ring-focus: 0 0 0 2.5px rgba(var(--accent-rgb), 0.26);
+    0 16px 42px rgba(12, 74, 110, 0.18),
+    0 2px 10px rgba(12, 74, 110, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  --ring-focus: 0 0 0 2.5px rgba(var(--accent-rgb), 0.30);
 
-  /* Typography colors */
-  --text-primary: #0c2b35;
-  --text-secondary: #396573;
-  --text-muted: #69919e;
+  /* High-contrast ocean-ink typography */
+  --text-primary: #07243b;
+  --text-secondary: #154566;
+  --text-muted: #2d6285;
 
-  /* Restrained forensic data-type & status colors */
-  --type-int: #02739e;
+  /* Forensic data-type & status colors */
+  --type-int: #0369a1;
   --type-blob: #6d28d9;
-  --type-null: #8aa7b3;
-  --status-ok: #0a8f6a;
-  --status-ok-bg: rgba(10, 143, 106, 0.12);
+  --type-null: #477494;
+  --status-ok: #047857;
+  --status-ok-bg: rgba(16, 185, 129, 0.18);
   --status-warn: #b45309;
-  --status-warn-bg: rgba(245, 158, 11, 0.14);
-  --status-danger: #c83232;
-  --status-danger-bg: rgba(220, 38, 38, 0.11);
+  --status-warn-bg: rgba(245, 158, 11, 0.20);
+  --status-danger: #b91c1c;
+  --status-danger-bg: rgba(239, 68, 68, 0.18);
 
   /* Typography families */
   --sans: 'Segoe UI Variable', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
   --mono: 'Cascadia Code', 'JetBrains Mono', Consolas, 'SFMono-Regular', monospace;
+}
+
+/* Full-bleed custom wallpaper layer & sky-blue veil */
+html[data-has-bg='true'] body {
+  background: transparent;
+}
+
+html[data-has-bg='true'] body::before {
+  content: '';
+  position: fixed;
+  inset: -24px;
+  z-index: -2;
+  background-image: var(--bg-image);
+  background-size: cover;
+  background-position: center center;
+  background-repeat: no-repeat;
+  filter: blur(var(--bg-blur));
+  transform: scale(1.03);
+  pointer-events: none;
+}
+
+html[data-has-bg='true'] body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(
+    150deg,
+    rgba(186, 230, 253, var(--bg-tint-opacity)) 0%,
+    rgba(224, 242, 254, calc(var(--bg-tint-opacity) * 0.85)) 50%,
+    rgba(147, 197, 253, var(--bg-tint-opacity)) 100%
+  );
+  pointer-events: none;
+}
+
+html[data-has-bg='true'] .app-shell {
+  text-shadow: 0 1px 2px rgba(240, 250, 255, 0.82);
 }

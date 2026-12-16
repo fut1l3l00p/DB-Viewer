@@ -42,32 +42,45 @@
 
 ---
 
-## v0.4.0：高频取证格式插件扩展、深度反序列化与通用时间线视图
+## v0.4.0：深度反序列化与通用时间线视图（纯 Rust / TS 稳步落地）
 
-目标：补齐取证实战中最高频的缺失格式与可视化时间线承载层。
+目标：聚焦无外部编译/样本瓶颈的高收益核心能力。
 
-1. **高价值独立进程格式插件（许可证/重依赖隔离）**
-   - **Windows ESE / Jet Blue 插件（`libesedb`，LGPL 隔离）**：支持 `WebCacheV01.dat`、`Windows.edb`、`SRUDB.dat` 等常见 Windows 取证库。
-   - **Berkeley DB 插件（AGPL 隔离）**：支持 Linux/老旧应用 `.db` 文件。
-   - **国产/主流通信 App 深度插件**：Android 微信（通过 `host.sqlite.query` + SQLCipher 参数）、QQ / NTQQ（去头 + 密钥推导 + 语义时间线）、WhatsApp `.crypt14/15` 解密辅助插件。
-2. **结构化反序列化能力升级**
-   - `format-protobuf` 支持导入 `.proto` / `FileDescriptorSet` 描述符，还原真实字段名与枚举值。
-   - 扩展 BLOB 递归解码链：新增 `zstd`、`lz4`、`msgpack`、`cbor`、`NSKeyedArchiver` 展开（覆盖 Apple `NoteStore.sqlite`、Chromium/Electron 缓存等常见载荷）。
-3. **桌面端通用时间线可视化容器**
+1. **桌面端通用时间线可视化容器**
    - 统一承接所有 `app_timeline` 插件输出的标准事件流。
    - 提供时间分布热力图、按日/按来源库/按类别下钻筛选，以及点击事件直接回跳原表记录与 Hex 字节偏移。
+2. **结构化反序列化能力升级**
+   - `format-protobuf` 支持导入 `.proto` / `FileDescriptorSet` 描述符（纯 Rust `prost-reflect`），还原真实字段名与枚举值。
+   - 扩展 BLOB 递归解码链：新增 `zstd`、`lz4`、`msgpack`、`cbor`、`NSKeyedArchiver` 展开（覆盖 Apple `NoteStore.sqlite`、Chromium/Electron 缓存等常见载荷）。
 
 ---
 
-## v0.5.0：零复制只读 VFS、真实样本基准与 AI Agent 生态
+## v0.5.0：本地只读 MCP Server 与插件运行时体验
 
-目标：攻克超大数据库性能瓶颈，建立可量化回归基准与 Agent 生态接口。
+目标：打通 AI Agent 生态接口与插件开箱体验。
 
-1. **自定义只读 SQLite VFS（超大库零复制 WAL 回放）**
-   - 面向数 GB 级 SQLite 数据库，探索基于底层 `EvidenceFile` 只读流实现自定义只读 SQLite VFS，在不复制临时工作副本、不触发原件写入的前提下完成主库 + WAL 联合查询。
-2. **真实样本回归基准集与恢复精度打磨**
-   - 建立覆盖损坏 B-Tree、大体积 WAL、overflow page、碎片化 freeblock、VACUUM 残留及千万级行的自动化回归基准，量化删除恢复召回率与查询延迟。
-3. **插件分发与运行时体验优化**
-   - 增加插件清单签名/完整性校验、本机 Python/外部运行时环境检测与一键依赖引导。
-4. **本地只读 MCP Server 封装**
-   - 基于稳定的 `core-app` / `fdbv --json` 契约提供轻量只读 MCP Server，支持 AI Agent 在取证与 CTF 场景下直接调用格式探测、只读 SQL、偏移反查、BLOB 解码与删除记录提取。
+1. **本地只读 MCP Server 封装**
+   - 基于稳定的 `core-app` / `fdbv session` 契约提供轻量只读 MCP Server，支持 AI Agent 在取证与 CTF 场景下直接调用格式探测、只读 SQL、偏移反查、BLOB 解码与删除记录提取。
+2. **插件分发与运行时体验优化**
+   - 增加插件清单签名/完整性校验、本机 Python/外部运行时环境检测与依赖引导。
+
+---
+
+## v0.5.2（样本驱动迭代）：真实样本插件与回归基准集
+
+> 说明：以下项依赖真实取证样本进行逆向与准确率验证，按样本获取节奏独立推进，不阻塞 `v0.4.0` / `v0.5.0`。
+
+1. **国产/主流通信 App 深度插件**：Android 微信（通过 `host.sqlite.query` + SQLCipher 参数）、QQ / NTQQ（去头 + 密钥推导 + 语义时间线）、WhatsApp `.crypt14/15` 解密辅助插件。
+2. **真实样本回归基准集**：建立覆盖损坏 B-Tree、大体积 WAL、overflow page、碎片化 freeblock、VACUUM 残留及千万级行的自动化回归基准，量化删除恢复召回率与查询延迟。
+
+---
+
+## v0.5.5（v0.5 之后再评估）：重型底层与分仓 C 扩展
+
+> 说明：以下两项涉及外部 C 库 Windows 交叉编译/独立分仓分发或 C FFI 底层 VFS 调试，留待 `v0.5.0` 完成后按实际使用频率决定是否投入。
+
+1. **独立分仓 C 扩展格式插件（许可证隔离）**
+   - **Windows ESE / Jet Blue 插件（`libesedb`，LGPL 隔离）**：支持 `WebCacheV01.dat`、`Windows.edb`、`SRUDB.dat`。
+   - **Berkeley DB 插件（AGPL 隔离）**：支持 Linux/老旧应用 `.db` 文件。
+2. **自定义只读 SQLite VFS（超大库零复制 WAL 回放）**
+   - 面向数 GB 级 SQLite 数据库，探索通过 C FFI 实现只读 `sqlite3_vfs` + 只读内存 WAL-index 模拟，在不复制临时工作副本、不写入原件目录的前提下完成主库 + WAL 联合查询。

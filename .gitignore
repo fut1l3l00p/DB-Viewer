@@ -10,6 +10,7 @@ dist-ssr/
 *.tsbuildinfo
 desktop/release/
 desktop/native/*.node
+desktop/public/local-bg.*
 **/__pycache__/
 *.pyc
 *.pyo
