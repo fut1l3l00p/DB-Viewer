@@ -19,6 +19,11 @@ import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 
+def quote_ident(name: str) -> str:
+    """Safely quote a SQLite identifier by doubling embedded double quotes."""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
 def read_message() -> Optional[Dict[str, Any]]:
     headers: Dict[str, str] = {}
     while True:

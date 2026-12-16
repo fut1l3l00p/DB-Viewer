@@ -8,7 +8,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_sdk"))
-from fdbv_host import HostClient, read_message, write_message
+from fdbv_host import HostClient, quote_ident, read_message, write_message
 
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
 
@@ -126,14 +126,15 @@ def extract_wechat(target_path: str, limit: int, host: HostClient) -> dict:
             for tbl in tables:
                 md5_hash = tbl.split("_", 1)[1] if "_" in tbl else tbl
                 peer = contacts.get(md5_hash, f"chat:{md5_hash[:10]}")
-                cols = [r[1] for r in host.sqlite_query(db_path, f'PRAGMA table_info("{tbl}")', limit=200)]
+                qtbl = quote_ident(tbl)
+                cols = [r[1] for r in host.sqlite_query(db_path, f"PRAGMA table_info({qtbl})", limit=200)]
                 if "CreateTime" not in cols or "Message" not in cols:
                     continue
                 des_col = "Des" if "Des" in cols else "0"
                 type_col = "Type" if "Type" in cols else "0"
                 rows = host.sqlite_query(
                     db_path,
-                    f'SELECT CreateTime, {des_col}, Message, {type_col} FROM "{tbl}" ORDER BY CreateTime DESC LIMIT 500',
+                    f"SELECT CreateTime, {des_col}, Message, {type_col} FROM {qtbl} ORDER BY CreateTime DESC LIMIT 500",
                     limit=500,
                 )
                 for ts, des, msg, mtype in rows:

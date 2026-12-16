@@ -46,7 +46,19 @@ pub fn is_plist_header(header: &[u8]) -> bool {
 }
 
 /// Parse an XML or binary plist file into a [`TreeNode`] tree.
+const MAX_PLIST_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 pub fn parse_plist_file(path: &Path) -> Result<TreeNode, ServiceError> {
+    let meta = std::fs::metadata(path).map_err(|error| {
+        ServiceError::Io(format!("failed to stat plist {}: {error}", path.display()))
+    })?;
+    if meta.len() > MAX_PLIST_FILE_BYTES {
+        return Err(ServiceError::InvalidArgument(format!(
+            "plist 文件大小 ({} B) 超过 {} MiB 解析上限，请使用 Hex 视图查看",
+            meta.len(),
+            MAX_PLIST_FILE_BYTES / (1024 * 1024)
+        )));
+    }
     let bytes = std::fs::read(path).map_err(|error| {
         ServiceError::Io(format!("failed to read plist {}: {error}", path.display()))
     })?;

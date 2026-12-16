@@ -6,7 +6,7 @@
 
 ---
 
-## 当前状态（v0.3.0 — MMKV AES-CFB 解密、哈希链审计、全功能 CLI/JSONL 会话与 CI/CD 已落地）
+## 当前状态（v0.3.1 — 安全加固、证据生命周期、并发响应与发布闭环）
 
 - **分层只读与异步 SHA-256 导出门禁**：默认只读句柄 / `memmap2` 流式读取，SQLite「主库 + WAL」视图使用受控工作副本保护原件零写入；后台异步计算 SHA-256 并在校验完成前门禁导出；关键操作记录至 `sessions.jsonl`。
 - **3 阶段格式探测管线（不依赖扩展名）**：魔数匹配 → 头部校验 → 启发式与高熵加密检测（疑似 SQLCipher / 加密 MMKV / 加密 Realm 明确提示），附带中文格式元信息。
@@ -43,7 +43,7 @@
 - `core/crates/napi-bridge/`：`napi-rs` 原生 Node/Electron 异步扩展（`.node`）
 - `desktop/`：Electron 35 主进程、Preload 安全桥、React + TypeScript + Vite 前端与 Windows 打包配置
 - `plugins/`：首批 6 个独立进程取证插件与开发模板
-- `docs/`：[项目企划与架构设计 v3.0](docs/plan-v3.0.md)、[版本演进路线图 (v0.2.1–v0.5.0)](docs/roadmap.md)、[DSL 语法规范](docs/dsl-spec.md)
+- `docs/`：[DSL 语法规范](docs/dsl-spec.md)
 
 ---
 

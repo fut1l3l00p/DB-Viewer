@@ -234,7 +234,7 @@ where
         .unwrap_or(rows.len());
     let exported_rows = &rows[..row_limit];
 
-    let (bytes, meta_path): (Vec<u8>, Option<PathBuf>) = match format {
+    let (bytes, meta_path): (Vec<u8>, Option<(PathBuf, Vec<u8>)>) = match format {
         ExportFormat::Csv => {
             let mut csv = String::from('\u{FEFF}');
             let mut header: Vec<String> = Vec::new();
@@ -268,8 +268,7 @@ where
             let meta_path = PathBuf::from(meta_os);
             let mut meta_bytes = serde_json::to_vec_pretty(provenance)?;
             meta_bytes.push(b'\n');
-            fs::write(&meta_path, &meta_bytes)?;
-            (csv.into_bytes(), Some(meta_path))
+            (csv.into_bytes(), Some((meta_path, meta_bytes)))
         }
         ExportFormat::JsonLines => {
             let mut out = String::new();
@@ -299,7 +298,13 @@ where
         }
     };
 
-    fs::write(output_path, &bytes)?;
+    atomic_write_bytes(output_path, &bytes)?;
+    let meta_out = if let Some((meta_path, meta_bytes)) = meta_path {
+        atomic_write_bytes(&meta_path, &meta_bytes)?;
+        Some(meta_path.to_string_lossy().to_string())
+    } else {
+        None
+    };
     let bytes_written = bytes.len() as u64;
 
     Ok(ExportResult {
@@ -308,8 +313,58 @@ where
         row_count: exported_rows.len() as u64,
         bytes_written,
         sha256: None,
-        meta_path: meta_path.map(|path| path.to_string_lossy().to_string()),
+        meta_path: meta_out,
     })
+}
+
+fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.fdbv-tmp-{}-{nanos}",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        std::io::Write::write_all(&mut f, bytes)?;
+        let _ = f.sync_all();
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ServiceError::Io(format!(
+            "failed to write temporary export file {}: {err}",
+            tmp_path.display()
+        )));
+    }
+
+    if let Err(first_err) = fs::rename(&tmp_path, target) {
+        // On Windows, `rename` fails if destination already exists; retry after removing target.
+        if target.exists() && fs::remove_file(target).is_ok() {
+            if let Err(second_err) = fs::rename(&tmp_path, target) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(ServiceError::Io(format!(
+                    "failed to finalize export file {}: {second_err}",
+                    target.display()
+                )));
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ServiceError::Io(format!(
+                "failed to finalize export file {}: {first_err}",
+                target.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

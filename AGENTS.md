@@ -3,8 +3,8 @@
 ## 1. Project Overview & Planning Reference
 
 - **Project**: ForensicDB Viewer — a local, read-only, extensible forensic database viewer (open-source, `MIT OR Apache-2.0` for the main repository).
-- **Master Plan**: See [`docs/plan-v2.1.md`](docs/plan-v2.1.md) for architecture, requirements, milestones, and compliance rules.
-- **Current Stage**: Plan v2.1 finalized. Next milestone is **M0 (Contracts & 5 Technical Spikes)**.
+- **DSL Spec**: See [`docs/dsl-spec.md`](docs/dsl-spec.md) for the display filter DSL specification.
+- **Current Stage**: `v0.3.1` (Security, Evidence Lifecycle, Concurrency & Release Hardening).
 
 ## 2. Non-Negotiable Red Lines
 
@@ -22,10 +22,10 @@
 
 ## 3. Architecture & UI Boundaries
 
-- **Core Library (`core-service`)**: Pure Rust library exposing a stable `Service` trait. DTOs must be natively JSON-serializable for both UI and CLI consumption.
-- **UI (`ui/`)**: Tauri 2 + TypeScript + React + Vite, communicating with `core-service` primarily via Tauri IPC (`commands` + binary `Channel`), with an optional HTTP adapter. UI must not contain format parsing or SQL generation logic.
-- **CLI (`cli/`)**: Shares `core-service`; starts as a minimal debug CLI in M1 and evolves into a non-interactive, `--json` Agent-friendly CLI in v0.2/v0.3.
-- **Localization**: First release is Chinese-first, with all UI strings extracted to `ui/locales/zh-CN.json` (no hardcoded UI copy inside components).
+- **Core Library (`core/crates/core-app`)**: Pure Rust workspace exposing the `Service` trait and `CoreService`. DTOs must be natively JSON-serializable for both UI and CLI consumption.
+- **Desktop (`desktop/` + `core/crates/napi-bridge`)**: Electron 35 + `napi-rs` native addon + TypeScript + React + Vite. Preload exposes an explicit IPC method allowlist only; UI must not contain format parsing or SQL generation logic.
+- **CLI (`core/crates/cli`)**: Shares `core-app` (`fdbv`), providing `--json` and interactive JSONL `session` mode for scripts and AI Agents.
+- **Localization**: Chinese-first, with UI strings extracted to `desktop/locales/zh-CN.json`.
 
 ## 4. Development Division & Two-Pass Review Workflow
 

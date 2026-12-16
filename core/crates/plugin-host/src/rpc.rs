@@ -3,12 +3,18 @@
 //! Isolates copyleft format parsers (Berkeley DB AGPL, libesedb LGPL), heavy
 //! C++ engines (Realm), key-derivation helpers (WeChat/QQ/WhatsApp), and
 //! per-App timeline plugins in separate OS processes.
+//!
+//! Enforces strict header/frame size limits and per-call timeouts to prevent
+//! hanging or misbehaving plugins from blocking the host or causing OOM.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,6 +39,22 @@ pub struct PluginManifest {
     pub root_dir: PathBuf,
 }
 
+impl PluginManifest {
+    /// Basic structural validation before spawning an external process.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() || self.id.contains('\0') {
+            return Err("plugin manifest has empty or invalid 'id'".to_string());
+        }
+        if self.command.trim().is_empty() || self.command.contains('\0') {
+            return Err(format!(
+                "plugin '{}' manifest has empty or invalid 'command'",
+                self.id
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Discover plugin manifests from `<plugins_dir>/*/manifest.json`.
 pub fn discover_plugins(plugins_dir: &Path) -> Vec<PluginManifest> {
     let Ok(entries) = fs::read_dir(plugins_dir) else {
@@ -47,8 +69,10 @@ pub fn discover_plugins(plugins_dir: &Path) -> Vec<PluginManifest> {
         let manifest_path = dir.join("manifest.json");
         if let Ok(raw) = fs::read_to_string(&manifest_path) {
             if let Ok(mut manifest) = serde_json::from_str::<PluginManifest>(&raw) {
-                manifest.root_dir = dir;
-                out.push(manifest);
+                if manifest.validate().is_ok() {
+                    manifest.root_dir = dir;
+                    out.push(manifest);
+                }
             }
         }
     }
@@ -63,17 +87,78 @@ pub const HOST_CAPABILITIES: [&str; 3] = [
 ];
 
 const MAX_HOST_CALLBACKS: usize = 4096;
+/// Hard cap on a single JSON-RPC frame body from a plugin (32 MiB).
+pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HEADER_LINES: usize = 32;
+const MAX_HEADER_LINE_BYTES: usize = 4096;
+/// Default wall-clock timeout for a single plugin RPC invocation.
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn read_frame_bounded<R: BufRead>(reader: &mut R) -> Result<Value, String> {
+    let mut content_length: Option<usize> = None;
+    let mut header_lines = 0usize;
+    loop {
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            return Err(format!(
+                "plugin exceeded maximum RPC header lines ({MAX_HEADER_LINES})"
+            ));
+        }
+        let mut raw_line = Vec::new();
+        let mut limited = reader.by_ref().take((MAX_HEADER_LINE_BYTES + 1) as u64);
+        let n = limited
+            .read_until(b'\n', &mut raw_line)
+            .map_err(|e| format!("read rpc header: {e}"))?;
+        if n == 0 {
+            return Err("plugin closed stdout unexpectedly".to_string());
+        }
+        if raw_line.len() > MAX_HEADER_LINE_BYTES {
+            return Err(format!(
+                "plugin RPC header line exceeded {MAX_HEADER_LINE_BYTES} bytes"
+            ));
+        }
+        let line = String::from_utf8_lossy(&raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("Content-Length:")
+            .or_else(|| trimmed.strip_prefix("content-length:"))
+        {
+            let parsed = rest
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "invalid Content-Length header in plugin message".to_string())?;
+            if parsed > MAX_FRAME_BYTES {
+                return Err(format!(
+                    "plugin frame Content-Length ({parsed} B) exceeds maximum allowed ({MAX_FRAME_BYTES} B)"
+                ));
+            }
+            content_length = Some(parsed);
+        }
+    }
+
+    let len = content_length
+        .ok_or_else(|| "missing Content-Length header in plugin message".to_string())?;
+    let mut resp_buf = vec![0u8; len];
+    reader
+        .read_exact(&mut resp_buf)
+        .map_err(|e| format!("read rpc body: {e}"))?;
+    serde_json::from_slice(&resp_buf).map_err(|e| format!("decode rpc message: {e}"))
+}
 
 /// Active stdio JSON-RPC 2.0 client connected to a single plugin process.
 pub struct JsonRpcPluginClient {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    rx: Receiver<Result<Value, String>>,
     next_id: AtomicU64,
 }
 
 impl JsonRpcPluginClient {
     pub fn spawn(manifest: &PluginManifest) -> Result<Self, String> {
+        manifest.validate()?;
         let mut cmd = Command::new(&manifest.command);
         cmd.args(&manifest.args)
             .current_dir(&manifest.root_dir)
@@ -91,10 +176,23 @@ impl JsonRpcPluginClient {
             .stdout
             .take()
             .ok_or_else(|| "plugin stdout unavailable".to_string())?;
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let frame = read_frame_bounded(&mut reader);
+                let is_err = frame.is_err();
+                if tx.send(frame).is_err() || is_err {
+                    break;
+                }
+            }
+        });
+
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            rx,
             next_id: AtomicU64::new(1),
         })
     }
@@ -109,33 +207,9 @@ impl JsonRpcPluginClient {
             .map_err(|e| format!("write rpc message: {e}"))
     }
 
-    fn read_frame(&mut self) -> Result<Value, String> {
-        let mut content_length: Option<usize> = None;
-        loop {
-            let mut line = String::new();
-            let n = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|e| format!("read rpc header: {e}"))?;
-            if n == 0 {
-                return Err("plugin closed stdout unexpectedly".to_string());
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-                content_length = rest.trim().parse::<usize>().ok();
-            }
-        }
-
-        let len = content_length
-            .ok_or_else(|| "missing Content-Length header in plugin message".to_string())?;
-        let mut resp_buf = vec![0u8; len];
-        self.stdout
-            .read_exact(&mut resp_buf)
-            .map_err(|e| format!("read rpc body: {e}"))?;
-        serde_json::from_slice(&resp_buf).map_err(|e| format!("decode rpc message: {e}"))
+    fn kill_child(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     /// Send a JSON-RPC 2.0 request using `Content-Length` framing and wait for the response.
@@ -148,11 +222,25 @@ impl JsonRpcPluginClient {
     }
 
     /// Send a JSON-RPC 2.0 request while servicing reverse `host.*` callbacks
-    /// initiated by the plugin over the same bidirectional stdio channel.
+    /// over the same bidirectional stdio channel, bounded by [`DEFAULT_CALL_TIMEOUT`].
     pub fn call_with_host<F>(
         &mut self,
         method: &str,
         params: Value,
+        on_host_call: F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(&str, Value) -> Result<Value, String>,
+    {
+        self.call_with_host_timeout(method, params, DEFAULT_CALL_TIMEOUT, on_host_call)
+    }
+
+    /// Send a JSON-RPC 2.0 request with an explicit wall-clock timeout.
+    pub fn call_with_host_timeout<F>(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
         mut on_host_call: F,
     ) -> Result<Value, String>
     where
@@ -165,15 +253,47 @@ impl JsonRpcPluginClient {
             "method": method,
             "params": params,
         });
-        self.write_frame(&req)?;
+        if let Err(err) = self.write_frame(&req) {
+            self.kill_child();
+            return Err(err);
+        }
 
+        let deadline = Instant::now() + timeout;
         let mut callbacks = 0usize;
         loop {
-            let msg = self.read_frame()?;
+            let now = Instant::now();
+            if now >= deadline {
+                self.kill_child();
+                return Err(format!(
+                    "plugin RPC call '{method}' timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let msg = match self.rx.recv_timeout(remaining) {
+                Ok(Ok(val)) => val,
+                Ok(Err(err)) => {
+                    self.kill_child();
+                    return Err(err);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.kill_child();
+                    return Err(format!(
+                        "plugin RPC call '{method}' timed out after {} ms",
+                        timeout.as_millis()
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.kill_child();
+                    return Err("plugin closed stdout unexpectedly".to_string());
+                }
+            };
+
             // Reverse request from plugin -> host (has a `method` field).
             if let Some(cb_method) = msg.get("method").and_then(Value::as_str) {
                 callbacks += 1;
                 if callbacks > MAX_HOST_CALLBACKS {
+                    self.kill_child();
                     return Err(format!(
                         "plugin exceeded maximum host callbacks ({MAX_HOST_CALLBACKS})"
                     ));
@@ -197,7 +317,10 @@ impl JsonRpcPluginClient {
                             },
                         }),
                     };
-                    self.write_frame(&reply)?;
+                    if let Err(err) = self.write_frame(&reply) {
+                        self.kill_child();
+                        return Err(err);
+                    }
                 }
                 continue;
             }
@@ -213,7 +336,54 @@ impl JsonRpcPluginClient {
 
 impl Drop for JsonRpcPluginClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill_child();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn rejects_oversized_content_length_without_allocating() {
+        let header = format!("Content-Length: {}\r\n\r\n{{}}", MAX_FRAME_BYTES + 1);
+        let mut cursor = Cursor::new(header.into_bytes());
+        let err = read_frame_bounded(&mut cursor).unwrap_err();
+        assert!(err.contains("exceeds maximum allowed"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_invalid_json_frame() {
+        let payload = b"Content-Length: 5\r\n\r\n{bad!";
+        let mut cursor = Cursor::new(payload.to_vec());
+        let err = read_frame_bounded(&mut cursor).unwrap_err();
+        assert!(err.contains("decode rpc message"), "got: {err}");
+    }
+
+    #[test]
+    fn hanging_plugin_times_out_and_is_killed() {
+        let dir = std::env::temp_dir();
+        let manifest = PluginManifest {
+            id: "hang-test".to_string(),
+            name: "Hang Test".to_string(),
+            version: "0.1.0".to_string(),
+            kind: "format".to_string(),
+            license: "MIT".to_string(),
+            command: "python".to_string(),
+            args: vec!["-c".to_string(), "import time; time.sleep(30)".to_string()],
+            formats: vec![],
+            description_zh: String::new(),
+            root_dir: dir,
+        };
+        let Ok(mut client) = JsonRpcPluginClient::spawn(&manifest) else {
+            return;
+        };
+        let err = client
+            .call_with_host_timeout("plugin.info", Value::Null, Duration::from_millis(250), |_, _| {
+                Ok(Value::Null)
+            })
+            .unwrap_err();
+        assert!(err.contains("timed out"), "expected timeout error, got: {err}");
     }
 }

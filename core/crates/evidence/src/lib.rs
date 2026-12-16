@@ -614,9 +614,12 @@ impl EvidenceManager {
         })
     }
 
-    /// Verify the original, log `close`, and remove the source from the active map.
+    /// Verify the original, log `close`, remove from active map, and delete
+    /// any app-owned working-copy directory (never touching `original_path`).
     pub fn close_evidence(&self, source_id: &SourceId) -> Result<VerifyReport, ServiceError> {
-        let _active = self.lookup_active(source_id)?;
+        let active = self.lookup_active(source_id)?;
+        let working_copy_dir = active.entry.working_copy_dir.clone();
+        let original_path = active.entry.original_path.clone();
         let verify_result = self.verify_original(source_id, true);
 
         let mut meta = BTreeMap::new();
@@ -626,6 +629,21 @@ impl EvidenceManager {
         }
         let close_log = self.logger.log(Some(source_id.clone()), "close", meta);
         self.remove_active(source_id);
+
+        if let Some(copy_dir) = working_copy_dir {
+            // Defensive guard: never delete the original evidence or its parent directory.
+            let is_original = copy_dir == original_path
+                || original_path
+                    .parent()
+                    .is_some_and(|parent| parent == copy_dir);
+            if !is_original && copy_dir.exists() {
+                let _ = fs::remove_dir_all(&copy_dir);
+                if let Some(parent) = copy_dir.parent() {
+                    // Remove empty `<sidecar>/sources/<source_id>` wrapper if empty.
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+        }
 
         let report = verify_result?;
         close_log?;
@@ -661,10 +679,18 @@ fn run_working_copy_hash(
                     if original_sha == copy_sha {
                         meta.insert("match".to_string(), "true".to_string());
                         let _ = logger.log(Some(source_id.clone()), "copy_verified", meta);
+                        slot.set(HashState::Ready {
+                            sha256: original_sha,
+                        });
                     } else {
                         meta.insert("code".to_string(), "copy_hash_mismatch".to_string());
                         meta.insert("match".to_string(), "false".to_string());
                         let _ = logger.log(Some(source_id.clone()), "warning", meta);
+                        slot.set(HashState::Failed {
+                            error: format!(
+                                "working copy SHA-256 mismatch (original={original_sha}, copy={copy_sha})"
+                            ),
+                        });
                     }
                 }
                 Err(error) => {
@@ -672,11 +698,11 @@ fn run_working_copy_hash(
                     meta.insert("code".to_string(), "copy_hash_failed".to_string());
                     meta.insert("error".to_string(), error.to_string());
                     let _ = logger.log(Some(source_id.clone()), "warning", meta);
+                    slot.set(HashState::Failed {
+                        error: format!("working copy SHA-256 failed: {error}"),
+                    });
                 }
             }
-            slot.set(HashState::Ready {
-                sha256: original_sha,
-            });
         }
         Err(error) => {
             let mut meta = BTreeMap::new();

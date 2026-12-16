@@ -56,16 +56,10 @@ pub fn build_immutable_uri(path: &Path) -> String {
     }
 }
 
-/// Open a SQLite working-copy database in read-only mode and apply §4.3
-/// hardening.
-///
-/// * [`ViewMode::MainWithWal`] opens the database normally in read-only mode
-///   so SQLite can merge the WAL.
-/// * [`ViewMode::MainOnly`] opens an immutable `file:` URI so neither the
-///   main file nor any `-wal`/`-shm` sidecar is touched.
-/// * [`ViewMode::WalFrames`] is reserved for v0.2 and returns
-///   [`ServiceError::Unsupported`].
-pub fn open_hardened(path: &Path, view_mode: ViewMode) -> Result<Connection, ServiceError> {
+/// Open a read-only SQLite connection and register filter UDFs without yet
+/// installing the strict read-only authorizer (used by SQLCipher key setup
+/// before calling [`apply_hardening`]).
+pub(crate) fn open_readonly_raw(path: &Path, view_mode: ViewMode) -> Result<Connection, ServiceError> {
     let connection = match view_mode {
         ViewMode::MainWithWal => {
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -87,6 +81,13 @@ pub fn open_hardened(path: &Path, view_mode: ViewMode) -> Result<Connection, Ser
 
     forensic_db_filter::pushdown::register_filter_udfs(&connection)
         .map_err(|error| map_sqlite_error("register filter functions", error))?;
+    Ok(connection)
+}
+
+/// Open a SQLite working-copy database in read-only mode and apply §4.3
+/// hardening.
+pub fn open_hardened(path: &Path, view_mode: ViewMode) -> Result<Connection, ServiceError> {
+    let connection = open_readonly_raw(path, view_mode)?;
     apply_hardening(&connection)?;
     Ok(connection)
 }

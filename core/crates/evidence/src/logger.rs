@@ -204,6 +204,7 @@ impl SessionLogger {
         let mut total_entries = 0usize;
         let mut verified_entries = 0usize;
         let mut legacy_entries = 0usize;
+        let mut seen_hashed = false;
         let mut expected_prev = GENESIS_HASH.to_string();
         let mut first_broken_line: Option<usize> = None;
         let mut head_sha256: Option<String> = None;
@@ -224,9 +225,17 @@ impl SessionLogger {
             })?;
             match (&event.prev_sha256, &event.entry_sha256) {
                 (None, None) => {
-                    legacy_entries += 1;
+                    if seen_hashed {
+                        // Legacy unhashed entries are only valid as a prefix before hash-chaining began.
+                        if first_broken_line.is_none() {
+                            first_broken_line = Some(line_no);
+                        }
+                    } else {
+                        legacy_entries += 1;
+                    }
                 }
                 (Some(prev), Some(entry_hash)) => {
+                    seen_hashed = true;
                     let recomputed = compute_entry_hash(&event, prev)?;
                     if prev != &expected_prev || &recomputed != entry_hash {
                         if first_broken_line.is_none() {
@@ -288,5 +297,21 @@ mod tests {
         let bad_report = logger.verify_chain().expect("verify bad");
         assert!(!bad_report.valid);
         assert_eq!(bad_report.first_broken_line, Some(1));
+    }
+
+    #[test]
+    fn hash_chain_rejects_unhashed_entry_after_hashed_entries() {
+        let dir = tempdir().expect("tempdir");
+        let logger = SessionLogger::new(dir.path());
+        logger.log(None, "open", BTreeMap::new()).expect("log 1");
+        let legacy_line = r#"{"ts_utc":"2026-12-16T00:00:00Z","source_id":null,"kind":"injected","meta":{}}"#;
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(logger.path())
+            .expect("open log");
+        writeln!(f, "{legacy_line}").expect("append legacy");
+        let report = logger.verify_chain().expect("verify");
+        assert!(!report.valid);
+        assert_eq!(report.first_broken_line, Some(2));
     }
 }

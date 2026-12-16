@@ -14,6 +14,9 @@ pub use hardening::{build_immutable_uri, is_sqlite_header, open_hardened};
 pub use page::{SqliteHeaderInfo, SqlitePageReader, WalFrameSummary};
 pub use recovery::{recover_deleted_fragments, RecoveredFragment};
 
+/// True when this binary was compiled with the `sqlcipher` feature enabled.
+pub const SQLCIPHER_ENABLED: bool = cfg!(feature = "sqlcipher");
+
 /// Built-in SQLCipher parameter presets for common forensic targets.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SqlCipherPreset {

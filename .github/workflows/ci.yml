@@ -40,14 +40,35 @@ jobs:
       - name: Run Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Check napi-bridge crate
-        run: cargo check --manifest-path core/crates/napi-bridge/Cargo.toml
+      - name: Clippy napi-bridge crate (-D warnings)
+        run: cargo clippy --manifest-path core/crates/napi-bridge/Cargo.toml --all-targets -- -D warnings
 
       - name: Install cargo-deny and audit licenses
         if: matrix.os == 'ubuntu-latest'
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses
+
+  rust-sqlcipher:
+    name: SQLCipher Feature Build & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test format-sqlite with sqlcipher feature
+        run: cargo test -p forensic-db-format-sqlite --features sqlcipher
+
+      - name: Check core-app & napi-bridge with sqlcipher feature
+        run: |
+          cargo check -p forensic-db-core --features sqlcipher
+          cargo check --manifest-path core/crates/napi-bridge/Cargo.toml --features sqlcipher
 
   desktop-renderer:
     name: Desktop TypeScript & Vite Build

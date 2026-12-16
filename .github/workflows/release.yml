@@ -6,11 +6,59 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    name: Pre-Release Test, Clippy & Renderer Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run workspace tests & clippy
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path core/crates/napi-bridge/Cargo.toml --all-targets -- -D warnings
+
+      - name: Verify SQLCipher feature tests
+        run: cargo test -p forensic-db-format-sqlite --features sqlcipher
+
+      - name: Audit licenses
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+      - name: Set up Node.js & verify renderer build
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Build desktop renderer
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build:renderer
+
   build-windows:
-    name: Build Windows Portable & CLI (with SQLCipher)
+    name: Build Windows Portable & CLI
+    needs: [verify]
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -56,7 +104,8 @@ jobs:
             fdbv-*-windows-x64.exe
 
   build-linux:
-    name: Build Linux CLI & Native Addon
+    name: Build Linux CLI (with SQLCipher)
+    needs: [verify]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -69,22 +118,24 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build fdbv CLI (release, with sqlcipher feature)
-        run: cargo build --release -p forensic-db-cli --features forensic-db-format-sqlite/sqlcipher
+        run: cargo build --release -p forensic-db-cli --features forensic-db-core/sqlcipher
 
       - name: Package Linux CLI
         run: |
-          tar -czf "fdbv-${{ github.ref_name }}-linux-x64.tar.gz" -C target/release fdbv
+          tar -czf "fdbv-${{ github.ref_name }}-linux-x64-sqlcipher.tar.gz" -C target/release fdbv
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
           name: linux-artifacts
-          path: fdbv-*-linux-x64.tar.gz
+          path: fdbv-*-linux-x64-sqlcipher.tar.gz
 
   publish-release:
     name: Publish GitHub Release
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4

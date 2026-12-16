@@ -68,6 +68,10 @@ impl SqliteSource {
     }
 
     /// Open a SQLCipher-encrypted database read-only with user-supplied parameters.
+    ///
+    /// Applies `PRAGMA key` and cipher parameters BEFORE installing the strict
+    /// read-only authorizer so SQLCipher setup PRAGMAs are not blocked, then
+    /// verifies decryption and enforces full §4.3 read-only hardening.
     #[cfg(feature = "sqlcipher")]
     pub fn open_sqlcipher(
         source_id: SourceId,
@@ -76,7 +80,12 @@ impl SqliteSource {
         params: &SqlCipherParams,
     ) -> Result<Self, ServiceError> {
         let path = path.into();
-        let connection = open_hardened(&path, view_mode.clone())?;
+        let connection = crate::hardening::open_readonly_raw(&path, view_mode.clone())?;
+        if params.key.contains('\0') {
+            return Err(ServiceError::InvalidArgument(
+                "SQLCipher key must not contain NUL bytes".to_string(),
+            ));
+        }
         let key_sql = if params.key_is_raw_hex {
             let clean = params.key.trim().trim_start_matches("0x").trim_start_matches("0X");
             if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -115,6 +124,8 @@ impl SqliteSource {
                     "SQLCipher 解密校验失败（密钥或参数可能不正确）: {e}"
                 ))
             })?;
+        // Now lock down connection with full §4.3 read-only hardening + authorizer.
+        crate::hardening::apply_hardening(&connection)?;
         Ok(Self {
             source_id,
             path,

@@ -27,13 +27,13 @@ impl Default for SearchOptions {
     fn default() -> Self {
         Self {
             chunk_size: 4 * 1024 * 1024,
-            max_hits: 100_000,
+            max_hits: 10_000,
         }
     }
 }
 
 const DEFAULT_REGEX_MAX_LEN: usize = 4096;
-const HARD_REGEX_MAX_LEN: usize = 65_536;
+const HARD_REGEX_MAX_LEN: usize = 16_384;
 const PREVIEW_CONTEXT: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,8 +149,8 @@ fn fold_ascii(input: &[u8], kind: EncKind) -> Vec<u8> {
             if out.len() < 2 {
                 return out;
             }
-            // Fold ASCII-range code units at any byte alignment.
-            for i in 0..out.len() - 1 {
+            // Fold ASCII-range code units strictly on 2-byte code unit boundaries.
+            for i in (0..out.len() - 1).step_by(2) {
                 if (0x41..=0x5A).contains(&out[i]) && out[i + 1] == 0x00 {
                     out[i] += 0x20;
                 }
@@ -162,8 +162,8 @@ fn fold_ascii(input: &[u8], kind: EncKind) -> Vec<u8> {
             if out.len() < 2 {
                 return out;
             }
-            // Fold ASCII-range code units at any byte alignment.
-            for i in 0..out.len() - 1 {
+            // Fold ASCII-range code units strictly on 2-byte code unit boundaries.
+            for i in (0..out.len() - 1).step_by(2) {
                 if out[i] == 0x00 && (0x41..=0x5A).contains(&out[i + 1]) {
                     out[i + 1] += 0x20;
                 }
@@ -355,13 +355,31 @@ fn search_window(
         CompiledMode::Text { needles, .. } => {
             for needle in needles {
                 if needle.fold {
-                    let folded_window = fold_ascii(window, needle.kind);
-                    for start in needle.finder.find_iter(&folded_window) {
-                        found.push((
-                            window_start + start as u64,
-                            needle.needle.len(),
-                            Some(needle.encoding.clone()),
-                        ));
+                    if matches!(needle.kind, EncKind::Utf16Le | EncKind::Utf16Be) {
+                        for phase in 0..=1usize {
+                            if window.len() <= phase {
+                                continue;
+                            }
+                            let folded_slice = fold_ascii(&window[phase..], needle.kind);
+                            for rel in needle.finder.find_iter(&folded_slice) {
+                                if rel % 2 == 0 {
+                                    found.push((
+                                        window_start + (phase + rel) as u64,
+                                        needle.needle.len(),
+                                        Some(needle.encoding.clone()),
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        let folded_window = fold_ascii(window, needle.kind);
+                        for start in needle.finder.find_iter(&folded_window) {
+                            found.push((
+                                window_start + start as u64,
+                                needle.needle.len(),
+                                Some(needle.encoding.clone()),
+                            ));
+                        }
                     }
                 } else {
                     for start in needle.finder.find_iter(window) {
@@ -697,5 +715,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ServiceError::Cancelled(_)));
+    }
+
+    #[test]
+    fn utf16_case_folding_respects_two_byte_code_unit_alignment() {
+        // UTF-16LE bytes for U+4100 (0x00, 0x41) followed by U+0000 (0x00, 0x00):
+        // At odd offset 1..3, bytes are [0x41, 0x00], which must NOT be folded to [0x61, 0x00].
+        let non_ascii = [0x00u8, 0x41, 0x00, 0x00];
+        let folded = fold_ascii(&non_ascii, EncKind::Utf16Le);
+        assert_eq!(
+            folded, non_ascii,
+            "UTF-16LE case folding must not corrupt odd-aligned non-ASCII code units"
+        );
     }
 }

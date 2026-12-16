@@ -89,8 +89,7 @@ impl NativeViewerService {
         let core = self.inner.clone();
         run_blocking(move || {
             let id = SourceId::new(source_id);
-            let report = core.verify(&id).map_err(map_err)?;
-            core.close(&id).map_err(map_err)?;
+            let report = core.close_with_report(&id).map_err(map_err)?;
             to_value(report)
         })
         .await

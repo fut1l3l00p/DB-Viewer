@@ -32,10 +32,42 @@ function getService() {
   return service;
 }
 
+function isAllowedDevUrl(rawUrl) {
+  if (!rawUrl || app.isPackaged) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function assertTrustedSender(event) {
+  const url = event?.senderFrame?.url || '';
+  if (url.startsWith('file://')) {
+    return;
+  }
+  if (!app.isPackaged && isAllowedDevUrl(url)) {
+    return;
+  }
+  throw new Error(`Rejected IPC call from untrusted origin: ${url}`);
+}
+
 function registerIpcHandlers() {
   const svc = getService();
+  const handleSafe = (channel, handler) => {
+    ipcMain.handle(channel, (event, payload) => {
+      assertTrustedSender(event);
+      return handler(event, payload ?? {});
+    });
+  };
 
-  ipcMain.handle('fdbv:open_source', (_e, { path: filePath, zeroCopy, copyDir }) =>
+  handleSafe('fdbv:open_source', (_e, { path: filePath, zeroCopy, copyDir }) =>
     svc.openSource(filePath, Boolean(zeroCopy), copyDir ?? null)
   );
   ipcMain.handle('fdbv:close_source', (_e, { sourceId }) => svc.closeSource(sourceId));
@@ -188,12 +220,21 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
+  // Block unexpected navigations and popup windows (F-04).
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (targetUrl.startsWith('file://') || isAllowedDevUrl(targetUrl)) {
+      return;
+    }
+    event.preventDefault();
+  });
+
   const devUrl = process.env.FDBV_DEV_URL;
-  if (devUrl) {
+  if (isAllowedDevUrl(devUrl)) {
     mainWindow.loadURL(devUrl);
   } else {
     mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
@@ -203,11 +244,13 @@ function createWindow() {
     console.error(`[Electron] did-fail-load (${code}): ${desc} @ ${url}`);
   });
 
-  mainWindow.webContents.on('before-input-event', (_event, input) => {
-    if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
-      mainWindow.webContents.toggleDevTools();
-    }
-  });
+  if (!app.isPackaged) {
+    mainWindow.webContents.on('before-input-event', (_event, input) => {
+      if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
+        mainWindow.webContents.toggleDevTools();
+      }
+    });
+  }
 }
 
 app.whenReady().then(() => {

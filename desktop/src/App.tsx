@@ -426,24 +426,38 @@ export default function App() {
 
     const load = async () => {
       try {
-        const [page, countResult] = await Promise.all([
-          api.queryPage(sourceId, datasetId, null, PAGE_ROWS, appliedFilter, tzOffsetSecs),
-          api.countDataset(sourceId, datasetId, appliedFilter, tzOffsetSecs),
-        ]);
+        // F-03: Render first page immediately without waiting for full-table COUNT(*).
+        const page = await api.queryPage(
+          sourceId,
+          datasetId,
+          null,
+          PAGE_ROWS,
+          appliedFilter,
+          tzOffsetSecs,
+        );
         if (cancelled) {
           return;
         }
         setRows(page.rows);
         setNextCursor(page.next_cursor);
         setHasMore(page.has_more);
-        setCount(countResult);
         setTypeMismatchCount(page.type_mismatch_count ?? 0);
+        setLoading(false);
+
+        // Kick off COUNT(*) asynchronously in the background after first page is visible.
+        void api
+          .countDataset(sourceId, datasetId, appliedFilter, tzOffsetSecs)
+          .then((countResult) => {
+            if (!cancelled) {
+              setCount(countResult);
+            }
+          })
+          .catch(() => {
+            // Non-fatal: table data is already rendered.
+          });
       } catch (loadError) {
         if (!cancelled) {
           setError(t('error.loadFailed', { message: errorMessage(loadError) }));
-        }
-      } finally {
-        if (!cancelled) {
           setLoading(false);
         }
       }

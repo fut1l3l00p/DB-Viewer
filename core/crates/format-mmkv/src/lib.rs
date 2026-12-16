@@ -63,10 +63,22 @@ fn read_varint32(buf: &[u8], pos: &mut usize) -> Option<usize> {
     None
 }
 
+const MAX_MMKV_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 pub fn parse_mmkv_file(path: &Path) -> Result<Vec<MmkvRecord>, ServiceError> {
     let mut file = File::open(path)
         .map_err(|e| ServiceError::Io(format!("failed to open MMKV file: {e}")))?;
-    let mut data = Vec::new();
+    let len = file
+        .metadata()
+        .map_err(|e| ServiceError::Io(format!("failed to stat MMKV file: {e}")))?
+        .len();
+    if len > MAX_MMKV_FILE_BYTES {
+        return Err(ServiceError::InvalidArgument(format!(
+            "MMKV 文件大小 ({len} B) 超过 {} MiB 解析上限，请使用 Hex 视图查看",
+            MAX_MMKV_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    let mut data = Vec::with_capacity(len as usize);
     file.read_to_end(&mut data)
         .map_err(|e| ServiceError::Io(format!("failed to read MMKV file: {e}")))?;
     parse_mmkv_bytes(&data)
@@ -152,7 +164,17 @@ pub fn parse_mmkv_encrypted_file(
     };
     let mut file = File::open(path)
         .map_err(|e| ServiceError::Io(format!("failed to open MMKV file: {e}")))?;
-    let mut data = Vec::new();
+    let len = file
+        .metadata()
+        .map_err(|e| ServiceError::Io(format!("failed to stat MMKV file: {e}")))?
+        .len();
+    if len > MAX_MMKV_FILE_BYTES {
+        return Err(ServiceError::InvalidArgument(format!(
+            "MMKV 文件大小 ({len} B) 超过 {} MiB 解析上限，请使用 Hex 视图查看",
+            MAX_MMKV_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    let mut data = Vec::with_capacity(len as usize);
     file.read_to_end(&mut data)
         .map_err(|e| ServiceError::Io(format!("failed to read MMKV file: {e}")))?;
     parse_mmkv_encrypted_bytes(&data, crypt_key, iv)

@@ -60,13 +60,39 @@ export function PluginModal({ activePath, onClose }: PluginModalProps) {
         targetPath = activePath.slice(0, idx);
       }
     }
+    const selectedPlugin = plugins.find((p) => p.id === selectedId);
+    const rpcMethod =
+      selectedPlugin?.kind === 'format'
+        ? 'format.read_rows'
+        : selectedPlugin?.kind === 'key_helper'
+          ? 'plugin.info'
+          : 'timeline.extract';
     try {
-      const res = await api.callPlugin(selectedId, 'timeline.extract', {
+      const res = await api.callPlugin(selectedId, rpcMethod, {
         path: targetPath,
         limit: 1000,
       });
-      const list = Array.isArray(res.events) ? (res.events as TimelineEventDto[]) : [];
-      setEvents(list);
+      if (Array.isArray(res.events)) {
+        setEvents(res.events as TimelineEventDto[]);
+      } else if (Array.isArray(res.rows)) {
+        setEvents(
+          (res.rows as Array<Record<string, unknown>>).map((row, idx) => ({
+            timestamp: '',
+            source: String(row.source_file ?? targetPath),
+            category: String(row.container ?? selectedPlugin?.kind ?? 'format'),
+            peer: String(row.key ?? idx + 1),
+            summary: JSON.stringify(row.values ?? row).slice(0, 260),
+            meta: String(row.format ?? ''),
+          })),
+        );
+      } else {
+        setEvents([]);
+        setMetaNotice(
+          selectedPlugin?.kind === 'key_helper'
+            ? `密钥辅助插件（敏感输出，请通过 CLI 传参推导）: ${JSON.stringify(res)}`
+            : `插件返回: ${JSON.stringify(res).slice(0, 300)}`,
+        );
+      }
       if (typeof res.message === 'string') {
         setMetaNotice(res.message);
       }

@@ -60,7 +60,8 @@ use forensic_db_service::{
 
 const MAX_RAW_READ_BYTES: usize = 16 * 1024 * 1024;
 const QUERY_CACHE_CAPACITY: usize = 64;
-const SEARCH_CACHE_CAPACITY: usize = 32;
+const SEARCH_CACHE_CAPACITY: usize = 8;
+const MAX_NON_PUSHDOWN_SCAN_ROWS: usize = 200_000;
 const MAX_EXPORT_ROWS: usize = 1_000_000;
 const PLIST_DATASET_ID: &str = "root";
 const RAW_DATASET_ID: &str = "raw";
@@ -356,6 +357,35 @@ impl CoreService {
         translate_offline(req).map_err(ServiceError::Io)
     }
 
+    /// Close a source and return its single final `VerifyReport` (avoiding double full-file hashing).
+    pub fn close_with_report(&self, source_id: &SourceId) -> Result<VerifyReport, ServiceError> {
+        let removed = {
+            let mut map = write_lock(&self.sources, "sources")?;
+            map.remove(source_id)
+        };
+        if removed.is_none() {
+            return Err(ServiceError::NotFound(format!(
+                "evidence source is not open: {source_id}"
+            )));
+        }
+        drop(removed);
+
+        let report = self.evidence.close_evidence(source_id)?;
+        {
+            let mut store = mutex_lock(&self.queries, "queries")?;
+            store.remove_source(source_id);
+        }
+        {
+            let mut store = mutex_lock(&self.searches, "searches")?;
+            store.remove_source(source_id);
+        }
+        {
+            let mut registry = mutex_lock(&self.blobs, "blobs")?;
+            registry.retain(|_, registered| registered != source_id);
+        }
+        Ok(report)
+    }
+
     /// Verify the SHA-256 hash chain of `sessions.jsonl`.
     pub fn verify_session_chain(&self) -> Result<AuditChainReport, ServiceError> {
         self.evidence.logger().verify_chain()
@@ -611,7 +641,7 @@ impl CoreService {
                 read_only: true,
                 can_write: false,
                 supports_wal_views,
-                supports_sqlcipher: false,
+                supports_sqlcipher: forensic_db_format_sqlite::SQLCIPHER_ENABLED,
             },
             detection: Some(entry.detection.clone()),
             parser_capabilities: Some(entry.parser_capabilities.clone()),
@@ -703,26 +733,27 @@ impl Service for CoreService {
                     OpenMode::WorkingCopy { .. } => ViewMode::MainWithWal,
                     OpenMode::ZeroCopyImmutable => ViewMode::MainOnly,
                 };
-                let sqlite = SqliteSource::open(
+                SqliteSource::open(
                     source_id.clone(),
                     prepared.open_path.clone(),
                     view_mode.clone(),
-                )?;
-                let caps = ParserCapabilities {
-                    supports_tables: true,
-                    supports_tree: false,
-                    supports_kv: false,
-                    supports_sql_query: true,
-                    supports_page_access: true,
-                    supports_deleted_recovery: true,
-                    supports_wal: true,
-                    supports_encryption: true,
-                    supports_timestamp_hints: true,
-                };
-                Ok((Backend::Sqlite(sqlite), view_mode, "sqlite".to_string(), caps))
+                )
+                .map(|sqlite| {
+                    let caps = ParserCapabilities {
+                        supports_tables: true,
+                        supports_tree: false,
+                        supports_kv: false,
+                        supports_sql_query: true,
+                        supports_page_access: true,
+                        supports_deleted_recovery: true,
+                        supports_wal: true,
+                        supports_encryption: true,
+                        supports_timestamp_hints: true,
+                    };
+                    (Backend::Sqlite(sqlite), view_mode, "sqlite".to_string(), caps)
+                })
             }
-            "bplist00" | "xml_plist" => {
-                let tree = parse_plist_file(&prepared.open_path)?;
+            "bplist00" | "xml_plist" => parse_plist_file(&prepared.open_path).map(|tree| {
                 let rows = flatten_plist_rows(&tree);
                 let caps = ParserCapabilities {
                     supports_tables: true,
@@ -730,13 +761,13 @@ impl Service for CoreService {
                     supports_timestamp_hints: true,
                     ..ParserCapabilities::default()
                 };
-                Ok((
+                (
                     Backend::Plist { tree, rows },
                     ViewMode::MainWithWal,
                     "plist".to_string(),
                     caps,
-                ))
-            }
+                )
+            }),
             "json" => match parse_json_tree(&prepared.open_path) {
                 Ok(tree) => {
                     let rows = flatten_json_rows(&tree);
@@ -926,31 +957,7 @@ impl Service for CoreService {
     }
 
     fn close(&self, source_id: &SourceId) -> Result<(), ServiceError> {
-        let removed = {
-            let mut map = write_lock(&self.sources, "sources")?;
-            map.remove(source_id)
-        };
-        if removed.is_none() {
-            return Err(ServiceError::NotFound(format!(
-                "evidence source is not open: {source_id}"
-            )));
-        }
-        drop(removed);
-
-        let report = self.evidence.close_evidence(source_id)?;
-        {
-            let mut store = mutex_lock(&self.queries, "queries")?;
-            store.remove_source(source_id);
-        }
-        {
-            let mut store = mutex_lock(&self.searches, "searches")?;
-            store.remove_source(source_id);
-        }
-        {
-            let mut registry = mutex_lock(&self.blobs, "blobs")?;
-            registry.retain(|_, registered| registered != source_id);
-        }
-        let _ = report;
+        let _report = self.close_with_report(source_id)?;
         Ok(())
     }
 
@@ -1667,9 +1674,22 @@ impl Service for CoreService {
             })?
             .to_string();
         let source = self.get_source(&query.source_id)?;
+        // F-02: Enforce SHA-256 gate BEFORE scanning rows, and forbid overwriting original/companion/working-copy paths.
+        let sha256 = Some(self.evidence.ensure_hash_ready(&query.source_id)?);
+        validate_export_target(Path::new(&output_path), &source)?;
+        if matches!(format, ExportFormat::Csv) {
+            let mut meta_os = std::ffi::OsString::from(&output_path);
+            meta_os.push(".meta.json");
+            validate_export_target(Path::new(&meta_os), &source)?;
+        }
+
         let schema = self.schema(&query.source_id, &query.dataset_id)?;
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
+        let max_rows = options
+            .limit
+            .map(|l| usize::try_from(l).unwrap_or(MAX_EXPORT_ROWS).min(MAX_EXPORT_ROWS))
+            .unwrap_or(MAX_EXPORT_ROWS);
         loop {
             let page = self.fetch(query_id, cursor, STREAMING_SCAN_PAGE_SIZE as u32)?;
             rows.extend(page.rows);
@@ -1678,7 +1698,7 @@ impl Service for CoreService {
                     "export exceeds the maximum of {MAX_EXPORT_ROWS} rows"
                 )));
             }
-            if !page.has_more {
+            if rows.len() >= max_rows || !page.has_more {
                 break;
             }
             match page.next_cursor {
@@ -1686,7 +1706,6 @@ impl Service for CoreService {
                 None => break,
             }
         }
-        let sha256 = Some(self.evidence.ensure_hash_ready(&query.source_id)?);
         let view_mode = read_lock(&source.view_mode, "view_mode")?.clone();
         let tz_offset_secs = query
             .filter
@@ -1955,6 +1974,70 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    let na = normalize_path_for_compare(a);
+    let nb = normalize_path_for_compare(b);
+    #[cfg(windows)]
+    {
+        na.to_string_lossy()
+            .eq_ignore_ascii_case(&nb.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        na == nb
+    }
+}
+
+fn validate_export_target(output: &Path, source: &SourceEntry) -> Result<(), ServiceError> {
+    let mut protected = vec![
+        source.original_path.clone(),
+        source.open_path.clone(),
+        source.wal_path.clone(),
+    ];
+    for suffix in ["-wal", "-shm", "-journal", ".crc"] {
+        protected.push(companion_path(&source.original_path, suffix));
+        protected.push(companion_path(&source.open_path, suffix));
+    }
+    for guard in &protected {
+        if paths_equal_platform(output, guard) {
+            return Err(ServiceError::PermissionDenied(format!(
+                "导出路径禁止覆盖原始检材、伴生文件或工作副本: {}",
+                output.display()
+            )));
+        }
+    }
+    if let Some(copy_dir) = &source.working_copy_dir {
+        let norm_out = normalize_path_for_compare(output);
+        let norm_dir = normalize_path_for_compare(copy_dir);
+        #[cfg(windows)]
+        let inside = norm_out
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(&norm_dir.to_string_lossy().to_ascii_lowercase());
+        #[cfg(not(windows))]
+        let inside = norm_out.starts_with(&norm_dir);
+        if inside {
+            return Err(ServiceError::PermissionDenied(format!(
+                "导出路径禁止写入受控工作副本目录: {}",
+                output.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn companion_path(path: &Path, suffix: &str) -> PathBuf {
     let mut file_name = path
         .file_name()
@@ -2065,6 +2148,12 @@ fn collect_sqlite_rows(
     let mut rows = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+        {
+            return Err(ServiceError::Cancelled("query cancelled".to_string()));
+        }
         let page = sqlite.fetch_page(
             dataset,
             cursor.as_deref(),
@@ -2074,6 +2163,11 @@ fn collect_sqlite_rows(
             None,
         )?;
         rows.extend(page.rows);
+        if rows.len() > MAX_NON_PUSHDOWN_SCAN_ROWS {
+            return Err(ServiceError::InvalidArgument(format!(
+                "非下推过滤扫描超过上限 ({MAX_NON_PUSHDOWN_SCAN_ROWS} 行)，请使用可下推字段条件或只读 SQL 控制台"
+            )));
+        }
         if !page.has_more {
             break;
         }
@@ -2430,6 +2524,108 @@ mod tests {
         assert!(
             text.contains("ROW_MARKER_0085"),
             "expected located cell bytes to contain ROW_MARKER_0085, got: {text:?}"
+        );
+        let _ = service.close(&info.id);
+    }
+
+    #[test]
+    fn f01_close_removes_working_copy_and_corrupt_bplist_leaks_nothing() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("cleanup.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", [])
+                .expect("create");
+        }
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+        let copy_dir = PathBuf::from(info.working_copy_dir.expect("copy dir"));
+        assert!(copy_dir.exists(), "working copy should exist while open");
+        service.close(&info.id).expect("close");
+        assert!(!copy_dir.exists(), "working copy must be deleted on close");
+        assert!(db_path.exists(), "original evidence must remain untouched");
+
+        // Corrupt bplist00 open failure must clean up active evidence and working copy.
+        let bad_plist = work.path().join("corrupt.plist");
+        std::fs::write(&bad_plist, b"bplist00INVALID_CORRUPT_BODY_1234567890")
+            .expect("write corrupt plist");
+        let err = service.open(
+            &bad_plist.to_string_lossy(),
+            forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+        );
+        assert!(err.is_err(), "corrupt bplist must fail to open");
+        assert!(
+            service.list_sources().expect("list").is_empty(),
+            "no active sources should remain after failed open"
+        );
+    }
+
+    #[test]
+    fn f02_export_refuses_to_overwrite_original_or_wal() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("guard.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", [])
+                .expect("create");
+            conn.execute("INSERT INTO items (name) VALUES ('safe')", [])
+                .expect("insert");
+        }
+        let orig_bytes = std::fs::read(&db_path).expect("read original");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+        let _ = service.wait_hash(&info.id).expect("wait hash");
+        let qid = service
+            .query(forensic_db_service::QueryRequest {
+                source_id: info.id.clone(),
+                dataset_id: forensic_db_service::DatasetId::new("items"),
+                filter: None,
+                sort: Vec::new(),
+                page_size: None,
+                tz_offset_secs: None,
+            })
+            .expect("query");
+
+        let opts_orig = forensic_db_service::ExportOptions {
+            output_path: Some(db_path.to_string_lossy().into_owned()),
+            include_metadata_header: false,
+            include_decoded_timestamps: false,
+            timezone: "UTC+08:00".to_string(),
+            blob_mode: forensic_db_service::BlobExportMode::Skip,
+            limit: None,
+        };
+        let err1 = service.export(&qid, forensic_db_service::ExportFormat::Csv, opts_orig);
+        assert!(err1.is_err(), "exporting onto original DB must be rejected");
+
+        let wal_target = work.path().join("guard.sqlite-wal");
+        let opts_wal = forensic_db_service::ExportOptions {
+            output_path: Some(wal_target.to_string_lossy().into_owned()),
+            include_metadata_header: false,
+            include_decoded_timestamps: false,
+            timezone: "UTC+08:00".to_string(),
+            blob_mode: forensic_db_service::BlobExportMode::Skip,
+            limit: None,
+        };
+        let err2 = service.export(&qid, forensic_db_service::ExportFormat::JsonLines, opts_wal);
+        assert!(err2.is_err(), "exporting onto -wal companion must be rejected");
+        assert_eq!(
+            std::fs::read(&db_path).expect("re-read original"),
+            orig_bytes,
+            "original evidence bytes must be completely unchanged"
         );
         let _ = service.close(&info.id);
     }

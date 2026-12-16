@@ -185,45 +185,92 @@ pub fn protobuf_to_tree(data: &[u8]) -> Option<TreeNode> {
     })
 }
 
+const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_COMPRESSION_RATIO: usize = 100;
+const MAX_DECODE_NODES: usize = 256;
+const MAX_DECODE_TEXT_CHARS: usize = 16_384;
+
+fn bounded_decompress<R: Read>(mut reader: R, compressed_len: usize) -> Option<(Vec<u8>, bool)> {
+    let ratio_cap = compressed_len
+        .saturating_mul(MAX_COMPRESSION_RATIO)
+        .max(64 * 1024);
+    let cap = MAX_DECOMPRESSED_BYTES.min(ratio_cap);
+    let mut out = Vec::new();
+    let mut limited = reader.by_ref().take((cap + 1) as u64);
+    if limited.read_to_end(&mut out).is_err() || out.is_empty() {
+        return None;
+    }
+    let truncated = out.len() > cap;
+    if truncated {
+        out.truncate(cap);
+    }
+    Some((out, truncated))
+}
+
+fn truncate_utf8_preview(bytes: &[u8]) -> Option<String> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .map(|s| s.chars().take(MAX_DECODE_TEXT_CHARS).collect())
+}
+
 /// Multi-layer automatic BLOB decode chain (e.g., Apple NoteStore `gzip -> protobuf`).
+///
+/// Enforces decompression byte/ratio budgets and total node budgets to defend against
+/// gzip/zlib bombs and deeply nested payloads.
 pub fn decode_blob_chain(data: &[u8], max_depth: usize) -> Vec<DecodeNode> {
-    if data.is_empty() || max_depth == 0 {
+    let mut budget = MAX_DECODE_NODES;
+    decode_blob_chain_budgeted(data, max_depth, &mut budget)
+}
+
+fn decode_blob_chain_budgeted(
+    data: &[u8],
+    max_depth: usize,
+    node_budget: &mut usize,
+) -> Vec<DecodeNode> {
+    if data.is_empty() || max_depth == 0 || *node_budget == 0 {
         return Vec::new();
     }
+    *node_budget = node_budget.saturating_sub(1);
     let mut out = Vec::new();
 
-    // 1. Gzip
+    // 1. Gzip (bounded against zip bombs)
     if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-        let mut decoder = GzDecoder::new(data);
-        let mut inflated = Vec::new();
-        if decoder.read_to_end(&mut inflated).is_ok() && !inflated.is_empty() {
-            let children = decode_blob_chain(&inflated, max_depth - 1);
+        if let Some((inflated, truncated)) = bounded_decompress(GzDecoder::new(data), data.len()) {
+            let children = if truncated {
+                Vec::new()
+            } else {
+                decode_blob_chain_budgeted(&inflated, max_depth - 1, node_budget)
+            };
+            let suffix = if truncated { " [已达解压预算上限，已截断]" } else { "" };
             out.push(DecodeNode {
                 kind: "gzip".to_string(),
-                label: format!("Gzip 解压 ({} B → {} B)", data.len(), inflated.len()),
+                label: format!("Gzip 解压 ({} B → {} B){suffix}", data.len(), inflated.len()),
                 offset: 0,
                 len: data.len() as u64,
-                preview: Some(format!("{} bytes", inflated.len())),
-                value: std::str::from_utf8(&inflated).ok().map(|s| s.to_string()),
+                preview: Some(format!("{} bytes{suffix}", inflated.len())),
+                value: truncate_utf8_preview(&inflated),
                 children,
             });
             return out;
         }
     }
 
-    // 2. Zlib
+    // 2. Zlib (bounded against zip bombs)
     if data.len() >= 2 && data[0] == 0x78 && matches!(data[1], 0x01 | 0x5e | 0x9c | 0xda) {
-        let mut decoder = ZlibDecoder::new(data);
-        let mut inflated = Vec::new();
-        if decoder.read_to_end(&mut inflated).is_ok() && !inflated.is_empty() {
-            let children = decode_blob_chain(&inflated, max_depth - 1);
+        if let Some((inflated, truncated)) = bounded_decompress(ZlibDecoder::new(data), data.len()) {
+            let children = if truncated {
+                Vec::new()
+            } else {
+                decode_blob_chain_budgeted(&inflated, max_depth - 1, node_budget)
+            };
+            let suffix = if truncated { " [已达解压预算上限，已截断]" } else { "" };
             out.push(DecodeNode {
                 kind: "zlib".to_string(),
-                label: format!("Zlib 解压 ({} B → {} B)", data.len(), inflated.len()),
+                label: format!("Zlib 解压 ({} B → {} B){suffix}", data.len(), inflated.len()),
                 offset: 0,
                 len: data.len() as u64,
-                preview: Some(format!("{} bytes", inflated.len())),
-                value: std::str::from_utf8(&inflated).ok().map(|s| s.to_string()),
+                preview: Some(format!("{} bytes{suffix}", inflated.len())),
+                value: truncate_utf8_preview(&inflated),
                 children,
             });
             return out;
@@ -345,5 +392,23 @@ mod tests {
         assert_eq!(chain[0].children[0].kind, "protobuf");
         assert_eq!(chain[0].children[0].children.len(), 2);
         assert_eq!(chain[0].children[0].children[0].value.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn gzip_bomb_is_bounded_and_truncated() {
+        let zeros = vec![0u8; 256 * 1024];
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&zeros).unwrap();
+        let gz = enc.finish().unwrap();
+        assert!(gz.len() < 1024, "expected high compression ratio");
+
+        let chain = decode_blob_chain(&gz, 4);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].kind, "gzip");
+        assert!(
+            chain[0].label.contains("已截断"),
+            "expected truncation marker on bomb, got: {}",
+            chain[0].label
+        );
     }
 }
