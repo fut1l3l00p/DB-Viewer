@@ -26,3 +26,20 @@
 - **UI (`ui/`)**: Tauri 2 + TypeScript + React + Vite, communicating with `core-service` primarily via Tauri IPC (`commands` + binary `Channel`), with an optional HTTP adapter. UI must not contain format parsing or SQL generation logic.
 - **CLI (`cli/`)**: Shares `core-service`; starts as a minimal debug CLI in M1 and evolves into a non-interactive, `--json` Agent-friendly CLI in v0.2/v0.3.
 - **Localization**: First release is Chinese-first, with all UI strings extracted to `ui/locales/zh-CN.json` (no hardcoded UI copy inside components).
+
+## 4. Development Division & Two-Pass Review Workflow
+
+- **Antigravity (Architect & Final Reviewer)**:
+  - Issues coarse-grained technical specification prompts per module/crate (defining input/output contracts, writable-directory allowlist, and acceptance commands).
+  - Intervenes only when OpenCode CLI hits two consecutive blockers or when low-level forensic/security judgment is needed.
+  - Performs the second-pass final review solely from `git diff` and OpenCode's self-review report against four red lines: (1) read-only / working-copy isolation preserved, (2) SQLite defensive hardening & zero panic leakage across boundaries, (3) zero copyleft dependencies, personal paths, or real evidence files, and (4) DTO/contract alignment. Executes local `git commit` once approved.
+- **OpenCode CLI (`opencode-go/deepseek-v4.1-flash`, Primary Implementer)**:
+  - Implements all Rust core crates, CLI, synthetic fixtures, unit/differential/benchmark tests, and M1–M6 functional UI.
+  - Must not alter top-level contracts unilaterally, write outside the allowlisted directories, or run `git push`.
+- **Mandatory First-Pass Self-Review (OpenCode CLI)**:
+  - Before reporting completion, OpenCode CLI must self-review its changes, fix any issues found, and attach real command outputs for:
+    - `cargo test` (including assertions that original evidence SHA-256 and mtime remain unchanged)
+    - `cargo clippy --all-targets -- -D warnings`
+    - `cargo deny check`
+    - `git diff --stat` plus a brief self-check confirmation on boundary panic handling and zero hardcoded personal paths.
+
