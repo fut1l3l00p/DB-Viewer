@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Portable & CLI (with SQLCipher)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Build fdbv CLI (release)
+        run: cargo build --release -p forensic-db-cli
+
+      - name: Build napi-rs native addon (release)
+        run: cargo build --release --manifest-path core/crates/napi-bridge/Cargo.toml
+
+      - name: Stage native addon and package Windows portable app
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path desktop\native | Out-Null
+          Copy-Item -Force core\crates\napi-bridge\target\release\forensic_db_napi.dll desktop\native\forensic-db-napi.node
+          Push-Location desktop
+          npm ci
+          npm run pack:dir
+          Pop-Location
+          Compress-Archive -Path desktop\release\win-unpacked\* -DestinationPath "ForensicDB-Viewer-${{ github.ref_name }}-windows-x64-portable.zip" -Force
+          Copy-Item -Force target\release\fdbv.exe "fdbv-${{ github.ref_name }}-windows-x64.exe"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            ForensicDB-Viewer-*-windows-x64-portable.zip
+            fdbv-*-windows-x64.exe
+
+  build-linux:
+    name: Build Linux CLI & Native Addon
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build fdbv CLI (release, with sqlcipher feature)
+        run: cargo build --release -p forensic-db-cli --features forensic-db-format-sqlite/sqlcipher
+
+      - name: Package Linux CLI
+        run: |
+          tar -czf "fdbv-${{ github.ref_name }}-linux-x64.tar.gz" -C target/release fdbv
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: fdbv-*-linux-x64.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*

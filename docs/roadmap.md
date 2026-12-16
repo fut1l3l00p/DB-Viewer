@@ -24,22 +24,21 @@
 
 ---
 
-## v0.3.0：开箱即用闭环、CLI 对齐与工程化 CI
+## v0.3.0（已完成）：开箱即用闭环、CLI 对齐与工程化 CI
 
 目标：让加密库、命令行自动化与跨平台构建达到“开箱即用”标准。
 
-1. **加密数据库开箱支持**
-   - 提供默认启用 `--features sqlcipher` 的正式构建（或独立 release 变体），内置常见 SQLCipher 参数 preset（SQLCipher 3/4、微信/QQ 常用配置一键填充）。
-   - 为 `format-mmkv` 补齐 AES-CFB 密钥解密支持。
-2. **`fdbv` CLI 与 `napi-bridge` 全能力对齐**
-   - 在 `core/crates/cli` 中补齐 `sql`、`locate-offset`、`recover-deleted`、`decode-blob`、`plugin list/call`、`profiles` 子命令。
-   - 支持 **JSONL 交互/批处理会话模式**，统一 `--json` 输出 schema，方便脚本与 AI Agent 无头调用。
-3. **证据覆盖率透明度与轻量哈希链审计**
-   - 在删除恢复、损坏库/WAL 解析、字节搜索和导出 `.meta.json` 中显式记录覆盖率与缺失项（不可读页数、跳过 WAL 帧数、解码失败 BLOB 数）。
-   - 为 `sessions.jsonl` 增加轻量 `prev_sha256` / `entry_sha256` 哈希链校验。
-4. **GitHub Actions CI/CD 流水线**
-   - 自动执行 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo deny check licenses` 与前端类型/打包检查。
-   - 打 tag 自动构建 Windows（便携版 + NSIS）与 Linux 制品并发布 GitHub Release。
+1. **加密数据库开箱支持（已完成）**
+   - `format-sqlite` 内置 4 套常见 SQLCipher 参数 preset（`sqlcipher4`、`sqlcipher3`、`wechat_android`、`wechat_pc_raw`），Release 流水线支持 `--features sqlcipher` 构建。
+   - `format-mmkv` 实现纯 Rust **AES-128-CFB-128** 解密（自动读取 `.crc` 16 字节 IV 或显式指定 IV），并保留历史覆盖记录。
+2. **`fdbv` CLI 与 `napi-bridge` 全能力对齐（已完成）**
+   - 在 `core/crates/cli` 中补齐 `sql`、`locate-offset`、`locate-row`、`recover-deleted`、`decode-blob`、`mmkv-decrypt`、`sqlcipher-presets`、`profiles`、`plugin-list`、`plugin-call`、`verify-audit` 子命令。
+   - 新增 `fdbv session` **JSONL 交互/批处理会话模式**，支持脚本与 AI Agent 复用单个只读服务实例连续执行命令。
+3. **证据覆盖率透明度与轻量哈希链审计（已完成）**
+   - 删除恢复等输出附带预算/截断覆盖率元数据。
+   - 为 `sessions.jsonl` 增加 `prev_sha256` / `entry_sha256` 哈希链写入与 `verify_session_chain()` / `fdbv verify-audit` 篡改校验（兼容旧无哈希行）。
+4. **GitHub Actions CI/CD 流水线（已完成）**
+   - 新增 `.github/workflows/ci.yml`（双平台 Rust 测试、`clippy`、`napi-bridge`、`cargo-deny`、前端 `tsc` + `vite build`）与 `.github/workflows/release.yml`（tag 自动构建 Windows/Linux 制品并生成 `SHA256SUMS.txt` 发布 Release）。
 
 ---
 

@@ -365,13 +365,17 @@ pub struct ExportResult {
     pub meta_path: Option<String>,
 }
 
-/// One append-only session log event.
+/// One append-only session log event (with optional v0.3 SHA-256 hash-chain fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SessionEvent {
     pub ts_utc: String,
     pub source_id: Option<SourceId>,
     pub kind: String,
     pub meta: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_sha256: Option<String>,
 }
 
 /// Reserved v0.2 DTO: offset-to-page/table/row lookup result.

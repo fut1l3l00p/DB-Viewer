@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{SecondsFormat, Utc};
 use forensic_db_byte_search::{search_bytes, search_reader, SearchOptions};
-use forensic_db_evidence::EvidenceManager;
+use forensic_db_evidence::{AuditChainReport, EvidenceManager};
 use forensic_db_export::{export_rows, ExportProvenance};
 use forensic_db_filter::ast::Expr;
 use forensic_db_filter::{compile_sqlite_where, eval_row, CompiledWhere, DEFAULT_TZ_OFFSET_SECS};
@@ -24,13 +24,14 @@ use forensic_db_format_leveldb::{
     parse_sstable_file,
 };
 use forensic_db_format_mmkv::{
-    mmkv_dataset_schema, mmkv_dataset_summary, parse_mmkv_file,
-    records_to_rows as mmkv_records_to_rows,
+    mmkv_dataset_schema, mmkv_dataset_summary, parse_mmkv_encrypted_file, parse_mmkv_file,
+    records_to_rows as mmkv_records_to_rows, MmkvRecord,
 };
 use forensic_db_format_plist::{flatten_plist_rows, parse_plist_file};
 use forensic_db_format_protobuf::decode_blob_chain;
 use forensic_db_format_sqlite::{
-    recover_deleted_fragments, RecoveredFragment, SqlitePageReader, SqliteSource,
+    recover_deleted_fragments, sqlcipher_presets, RecoveredFragment, SqlCipherPreset,
+    SqlitePageReader, SqliteSource,
 };
 use forensic_db_plugin_host::{
     builtin_profiles, discover_plugins, match_profiles, translate_offline, AppProfile,
@@ -353,6 +354,40 @@ impl CoreService {
         req: &TranslateRequest,
     ) -> Result<TranslateResponse, ServiceError> {
         translate_offline(req).map_err(ServiceError::Io)
+    }
+
+    /// Verify the SHA-256 hash chain of `sessions.jsonl`.
+    pub fn verify_session_chain(&self) -> Result<AuditChainReport, ServiceError> {
+        self.evidence.logger().verify_chain()
+    }
+
+    /// Return built-in SQLCipher presets for common forensic targets.
+    pub fn sqlcipher_presets(&self) -> Vec<SqlCipherPreset> {
+        sqlcipher_presets()
+    }
+
+    /// Decrypt and parse an AES-128-CFB encrypted MMKV file (using `.crc` IV or explicit 16-byte hex IV).
+    pub fn decrypt_mmkv(
+        &self,
+        path: &Path,
+        crypt_key: &str,
+        iv_hex: Option<&str>,
+    ) -> Result<Vec<MmkvRecord>, ServiceError> {
+        let iv_override = match iv_hex {
+            Some(h) => {
+                let bytes = decode_hex_str(h).map_err(ServiceError::InvalidArgument)?;
+                if bytes.len() != 16 {
+                    return Err(ServiceError::InvalidArgument(
+                        "MMKV IV hex must decode to exactly 16 bytes".to_string(),
+                    ));
+                }
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&bytes);
+                Some(arr)
+            }
+            None => None,
+        };
+        parse_mmkv_encrypted_file(path, crypt_key.as_bytes(), iv_override)
     }
 
     /// Discover installed out-of-process plugins in `plugins_dir`.

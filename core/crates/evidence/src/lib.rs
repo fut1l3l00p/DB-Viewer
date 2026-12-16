@@ -8,7 +8,7 @@
 mod logger;
 mod reader;
 
-pub use logger::SessionLogger;
+pub use logger::{AuditChainReport, SessionLogger};
 pub use reader::ReadOnlyFileView;
 
 use std::collections::{BTreeMap, HashMap};

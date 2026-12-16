@@ -10,6 +10,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::Aes128;
 use forensic_db_model::{FormatParser, ParserCapabilities};
 use forensic_db_service::{
     CellValue, DatasetId, DatasetKind, DatasetSchema, DatasetSummary, FieldSchema, RowData,
@@ -68,6 +70,92 @@ pub fn parse_mmkv_file(path: &Path) -> Result<Vec<MmkvRecord>, ServiceError> {
     file.read_to_end(&mut data)
         .map_err(|e| ServiceError::Io(format!("failed to read MMKV file: {e}")))?;
     parse_mmkv_bytes(&data)
+}
+
+/// Extract the 16-byte AES-CFB IV from a companion MMKV `.crc` file (bytes 12..28).
+pub fn read_mmkv_crc_iv(crc_path: &Path) -> Result<[u8; 16], ServiceError> {
+    let mut file = File::open(crc_path)
+        .map_err(|e| ServiceError::Io(format!("failed to open MMKV .crc file: {e}")))?;
+    let mut header = [0u8; 28];
+    file.read_exact(&mut header)
+        .map_err(|e| ServiceError::Corrupt(format!("MMKV .crc file too short for IV: {e}")))?;
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&header[12..28]);
+    Ok(iv)
+}
+
+/// Decrypt an AES-128-CFB-128 payload in place using MMKV's key padding rules
+/// (first 16 bytes of `crypt_key`, right-padded with zeros if shorter).
+pub fn decrypt_mmkv_aes_cfb128(ciphertext: &[u8], crypt_key: &[u8], iv: [u8; 16]) -> Vec<u8> {
+    let mut key_bytes = [0u8; 16];
+    let n = crypt_key.len().min(16);
+    key_bytes[..n].copy_from_slice(&crypt_key[..n]);
+    let cipher = Aes128::new(&key_bytes.into());
+
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut feedback = iv;
+    for chunk in ciphertext.chunks(16) {
+        let mut keystream = feedback.into();
+        cipher.encrypt_block(&mut keystream);
+        for (i, &ct_byte) in chunk.iter().enumerate() {
+            out.push(ct_byte ^ keystream[i]);
+        }
+        if chunk.len() == 16 {
+            feedback.copy_from_slice(chunk);
+        }
+    }
+    out
+}
+
+/// Decrypt and parse an AES-128-CFB encrypted MMKV file buffer.
+///
+/// MMKV stores the 4-byte LE `actual_size` header in plaintext and encrypts
+/// the payload starting at byte offset 4.
+pub fn parse_mmkv_encrypted_bytes(
+    data: &[u8],
+    crypt_key: &[u8],
+    iv: [u8; 16],
+) -> Result<Vec<MmkvRecord>, ServiceError> {
+    if data.len() < 4 {
+        return Err(ServiceError::Corrupt(
+            "file too small to contain MMKV 4-byte header".to_string(),
+        ));
+    }
+    let declared_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let payload_end = if declared_len == 0 {
+        data.len()
+    } else {
+        (4usize.saturating_add(declared_len)).min(data.len())
+    };
+    let decrypted_payload = decrypt_mmkv_aes_cfb128(&data[4..payload_end], crypt_key, iv);
+    let mut reconstructed = Vec::with_capacity(4 + decrypted_payload.len());
+    reconstructed.extend_from_slice(&(decrypted_payload.len() as u32).to_le_bytes());
+    reconstructed.extend_from_slice(&decrypted_payload);
+    parse_mmkv_bytes(&reconstructed)
+}
+
+/// Decrypt and parse an AES-128-CFB encrypted MMKV file on disk.
+///
+/// If `iv_override` is `None`, reads the 16-byte IV from `<path>.crc`.
+pub fn parse_mmkv_encrypted_file(
+    path: &Path,
+    crypt_key: &[u8],
+    iv_override: Option<[u8; 16]>,
+) -> Result<Vec<MmkvRecord>, ServiceError> {
+    let iv = match iv_override {
+        Some(v) => v,
+        None => {
+            let mut crc_os = path.as_os_str().to_os_string();
+            crc_os.push(".crc");
+            read_mmkv_crc_iv(Path::new(&crc_os))?
+        }
+    };
+    let mut file = File::open(path)
+        .map_err(|e| ServiceError::Io(format!("failed to open MMKV file: {e}")))?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .map_err(|e| ServiceError::Io(format!("failed to read MMKV file: {e}")))?;
+    parse_mmkv_encrypted_bytes(&data, crypt_key, iv)
 }
 
 pub fn parse_mmkv_bytes(data: &[u8]) -> Result<Vec<MmkvRecord>, ServiceError> {
@@ -257,5 +345,51 @@ mod tests {
         assert!(!recs[1].is_historical);
         assert_eq!(recs[1].value, b"new_val");
         assert!(!recs[2].is_historical);
+    }
+
+    fn encrypt_mmkv_aes_cfb128(plaintext: &[u8], crypt_key: &[u8], iv: [u8; 16]) -> Vec<u8> {
+        let mut key_bytes = [0u8; 16];
+        let n = crypt_key.len().min(16);
+        key_bytes[..n].copy_from_slice(&crypt_key[..n]);
+        let cipher = Aes128::new(&key_bytes.into());
+        let mut out = Vec::with_capacity(plaintext.len());
+        let mut feedback = iv;
+        for chunk in plaintext.chunks(16) {
+            let mut keystream = feedback.into();
+            cipher.encrypt_block(&mut keystream);
+            let mut ct_block = [0u8; 16];
+            for (i, &pt_byte) in chunk.iter().enumerate() {
+                let c = pt_byte ^ keystream[i];
+                out.push(c);
+                ct_block[i] = c;
+            }
+            if chunk.len() == 16 {
+                feedback = ct_block;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decrypts_aes_cfb128_mmkv_payload_and_parses_records() {
+        let mut payload = vec![0xff, 0xff, 0xff, 0x07];
+        for (k, v) in [("session_key", "secret_abc_123456"), ("env", "prod")] {
+            push_varint(&mut payload, k.len());
+            payload.extend_from_slice(k.as_bytes());
+            push_varint(&mut payload, v.len());
+            payload.extend_from_slice(v.as_bytes());
+        }
+        let key = b"my_mmkv_key";
+        let iv = [0x11u8; 16];
+        let ct = encrypt_mmkv_aes_cfb128(&payload, key, iv);
+        let mut file_buf = (ct.len() as u32).to_le_bytes().to_vec();
+        file_buf.extend_from_slice(&ct);
+
+        let recs = parse_mmkv_encrypted_bytes(&file_buf, key, iv).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].key, "session_key");
+        assert_eq!(recs[0].value, b"secret_abc_123456");
+        assert_eq!(recs[1].key, "env");
+        assert_eq!(recs[1].value, b"prod");
     }
 }

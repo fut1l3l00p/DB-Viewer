@@ -324,6 +324,8 @@ fn core_dtos_roundtrip() {
         source_id: Some(SourceId::new("src-1")),
         kind: "open".to_string(),
         meta,
+        prev_sha256: None,
+        entry_sha256: None,
     };
     assert_json_roundtrip(&event, None);
 

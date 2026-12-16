@@ -5,6 +5,7 @@
 //! original evidence is verified.
 
 use std::fmt::Write as _;
+use std::io::{self, BufRead, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -111,6 +112,61 @@ enum Command {
         #[arg(long, default_value_t = 28_800)]
         tz_offset: i32,
     },
+    /// Execute a read-only SQL query against a SQLite database.
+    Sql {
+        path: String,
+        sql: String,
+        #[arg(long, default_value_t = 500)]
+        limit: u32,
+    },
+    /// Map a raw file byte offset to its SQLite page, region, and table.
+    LocateOffset { path: String, offset: u64 },
+    /// Walk a SQLite Table B-Tree to locate the physical page and byte offset of a rowid.
+    LocateRow {
+        path: String,
+        dataset: String,
+        rowid: i64,
+    },
+    /// Scan SQLite freelist/freeblock/unallocated space for deleted text fragments.
+    RecoverDeleted {
+        path: String,
+        #[arg(long, default_value_t = 512)]
+        max_pages: u32,
+        #[arg(long, default_value_t = 500)]
+        max_results: usize,
+    },
+    /// Run recursive BLOB/Protobuf/compression decode chain on a file.
+    DecodeBlob {
+        path: String,
+        #[arg(long, default_value_t = 4)]
+        max_depth: u32,
+    },
+    /// Match built-in declarative App semantic profiles against a SQLite database.
+    Profiles { path: String },
+    /// Decrypt an AES-128-CFB encrypted MMKV file (using `.crc` IV or explicit 16-byte hex IV).
+    MmkvDecrypt {
+        path: PathBuf,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        iv_hex: Option<String>,
+    },
+    /// List built-in SQLCipher parameter presets.
+    SqlcipherPresets,
+    /// Discover installed out-of-process JSON-RPC 2.0 plugins.
+    PluginList { plugins_dir: PathBuf },
+    /// Invoke an out-of-process plugin over bidirectional JSON-RPC 2.0.
+    PluginCall {
+        plugins_dir: PathBuf,
+        plugin_id: String,
+        method: String,
+        #[arg(long, default_value = "{}")]
+        params_json: String,
+    },
+    /// Verify the SHA-256 hash chain of `sessions.jsonl` in `--work-dir`.
+    VerifyAudit,
+    /// Interactive / scriptable JSONL session mode (one JSON command per stdin line).
+    Session,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -188,9 +244,10 @@ enum Output {
         page: PageResult<ByteSearchHit>,
     },
     Export(ExportResult),
+    Json(serde_json::Value),
 }
 
-fn command_path(command: &Command) -> &str {
+fn command_path(command: &Command) -> Option<&str> {
     match command {
         Command::Info { path }
         | Command::Datasets { path, .. }
@@ -200,7 +257,19 @@ fn command_path(command: &Command) -> &str {
         | Command::Tree { path }
         | Command::Hex { path, .. }
         | Command::Search { path, .. }
-        | Command::Export { path, .. } => path,
+        | Command::Export { path, .. }
+        | Command::Sql { path, .. }
+        | Command::LocateOffset { path, .. }
+        | Command::LocateRow { path, .. }
+        | Command::RecoverDeleted { path, .. }
+        | Command::DecodeBlob { path, .. }
+        | Command::Profiles { path } => Some(path.as_str()),
+        Command::MmkvDecrypt { .. }
+        | Command::SqlcipherPresets
+        | Command::PluginList { .. }
+        | Command::PluginCall { .. }
+        | Command::VerifyAudit
+        | Command::Session => None,
     }
 }
 
@@ -211,7 +280,19 @@ fn main() -> ExitCode {
         Err(error) => return report_error(cli.json, &error),
     };
 
-    let path = command_path(&cli.command);
+    if matches!(cli.command, Command::Session) {
+        return run_jsonl_session(&service, cli.work_dir.as_ref(), cli.zero_copy);
+    }
+
+    let Some(path) = command_path(&cli.command) else {
+        return match run_standalone_command(&service, &cli.command) {
+            Ok(output) => match print_output(&output, cli.json) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => report_error(cli.json, &error),
+            },
+            Err(error) => report_error(cli.json, &error),
+        };
+    };
     let copy_dir = cli
         .work_dir
         .as_ref()
@@ -412,7 +493,210 @@ fn run_command(
             let result = service.export(&query_id, format.into_format(), options)?;
             Ok(Output::Export(result))
         }
+        Command::Sql { sql, limit, .. } => {
+            let res = service.execute_sql(&info.id, sql, *limit)?;
+            Ok(Output::Json(serde_json::to_value(res)?))
+        }
+        Command::LocateOffset { offset, .. } => {
+            let res = service.locate_offset(&info.id, *offset)?;
+            Ok(Output::Json(serde_json::to_value(res)?))
+        }
+        Command::LocateRow { dataset, rowid, .. } => {
+            let res = service.locate_row(&info.id, dataset, *rowid)?;
+            Ok(Output::Json(serde_json::to_value(res)?))
+        }
+        Command::RecoverDeleted {
+            max_pages,
+            max_results,
+            ..
+        } => {
+            let frags = service.recover_deleted(&info.id, *max_pages, *max_results)?;
+            Ok(Output::Json(serde_json::json!({
+                "source_id": info.id,
+                "max_pages_budget": max_pages,
+                "max_results_budget": max_results,
+                "recovered_count": frags.len(),
+                "truncated": frags.len() >= *max_results,
+                "fragments": frags,
+            })))
+        }
+        Command::DecodeBlob { max_depth, .. } => {
+            let nodes = service.decode_blob(&RawTarget::SourceMain(info.id.clone()), *max_depth)?;
+            Ok(Output::Json(serde_json::to_value(nodes)?))
+        }
+        Command::Profiles { .. } => {
+            let profiles = service.match_app_profiles(&info.id)?;
+            Ok(Output::Json(serde_json::to_value(profiles)?))
+        }
+        Command::MmkvDecrypt { .. }
+        | Command::SqlcipherPresets
+        | Command::PluginList { .. }
+        | Command::PluginCall { .. }
+        | Command::VerifyAudit
+        | Command::Session => unreachable!("handled before source open"),
     }
+}
+
+fn run_standalone_command(service: &CoreService, command: &Command) -> Result<Output, ServiceError> {
+    match command {
+        Command::SqlcipherPresets => {
+            let presets = service.sqlcipher_presets();
+            Ok(Output::Json(serde_json::to_value(presets)?))
+        }
+        Command::MmkvDecrypt { path, key, iv_hex } => {
+            let records = service.decrypt_mmkv(path, key, iv_hex.as_deref())?;
+            let items: Vec<serde_json::Value> = records
+                .into_iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "key": r.key,
+                        "value_utf8": String::from_utf8_lossy(&r.value),
+                        "value_hex": encode_hex(&r.value),
+                        "value_len": r.value.len(),
+                        "raw_offset": r.raw_offset,
+                        "is_historical": r.is_historical,
+                    })
+                })
+                .collect();
+            Ok(Output::Json(serde_json::json!({
+                "record_count": items.len(),
+                "records": items,
+            })))
+        }
+        Command::PluginList { plugins_dir } => {
+            let list = service.list_plugins(plugins_dir);
+            Ok(Output::Json(serde_json::to_value(list)?))
+        }
+        Command::PluginCall {
+            plugins_dir,
+            plugin_id,
+            method,
+            params_json,
+        } => {
+            let params: serde_json::Value = serde_json::from_str(params_json).map_err(|e| {
+                ServiceError::InvalidArgument(format!("invalid --params-json: {e}"))
+            })?;
+            let res = service.call_plugin(plugins_dir, plugin_id, method, params)?;
+            Ok(Output::Json(res))
+        }
+        Command::VerifyAudit => {
+            let report = service.verify_session_chain()?;
+            Ok(Output::Json(serde_json::to_value(report)?))
+        }
+        _ => unreachable!("handled via source-open path"),
+    }
+}
+
+fn run_jsonl_session(
+    service: &CoreService,
+    work_dir: Option<&PathBuf>,
+    zero_copy: bool,
+) -> ExitCode {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let copy_dir = work_dir.map(|d| d.to_string_lossy().into_owned());
+    let mut opened: Vec<forensic_db_service::SourceId> = Vec::new();
+
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Err(e) => serde_json::json!({ "ok": false, "error": format!("invalid json: {e}") }),
+            Ok(req) => {
+                let id = req.get("id").cloned();
+                let cmd = req.get("cmd").and_then(serde_json::Value::as_str).unwrap_or("");
+                let result: Result<serde_json::Value, ServiceError> = match cmd {
+                    "open" => {
+                        let path = req.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+                        let mode = if zero_copy {
+                            OpenMode::ZeroCopyImmutable
+                        } else {
+                            OpenMode::WorkingCopy { copy_dir: copy_dir.clone() }
+                        };
+                        service.open(path, mode).and_then(|info| {
+                            opened.push(info.id.clone());
+                            Ok(serde_json::to_value(info)?)
+                        })
+                    }
+                    "close" => {
+                        let sid = req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("");
+                        let sid = forensic_db_service::SourceId::new(sid.to_string());
+                        opened.retain(|existing| existing != &sid);
+                        service.close(&sid).map(|()| serde_json::json!({ "closed": true }))
+                    }
+                    "datasets" => {
+                        let sid = forensic_db_service::SourceId::new(
+                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        );
+                        service.list_datasets(&sid).and_then(|v| Ok(serde_json::to_value(v)?))
+                    }
+                    "sql" => {
+                        let sid = forensic_db_service::SourceId::new(
+                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        );
+                        let sql = req.get("sql").and_then(serde_json::Value::as_str).unwrap_or("");
+                        let limit = req.get("limit").and_then(serde_json::Value::as_u64).unwrap_or(500) as u32;
+                        service.execute_sql(&sid, sql, limit).and_then(|v| Ok(serde_json::to_value(v)?))
+                    }
+                    "locate_offset" => {
+                        let sid = forensic_db_service::SourceId::new(
+                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        );
+                        let offset = req.get("offset").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                        service.locate_offset(&sid, offset).and_then(|v| Ok(serde_json::to_value(v)?))
+                    }
+                    "locate_row" => {
+                        let sid = forensic_db_service::SourceId::new(
+                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        );
+                        let dataset = req.get("dataset").and_then(serde_json::Value::as_str).unwrap_or("");
+                        let rowid = req.get("rowid").and_then(serde_json::Value::as_i64).unwrap_or(0);
+                        service.locate_row(&sid, dataset, rowid).and_then(|v| Ok(serde_json::to_value(v)?))
+                    }
+                    "recover_deleted" => {
+                        let sid = forensic_db_service::SourceId::new(
+                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        );
+                        let max_pages = req.get("max_pages").and_then(serde_json::Value::as_u64).unwrap_or(512) as u32;
+                        let max_results = req.get("max_results").and_then(serde_json::Value::as_u64).unwrap_or(500) as usize;
+                        service.recover_deleted(&sid, max_pages, max_results).and_then(|v| Ok(serde_json::to_value(v)?))
+                    }
+                    "profiles" => {
+                        let sid = forensic_db_service::SourceId::new(
+                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        );
+                        service.match_app_profiles(&sid).and_then(|v| Ok(serde_json::to_value(v)?))
+                    }
+                    "verify_audit" => service.verify_session_chain().and_then(|v| Ok(serde_json::to_value(v)?)),
+                    "sqlcipher_presets" => Ok(serde_json::to_value(service.sqlcipher_presets()).unwrap_or(serde_json::Value::Null)),
+                    "quit" | "exit" => {
+                        let _ = writeln!(stdout, "{{\"ok\":true,\"bye\":true}}");
+                        let _ = stdout.flush();
+                        break;
+                    }
+                    other => Err(ServiceError::InvalidArgument(format!("unknown session cmd: {other}"))),
+                };
+                match result {
+                    Ok(val) => serde_json::json!({ "id": id, "ok": true, "result": val }),
+                    Err(err) => serde_json::json!({ "id": id, "ok": false, "error": err.to_string() }),
+                }
+            }
+        };
+        if let Ok(text) = serde_json::to_string(&response) {
+            let _ = writeln!(stdout, "{text}");
+            let _ = stdout.flush();
+        }
+    }
+
+    for sid in opened {
+        let _ = service.close(&sid);
+    }
+    ExitCode::SUCCESS
 }
 
 fn offset_label(offset_secs: i32) -> String {
@@ -477,6 +761,7 @@ fn print_output(output: &Output, json: bool) -> Result<(), ServiceError> {
                 }))?
             }
             Output::Export(result) => serde_json::to_string_pretty(result)?,
+            Output::Json(value) => serde_json::to_string_pretty(value)?,
         };
         println!("{text}");
         return Ok(());
@@ -570,6 +855,9 @@ fn print_output(output: &Output, json: bool) -> Result<(), ServiceError> {
             if let Some(meta_path) = &result.meta_path {
                 println!("meta_path: {meta_path}");
             }
+        }
+        Output::Json(value) => {
+            println!("{}", serde_json::to_string_pretty(value)?);
         }
     }
     Ok(())
