@@ -1,0 +1,583 @@
+{
+  "version": "1.0",
+  "spec": "docs/dsl-spec.md",
+  "display_timezone": "UTC+8",
+  "datasets": {
+    "messages": {
+      "fields": [
+        {"name": "id", "declared_type": "INTEGER", "storage_affinity": "INTEGER", "semantic": null, "pushdown": true},
+        {"name": "from", "declared_type": "TEXT", "storage_affinity": "TEXT", "semantic": null, "pushdown": true},
+        {"name": "timestamp", "declared_type": "INTEGER", "storage_affinity": "INTEGER", "semantic": {"kind": "timestamp", "epoch": "unix_s", "translatable": false}, "pushdown": true},
+        {"name": "body", "declared_type": "TEXT", "storage_affinity": "TEXT", "semantic": {"kind": "translatable", "epoch": null, "translatable": true}, "pushdown": true},
+        {"name": "message_type", "declared_type": "TEXT", "storage_affinity": "TEXT", "semantic": null, "pushdown": true},
+        {"name": "media_path", "declared_type": "TEXT", "storage_affinity": "TEXT", "semantic": null, "pushdown": true},
+        {"name": "score", "declared_type": "REAL", "storage_affinity": "REAL", "semantic": null, "pushdown": true},
+        {"name": "note", "declared_type": "TEXT", "storage_affinity": "TEXT", "semantic": null, "pushdown": false}
+      ],
+      "rows": [
+        {
+          "rowid": 1,
+          "values": {
+            "id": 1,
+            "from": "Alice",
+            "timestamp": 1735689600,
+            "body": "Hello 转账",
+            "message_type": "text",
+            "media_path": "/a.jpg",
+            "score": 1.5,
+            "note": "Alpha"
+          }
+        },
+        {
+          "rowid": 2,
+          "values": {
+            "id": 2,
+            "from": "Bob",
+            "timestamp": 1735776000,
+            "body": "密码 reset",
+            "message_type": "image",
+            "media_path": null,
+            "score": 2.0,
+            "note": "beta"
+          }
+        },
+        {
+          "rowid": 3,
+          "values": {
+            "id": 3,
+            "from": "alice",
+            "timestamp": 1735689599,
+            "body": "转账 100",
+            "message_type": "text",
+            "media_path": "/b.png",
+            "score": 3.5,
+            "note": null
+          }
+        },
+        {
+          "rowid": 4,
+          "values": {
+            "id": 4,
+            "from": "Charlie",
+            "timestamp": 1767225599,
+            "body": "普通消息",
+            "message_type": "file",
+            "media_path": "/c",
+            "score": 4.0,
+            "note": "Gamma"
+          }
+        },
+        {
+          "rowid": 5,
+          "values": {
+            "id": 5,
+            "from": null,
+            "timestamp": null,
+            "body": null,
+            "message_type": "text",
+            "media_path": "/d",
+            "score": null,
+            "note": "delta"
+          }
+        }
+      ]
+    },
+    "unicode_fields": {
+      "fields": [
+        {"name": "id", "declared_type": "INTEGER", "storage_affinity": "INTEGER", "semantic": null, "pushdown": true},
+        {"name": "send time", "declared_type": "INTEGER", "storage_affinity": "INTEGER", "semantic": {"kind": "timestamp", "epoch": "unix_s", "translatable": false}, "pushdown": true},
+        {"name": "发送者", "declared_type": "TEXT", "storage_affinity": "TEXT", "semantic": null, "pushdown": true}
+      ],
+      "rows": [
+        {
+          "rowid": 1,
+          "values": {"id": 1, "send time": 1735689600, "发送者": "Alice 张"}
+        },
+        {
+          "rowid": 2,
+          "values": {"id": 2, "send time": 1735689600, "发送者": "张三"}
+        },
+        {
+          "rowid": 3,
+          "values": {"id": 3, "send time": 1735689599, "发送者": "ALICE"}
+        },
+        {
+          "rowid": 4,
+          "values": {"id": 4, "send time": null, "发送者": null}
+        }
+      ]
+    },
+    "strict_cases": {
+      "fields": [
+        {"name": "id", "declared_type": "INTEGER", "storage_affinity": "INTEGER", "semantic": null, "pushdown": true},
+        {"name": "name", "declared_type": "TEXT", "storage_affinity": "TEXT", "semantic": null, "pushdown": true},
+        {"name": "score", "declared_type": "REAL", "storage_affinity": "REAL", "semantic": null, "pushdown": true},
+        {"name": "timestamp", "declared_type": "INTEGER", "storage_affinity": "INTEGER", "semantic": {"kind": "timestamp", "epoch": "unix_s", "translatable": false}, "pushdown": true}
+      ],
+      "rows": [
+        {
+          "rowid": 1,
+          "values": {"id": 123, "name": "123", "score": 1.0, "timestamp": 1735689600}
+        },
+        {
+          "rowid": 2,
+          "values": {"id": 456, "name": "abc", "score": 2.5, "timestamp": 1735776000}
+        }
+      ]
+    },
+    "bad_time": {
+      "fields": [
+        {"name": "id", "declared_type": "INTEGER", "storage_affinity": "INTEGER", "semantic": null, "pushdown": true},
+        {"name": "timestamp", "declared_type": "INTEGER", "storage_affinity": "INTEGER", "semantic": {"kind": "timestamp", "epoch": "unix_s", "translatable": false}, "pushdown": true}
+      ],
+      "rows": [
+        {
+          "rowid": 1,
+          "values": {"id": 1, "timestamp": 1735689600}
+        },
+        {
+          "rowid": 2,
+          "values": {"id": 2, "timestamp": "oops"}
+        }
+      ]
+    },
+    "mixed_storage": {
+      "fields": [
+        {"name": "id", "declared_type": "INTEGER", "storage_affinity": "INTEGER", "semantic": null, "pushdown": true},
+        {"name": "label", "declared_type": "TEXT", "storage_affinity": "TEXT", "semantic": null, "pushdown": true}
+      ],
+      "rows": [
+        {
+          "rowid": 1,
+          "values": {"id": 1, "label": "one"}
+        },
+        {
+          "rowid": 2,
+          "values": {"id": "1", "label": "text-id"}
+        },
+        {
+          "rowid": 3,
+          "values": {"id": 2, "label": "two"}
+        }
+      ]
+    }
+  },
+  "valid_parse": [
+    {
+      "id": "valid_001",
+      "expr": "from contains \"Alice\" and ts(timestamp) >= 2025-01-01 and body matches \"(?i)转账|密码\"",
+      "features": ["plan_v2.1_example_1", "contains", "and", "ts", "timestamp_literal", "matches"]
+    },
+    {
+      "id": "valid_002",
+      "expr": "message_type in {\"text\", \"image\"} and media_path is not null",
+      "features": ["plan_v2.1_example_2", "in_set", "is_not_null"]
+    },
+    {
+      "id": "valid_003",
+      "expr": "`send time` >= 2025-01-01T00:00:00+08:00",
+      "features": ["backtick_space_identifier", "timestamp_offset"]
+    },
+    {
+      "id": "valid_004",
+      "expr": "`发送者` icontains \"张\"",
+      "features": ["backtick_chinese_identifier", "icontains"]
+    },
+    {
+      "id": "valid_005",
+      "expr": "`and` == 1",
+      "features": ["backtick_reserved_identifier"]
+    },
+    {
+      "id": "valid_006",
+      "expr": "id == 123",
+      "features": ["int_literal", "eq"]
+    },
+    {
+      "id": "valid_007",
+      "expr": "id != 0 and score < 10.5",
+      "features": ["ne", "float_literal", "and", "lt"]
+    },
+    {
+      "id": "valid_008",
+      "expr": "a eq 1 or b ne 2",
+      "features": ["eq_keyword", "ne_keyword", "or"]
+    },
+    {
+      "id": "valid_009",
+      "expr": "not (flag == true) && !(media_path is null)",
+      "features": ["not_keyword", "bool_literal", "&&", "!"] 
+    },
+    {
+      "id": "valid_010",
+      "expr": "name starts_with \"A\" and name ends_with \"Z\"",
+      "features": ["starts_with", "ends_with"]
+    },
+    {
+      "id": "valid_011",
+      "expr": "body contains \"x\" or body icontains \"Y\"",
+      "features": ["contains", "icontains", "or"]
+    },
+    {
+      "id": "valid_012",
+      "expr": "deleted_at is null or deleted_at is not null",
+      "features": ["is_null", "is_not_null", "or"]
+    },
+    {
+      "id": "valid_013",
+      "expr": "len(text) == 3 and lower(text) == \"abc\" and upper(text) == \"ABC\"",
+      "features": ["len", "lower", "upper"]
+    },
+    {
+      "id": "valid_014",
+      "expr": "int(score) >= 1 and text(id) == \"42\"",
+      "features": ["int_conversion", "text_conversion"]
+    },
+    {
+      "id": "valid_015",
+      "expr": "ts(created_at) <= 2025-12-31T23:59:59Z",
+      "features": ["ts", "timestamp_utc"]
+    },
+    {
+      "id": "valid_016",
+      "expr": "id in {1, 2, 3}",
+      "features": ["in_set_int"]
+    },
+    {
+      "id": "valid_017",
+      "expr": "id >= -1 && id <= 1",
+      "features": ["negative_int", "&&", "lte"]
+    },
+    {
+      "id": "valid_018",
+      "expr": "a || b && c",
+      "features": ["precedence_or_and", "||"]
+    },
+    {
+      "id": "valid_019",
+      "expr": "not a == 1",
+      "features": ["precedence_not_below_comparison"]
+    }
+  ],
+  "syntax_errors": [
+    {
+      "id": "syn_001",
+      "expr": "name == \"Alice",
+      "expected_kind": "unterminated_string",
+      "span_start": 8,
+      "span_end": 14
+    },
+    {
+      "id": "syn_002",
+      "expr": "`send time == 1",
+      "expected_kind": "unterminated_identifier",
+      "span_start": 0,
+      "span_end": 15
+    },
+    {
+      "id": "syn_003",
+      "expr": "from contains",
+      "expected_kind": "missing_operand",
+      "span_start": 13,
+      "span_end": 13
+    },
+    {
+      "id": "syn_004",
+      "expr": "id in {}",
+      "expected_kind": "empty_set",
+      "span_start": 6,
+      "span_end": 8
+    },
+    {
+      "id": "syn_005",
+      "expr": "id = 1",
+      "expected_kind": "unexpected_token",
+      "span_start": 3,
+      "span_end": 4
+    },
+    {
+      "id": "syn_006",
+      "expr": "ts(t) >= 2025-13-40",
+      "expected_kind": "invalid_timestamp",
+      "span_start": 9,
+      "span_end": 19
+    },
+    {
+      "id": "syn_007",
+      "expr": "foo(id) == 1",
+      "expected_kind": "unknown_function",
+      "span_start": 0,
+      "span_end": 3
+    },
+    {
+      "id": "syn_008",
+      "expr": "a == 1 == 2",
+      "expected_kind": "chained_comparison",
+      "span_start": 7,
+      "span_end": 9
+    },
+    {
+      "id": "syn_009",
+      "expr": "(a == 1",
+      "expected_kind": "unmatched_paren",
+      "span_start": 0,
+      "span_end": 1
+    },
+    {
+      "id": "syn_010",
+      "expr": "name == \"a\\q\"",
+      "expected_kind": "invalid_escape",
+      "span_start": 10,
+      "span_end": 12
+    },
+    {
+      "id": "syn_011",
+      "expr": "is_null(deleted_at)",
+      "expected_kind": "unknown_function",
+      "span_start": 0,
+      "span_end": 7
+    }
+  ],
+  "type_mismatch": [
+    {
+      "id": "mismatch_001",
+      "description": "Text literal compared with integer column values: false per row + mismatch counter.",
+      "dataset": "strict_cases",
+      "expr": "id == \"123\"",
+      "expected_row_ids": [],
+      "expected_type_mismatch_count": 2,
+      "pushdown_expected": true
+    },
+    {
+      "id": "mismatch_002",
+      "description": "Integer literal compared with text column values.",
+      "dataset": "strict_cases",
+      "expr": "name == 123",
+      "expected_row_ids": [],
+      "expected_type_mismatch_count": 2,
+      "pushdown_expected": true
+    },
+    {
+      "id": "mismatch_003",
+      "description": "Strict typing keeps REAL and INTEGER distinct: real values vs integer literal.",
+      "dataset": "strict_cases",
+      "expr": "score == 1",
+      "expected_row_ids": [],
+      "expected_type_mismatch_count": 2,
+      "pushdown_expected": true
+    },
+    {
+      "id": "mismatch_004",
+      "description": "lower() requires text input; integer rows are type mismatches.",
+      "dataset": "strict_cases",
+      "expr": "lower(id) == \"123\"",
+      "expected_row_ids": [],
+      "expected_type_mismatch_count": 2,
+      "pushdown_expected": false
+    },
+    {
+      "id": "mismatch_005",
+      "description": "ts() on a text value stored in a timestamp-semantic column is a runtime mismatch; integer row still matches.",
+      "dataset": "bad_time",
+      "expr": "ts(timestamp) >= 2025-01-01T00:00:00Z",
+      "expected_row_ids": [1],
+      "expected_type_mismatch_count": 1,
+      "pushdown_expected": true
+    },
+    {
+      "id": "mismatch_006",
+      "description": "Column declared INTEGER but one row stores TEXT '1': strict comparison excludes and counts mismatch.",
+      "dataset": "mixed_storage",
+      "expr": "id != 1",
+      "expected_row_ids": [3],
+      "expected_type_mismatch_count": 1,
+      "pushdown_expected": true
+    }
+  ],
+  "differential_eval": [
+    {
+      "id": "diff_001",
+      "dataset": "messages",
+      "expr": "from contains \"Alice\" and ts(timestamp) >= 2025-01-01 and body matches \"(?i)转账|密码\"",
+      "expected_row_ids": [1],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_002",
+      "dataset": "messages",
+      "expr": "message_type in {\"text\", \"image\"} and media_path is not null",
+      "expected_row_ids": [1, 3, 5],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_003",
+      "dataset": "messages",
+      "expr": "from icontains \"alice\" and media_path is not null",
+      "expected_row_ids": [1, 3],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_004",
+      "dataset": "messages",
+      "expr": "id in {1, 3, 5}",
+      "expected_row_ids": [1, 3, 5],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_005",
+      "dataset": "messages",
+      "expr": "media_path is null",
+      "expected_row_ids": [2],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_006",
+      "dataset": "messages",
+      "expr": "body contains \"转账\"",
+      "expected_row_ids": [1, 3],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_007",
+      "dataset": "messages",
+      "expr": "body matches \"(?i)转账|密码\"",
+      "expected_row_ids": [1, 2, 3],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_008",
+      "dataset": "messages",
+      "expr": "from starts_with \"A\" and from ends_with \"e\"",
+      "expected_row_ids": [1],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_009",
+      "dataset": "messages",
+      "expr": "not (message_type == \"text\")",
+      "expected_row_ids": [2, 4],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_010",
+      "dataset": "messages",
+      "expr": "!((id < 2) or (message_type in {\"file\", \"image\"}))",
+      "expected_row_ids": [3, 5],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_011",
+      "dataset": "messages",
+      "expr": "lower(from) == \"alice\"",
+      "expected_row_ids": [1, 3],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": false
+    },
+    {
+      "id": "diff_012",
+      "dataset": "messages",
+      "expr": "len(body) >= 8",
+      "expected_row_ids": [1, 2],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": false
+    },
+    {
+      "id": "diff_013",
+      "dataset": "messages",
+      "expr": "int(id) == 1",
+      "expected_row_ids": [1],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": false
+    },
+    {
+      "id": "diff_014",
+      "dataset": "messages",
+      "expr": "text(id) == \"2\"",
+      "expected_row_ids": [2],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": false
+    },
+    {
+      "id": "diff_015",
+      "dataset": "messages",
+      "expr": "note icontains \"alpha\"",
+      "expected_row_ids": [1],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": false
+    },
+    {
+      "id": "diff_016",
+      "dataset": "messages",
+      "expr": "ts(timestamp) >= 2025-01-01T00:00:00+08:00 and ts(timestamp) < 2025-01-02T00:00:00+08:00",
+      "expected_row_ids": [1, 3],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_017",
+      "dataset": "messages",
+      "expr": "ts(timestamp) >= 2025-12-31T23:59:59Z",
+      "expected_row_ids": [4],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_018",
+      "dataset": "mixed_storage",
+      "expr": "id == 1",
+      "expected_row_ids": [1],
+      "expected_type_mismatch_count": 1,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_019",
+      "dataset": "mixed_storage",
+      "expr": "id >= 1 and label contains \"o\"",
+      "expected_row_ids": [1, 3],
+      "expected_type_mismatch_count": 1,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_020",
+      "dataset": "mixed_storage",
+      "expr": "int(id) == 1",
+      "expected_row_ids": [1, 2],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": false
+    },
+    {
+      "id": "diff_021",
+      "dataset": "unicode_fields",
+      "expr": "`send time` >= 2025-01-01T00:00:00Z and `发送者` icontains \"alice\"",
+      "expected_row_ids": [1],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_022",
+      "dataset": "unicode_fields",
+      "expr": "`发送者` contains \"张\"",
+      "expected_row_ids": [1, 2],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    },
+    {
+      "id": "diff_023",
+      "dataset": "unicode_fields",
+      "expr": "`send time` is null",
+      "expected_row_ids": [4],
+      "expected_type_mismatch_count": 0,
+      "pushdown_expected": true
+    }
+  ]
+}

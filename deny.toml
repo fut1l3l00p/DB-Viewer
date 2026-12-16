@@ -1,0 +1,46 @@
+# cargo-deny configuration (compatible with cargo-deny 0.14+ / 0.16+).
+# Policy: permissive licenses plus MPL-2.0 for unmodified Tauri transitive
+# crates (see comment in [licenses]). GPL, LGPL, AGPL and any other license
+# not listed under [licenses].allow are rejected.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "warn"
+ignore = []
+
+[licenses]
+# GPL, LGPL and AGPL remain strictly prohibited.
+# MPL-2.0 is allowed ONLY because Spike 3 found 5 unmodified MPL-2.0
+# transitive crates in tauri 2.13.1 (file-level weak copyleft; no changes to
+# those crates): cssparser, cssparser-macros, dtoa-short, option-ext, selectors.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "BSL-1.0",
+    "Unlicense",
+    "CC0-1.0",
+    "0BSD",
+    "OpenSSL",
+    "MPL-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

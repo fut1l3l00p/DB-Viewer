@@ -1,0 +1,16 @@
+//! Core contract crate for ForensicDB Viewer (M0).
+//!
+//! Exposes the stable [`Service`] trait, DTOs, and error types shared by the
+//! Tauri IPC adapter, the optional HTTP adapter, and the CLI. No format
+//! parsing or SQL generation lives here.
+
+pub mod dto;
+pub mod error;
+pub mod service;
+
+pub use dto::*;
+pub use error::ServiceError;
+pub use service::Service;
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+exclude = ["spikes/spike2-sqlcipher", "spikes/spike3-tauri-ipc", "spikes/spike5-ts-gen"]
+members = [
+    "core/crates/service",
+    "spikes/m0-spikes",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
