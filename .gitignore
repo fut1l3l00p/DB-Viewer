@@ -1,0 +1,41 @@
+# Rust / Cargo
+target/
+**/*.rs.bk
+Cargo.lock
+
+# Node / Vite / Tauri
+node_modules/
+dist/
+dist-ssr/
+*.tsbuildinfo
+ui/src-tauri/gen/
+ui/src-tauri/target/
+
+# Forensic safety & local secrets (never commit real evidence, keys or local paths)
+local.toml
+*.local.toml
+.env
+.env.*
+_work/
+work/
+sidecar/
+*.key
+*.pem
+
+# Ignore loose database / evidence files by default; allow synthetic fixtures only
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+*.plist
+*.crypt*
+!tests/fixtures/**
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
