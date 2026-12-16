@@ -4,7 +4,7 @@ use crate::dto::{
     ByteSearchHit, ByteSearchMode, CountResult, DatasetId, DatasetSchema, DatasetSummary,
     ExportFormat, ExportOptions, ExportResult, FieldSchema, FilterValidation, HashState, OpenMode,
     PageResult, QueryId, QueryRequest, RawTarget, RowData, SearchId, SessionEvent, SourceId,
-    SourceInfo, VerifyReport, ViewMode,
+    SourceInfo, TreeNode, VerifyReport, ViewMode,
 };
 use crate::error::ServiceError;
 
@@ -27,6 +27,11 @@ pub trait Service {
         source_id: &SourceId,
         dataset_id: &DatasetId,
     ) -> Result<DatasetSchema, ServiceError>;
+    fn get_tree(
+        &self,
+        source_id: &SourceId,
+        dataset_id: &DatasetId,
+    ) -> Result<TreeNode, ServiceError>;
     fn set_view_mode(
         &self,
         source_id: &SourceId,

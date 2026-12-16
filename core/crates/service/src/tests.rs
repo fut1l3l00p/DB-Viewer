@@ -436,6 +436,7 @@ fn ts_rs_exports_all_dtos_without_errors() {
     export!(SessionEvent);
     export!(LocateResult);
     export!(RegionSpan);
+    export!(TreeNode);
     export!(DecodeNode);
     export!(ServiceError);
 

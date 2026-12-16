@@ -1,0 +1,202 @@
+//! Thin Tauri 2 IPC adapter over the stable `forensic-db-service` contract.
+//!
+//! No SQL construction, format parsing or evidence handling logic lives here:
+//! every command forwards directly to `CoreService`.
+
+use std::sync::Arc;
+
+use forensic_db_core::CoreService;
+use forensic_db_service::{
+    CountResult, DatasetId, DatasetSchema, DatasetSummary, HashState, OpenMode, PageResult,
+    QueryRequest, RawTarget, RowData, Service, SessionEvent, SourceId, SourceInfo, TreeNode,
+    VerifyReport, ViewMode,
+};
+use tauri::ipc::Response;
+use tauri::{Manager, State};
+
+type SharedService<'a> = State<'a, Arc<CoreService>>;
+
+#[tauri::command(rename_all = "snake_case")]
+fn open_source(
+    state: SharedService<'_>,
+    path: String,
+    zero_copy: bool,
+    copy_dir: Option<String>,
+) -> Result<SourceInfo, String> {
+    let mode = if zero_copy {
+        OpenMode::ZeroCopyImmutable
+    } else {
+        OpenMode::WorkingCopy { copy_dir }
+    };
+    state.open(&path, mode).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn close_source(state: SharedService<'_>, source_id: String) -> Result<VerifyReport, String> {
+    let id = SourceId::new(source_id);
+    let report = state.verify(&id).map_err(|error| error.to_string())?;
+    state.close(&id).map_err(|error| error.to_string())?;
+    Ok(report)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn verify_source(state: SharedService<'_>, source_id: String) -> Result<VerifyReport, String> {
+    state
+        .verify(&SourceId::new(source_id))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn hash_status(state: SharedService<'_>, source_id: String) -> Result<HashState, String> {
+    state
+        .hash_status(&SourceId::new(source_id))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn list_sources(state: SharedService<'_>) -> Result<Vec<SourceInfo>, String> {
+    state.list_sources().map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn list_datasets(
+    state: SharedService<'_>,
+    source_id: String,
+) -> Result<Vec<DatasetSummary>, String> {
+    state
+        .list_datasets(&SourceId::new(source_id))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn get_schema(
+    state: SharedService<'_>,
+    source_id: String,
+    dataset_id: String,
+) -> Result<DatasetSchema, String> {
+    state
+        .schema(&SourceId::new(source_id), &DatasetId::new(dataset_id))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn get_tree(
+    state: SharedService<'_>,
+    source_id: String,
+    dataset_id: String,
+) -> Result<TreeNode, String> {
+    state
+        .get_tree(&SourceId::new(source_id), &DatasetId::new(dataset_id))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn set_view_mode(
+    state: SharedService<'_>,
+    source_id: String,
+    mode: ViewMode,
+) -> Result<SourceInfo, String> {
+    state
+        .set_view_mode(&SourceId::new(source_id), mode)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn query_page(
+    state: SharedService<'_>,
+    source_id: String,
+    dataset_id: String,
+    cursor: Option<String>,
+    limit: u32,
+) -> Result<PageResult<RowData>, String> {
+    let query_id = state
+        .query(QueryRequest {
+            source_id: SourceId::new(source_id),
+            dataset_id: DatasetId::new(dataset_id),
+            filter: None,
+            sort: Vec::new(),
+            page_size: Some(limit),
+        })
+        .map_err(|error| error.to_string())?;
+    state
+        .fetch(&query_id, cursor, limit)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn count_dataset(
+    state: SharedService<'_>,
+    source_id: String,
+    dataset_id: String,
+) -> Result<CountResult, String> {
+    let query_id = state
+        .query(QueryRequest {
+            source_id: SourceId::new(source_id),
+            dataset_id: DatasetId::new(dataset_id),
+            filter: None,
+            sort: Vec::new(),
+            page_size: None,
+        })
+        .map_err(|error| error.to_string())?;
+    state
+        .count(&query_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn raw_size(state: SharedService<'_>, target: RawTarget) -> Result<u64, String> {
+    state.raw_size(&target).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn raw_read_binary(
+    state: SharedService<'_>,
+    target: RawTarget,
+    offset: u64,
+    len: usize,
+) -> Result<Response, String> {
+    let bytes = state
+        .raw_read(&target, offset, len)
+        .map_err(|error| error.to_string())?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn get_session_log(
+    state: SharedService<'_>,
+    source_id: Option<String>,
+) -> Result<Vec<SessionEvent>, String> {
+    let id = source_id.map(SourceId::new);
+    state
+        .session_log(id.as_ref())
+        .map_err(|error| error.to_string())
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let service = CoreService::new(None)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            app.manage(Arc::new(service));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            open_source,
+            close_source,
+            verify_source,
+            hash_status,
+            list_sources,
+            list_datasets,
+            get_schema,
+            get_tree,
+            set_view_mode,
+            query_page,
+            count_dataset,
+            raw_size,
+            raw_read_binary,
+            get_session_log
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running ForensicDB Viewer");
+}

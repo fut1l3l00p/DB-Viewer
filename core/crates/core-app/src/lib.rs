@@ -1,0 +1,952 @@
+//! Core service implementation for ForensicDB Viewer (M1).
+//!
+//! Combines evidence intake/working-copy isolation, format sniffing (SQLite,
+//! plist and raw fallback), view-mode switching and an LRU-capped query store.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use forensic_db_evidence::EvidenceManager;
+use forensic_db_format_plist::{flatten_plist_rows, is_plist_header, parse_plist_file};
+use forensic_db_format_sqlite::{is_sqlite_header, SqliteSource};
+use forensic_db_service::{
+    BlobRefId, ByteSearchHit, ByteSearchMode, Capabilities, CellValue, CountResult, DatasetId,
+    DatasetKind, DatasetSchema, DatasetSummary, ExportFormat, ExportOptions, ExportResult,
+    FieldSchema, FilterValidation, HashState, OpenMode, PageResult, QueryId, QueryRequest,
+    RawTarget, RowData, SearchId, Service, ServiceError, SessionEvent, SourceId, SourceInfo,
+    TreeNode, VerifyReport, ViewMode,
+};
+
+const SNIFF_BYTES: usize = 64;
+const MAX_RAW_READ_BYTES: usize = 16 * 1024 * 1024;
+const QUERY_CACHE_CAPACITY: usize = 64;
+const PLIST_DATASET_ID: &str = "root";
+const RAW_DATASET_ID: &str = "raw";
+
+static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn generate_query_id() -> QueryId {
+    let counter = NEXT_QUERY_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    QueryId::new(format!("q-{}-{nanos}-{counter}", std::process::id()))
+}
+
+fn read_lock<'a, T>(
+    lock: &'a RwLock<T>,
+    label: &str,
+) -> Result<RwLockReadGuard<'a, T>, ServiceError> {
+    lock.read()
+        .map_err(|_| ServiceError::Internal(format!("{label} lock poisoned")))
+}
+
+fn write_lock<'a, T>(
+    lock: &'a RwLock<T>,
+    label: &str,
+) -> Result<RwLockWriteGuard<'a, T>, ServiceError> {
+    lock.write()
+        .map_err(|_| ServiceError::Internal(format!("{label} lock poisoned")))
+}
+
+fn mutex_lock<'a, T>(lock: &'a Mutex<T>, label: &str) -> Result<MutexGuard<'a, T>, ServiceError> {
+    lock.lock()
+        .map_err(|_| ServiceError::Internal(format!("{label} lock poisoned")))
+}
+
+enum Backend {
+    Sqlite(SqliteSource),
+    Plist { tree: TreeNode, rows: Vec<RowData> },
+    Raw,
+}
+
+struct SourceEntry {
+    source_id: SourceId,
+    original_path: PathBuf,
+    open_path: PathBuf,
+    wal_path: PathBuf,
+    name: String,
+    size_bytes: u64,
+    mtime_unix_nanos: Option<i128>,
+    format: String,
+    mode: OpenMode,
+    working_copy_dir: Option<PathBuf>,
+    view_mode: RwLock<ViewMode>,
+    backend: RwLock<Backend>,
+}
+
+struct QueryEntry {
+    source_id: SourceId,
+    dataset_id: DatasetId,
+    sort: Vec<forensic_db_service::SortSpec>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct QueryStore {
+    entries: HashMap<QueryId, Arc<QueryEntry>>,
+    order: VecDeque<QueryId>,
+    capacity: usize,
+}
+
+impl QueryStore {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn insert(&mut self, id: QueryId, entry: Arc<QueryEntry>) {
+        while self.entries.len() >= self.capacity {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.entries.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(id.clone());
+        self.entries.insert(id, entry);
+    }
+
+    fn get(&mut self, id: &QueryId) -> Option<Arc<QueryEntry>> {
+        let entry = self.entries.get(id).cloned()?;
+        if let Some(position) = self.order.iter().position(|existing| existing == id) {
+            if let Some(found) = self.order.remove(position) {
+                self.order.push_back(found);
+            }
+        }
+        Some(entry)
+    }
+
+    fn remove_source(&mut self, source_id: &SourceId) {
+        self.entries
+            .retain(|_, entry| &entry.source_id != source_id);
+        let entries = &self.entries;
+        self.order.retain(|id| entries.contains_key(id));
+    }
+}
+
+/// M1 implementation of the stable [`Service`] contract.
+pub struct CoreService {
+    evidence: EvidenceManager,
+    sources: RwLock<HashMap<SourceId, Arc<SourceEntry>>>,
+    queries: Mutex<QueryStore>,
+    blobs: Mutex<HashMap<BlobRefId, SourceId>>,
+}
+
+impl CoreService {
+    /// Create a service rooted at `sidecar_root` (working copies and session
+    /// log live below this directory).
+    pub fn new(sidecar_root: Option<PathBuf>) -> Result<Self, ServiceError> {
+        Ok(Self {
+            evidence: EvidenceManager::new(sidecar_root),
+            sources: RwLock::new(HashMap::new()),
+            queries: Mutex::new(QueryStore::new(QUERY_CACHE_CAPACITY)),
+            blobs: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Block until the background original-evidence hash finishes.
+    pub fn wait_hash(&self, source_id: &SourceId) -> Result<HashState, ServiceError> {
+        self.evidence.wait_hash(source_id)
+    }
+
+    fn get_source(&self, source_id: &SourceId) -> Result<Arc<SourceEntry>, ServiceError> {
+        let map = read_lock(&self.sources, "sources")?;
+        map.get(source_id).cloned().ok_or_else(|| {
+            ServiceError::NotFound(format!("evidence source is not open: {source_id}"))
+        })
+    }
+
+    fn get_query(&self, query_id: &QueryId) -> Result<Arc<QueryEntry>, ServiceError> {
+        let mut store = mutex_lock(&self.queries, "queries")?;
+        store
+            .get(query_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("query not found: {query_id}")))
+    }
+
+    fn build_info(&self, entry: &SourceEntry) -> Result<SourceInfo, ServiceError> {
+        let hash_state = self.evidence.hash_status(&entry.source_id)?;
+        let sha256 = match &hash_state {
+            HashState::Ready { sha256 } => Some(sha256.clone()),
+            _ => None,
+        };
+        let view_mode = read_lock(&entry.view_mode, "view_mode")?.clone();
+        let supports_wal_views = entry.format == "sqlite";
+        Ok(SourceInfo {
+            id: entry.source_id.clone(),
+            path: entry.original_path.display().to_string(),
+            name: entry.name.clone(),
+            size_bytes: entry.size_bytes,
+            mtime_unix_ms: entry
+                .mtime_unix_nanos
+                .and_then(|nanos| i64::try_from(nanos / 1_000_000).ok()),
+            sha256,
+            hash_state,
+            format: entry.format.clone(),
+            view_mode,
+            read_only: true,
+            working_copy_dir: entry
+                .working_copy_dir
+                .as_ref()
+                .map(|dir| dir.display().to_string()),
+            capabilities: Capabilities {
+                read_only: true,
+                can_write: false,
+                supports_wal_views,
+                supports_sqlcipher: false,
+            },
+        })
+    }
+
+    fn register_blobs(&self, source_id: &SourceId, rows: &[RowData]) -> Result<(), ServiceError> {
+        let mut registry = mutex_lock(&self.blobs, "blobs")?;
+        for row in rows {
+            for value in &row.values {
+                if let CellValue::BlobRef { id, .. } = value {
+                    registry.insert(id.clone(), source_id.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn find_blob_source(&self, blob_id: &BlobRefId) -> Result<Arc<SourceEntry>, ServiceError> {
+        let source_id = {
+            let registry = mutex_lock(&self.blobs, "blobs")?;
+            registry.get(blob_id).cloned()
+        }
+        .ok_or_else(|| ServiceError::NotFound(format!("blob reference not found: {blob_id}")))?;
+        self.get_source(&source_id)
+    }
+}
+
+impl Service for CoreService {
+    fn open(&self, path: &str, mode: OpenMode) -> Result<SourceInfo, ServiceError> {
+        if path.trim().is_empty() {
+            return Err(ServiceError::InvalidArgument(
+                "evidence path must not be empty".to_string(),
+            ));
+        }
+        let original_path = PathBuf::from(path);
+        let prepared = self.evidence.open_evidence(&original_path, mode.clone())?;
+        let source_id = prepared.source_id.clone();
+
+        let mut header = Vec::with_capacity(SNIFF_BYTES);
+        let header_result = File::open(&prepared.open_path)
+            .map_err(|error| {
+                ServiceError::Io(format!(
+                    "failed to open prepared evidence {}: {error}",
+                    prepared.open_path.display()
+                ))
+            })
+            .and_then(|file| {
+                file.take(SNIFF_BYTES as u64)
+                    .read_to_end(&mut header)
+                    .map(|_| ())
+                    .map_err(|error| {
+                        ServiceError::Io(format!(
+                            "failed to read evidence header {}: {error}",
+                            prepared.open_path.display()
+                        ))
+                    })
+            });
+
+        let built = header_result.and_then(|()| {
+            if is_sqlite_header(&header) {
+                let view_mode = match prepared.mode {
+                    OpenMode::WorkingCopy { .. } => ViewMode::MainWithWal,
+                    OpenMode::ZeroCopyImmutable => ViewMode::MainOnly,
+                };
+                let sqlite = SqliteSource::open(
+                    source_id.clone(),
+                    prepared.open_path.clone(),
+                    view_mode.clone(),
+                )?;
+                Ok((Backend::Sqlite(sqlite), view_mode, "sqlite".to_string()))
+            } else if is_plist_header(&header) {
+                let tree = parse_plist_file(&prepared.open_path)?;
+                let rows = flatten_plist_rows(&tree);
+                Ok((
+                    Backend::Plist { tree, rows },
+                    ViewMode::MainWithWal,
+                    "plist".to_string(),
+                ))
+            } else {
+                let extension = original_path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(str::to_ascii_lowercase);
+                let format = match extension.as_deref() {
+                    Some("db" | "sqlite" | "sqlite3") => "unknown-or-encrypted",
+                    _ => "raw",
+                };
+                Ok((Backend::Raw, ViewMode::MainWithWal, format.to_string()))
+            }
+        });
+
+        let (backend, view_mode, format) = match built {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = self.evidence.close_evidence(&source_id);
+                return Err(error);
+            }
+        };
+
+        let name = original_path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| original_path.display().to_string());
+        let wal_path = companion_path(&prepared.open_path, "-wal");
+        let entry = Arc::new(SourceEntry {
+            source_id: source_id.clone(),
+            original_path: prepared.original_path.clone(),
+            open_path: prepared.open_path.clone(),
+            wal_path,
+            name,
+            size_bytes: prepared.size_bytes,
+            mtime_unix_nanos: prepared.mtime_unix_nanos,
+            format,
+            mode,
+            working_copy_dir: prepared.working_copy_dir.clone(),
+            view_mode: RwLock::new(view_mode),
+            backend: RwLock::new(backend),
+        });
+
+        {
+            let mut map = write_lock(&self.sources, "sources")?;
+            map.insert(source_id, entry.clone());
+        }
+        self.build_info(&entry)
+    }
+
+    fn close(&self, source_id: &SourceId) -> Result<(), ServiceError> {
+        let removed = {
+            let mut map = write_lock(&self.sources, "sources")?;
+            map.remove(source_id)
+        };
+        if removed.is_none() {
+            return Err(ServiceError::NotFound(format!(
+                "evidence source is not open: {source_id}"
+            )));
+        }
+        drop(removed);
+
+        let report = self.evidence.close_evidence(source_id)?;
+        {
+            let mut store = mutex_lock(&self.queries, "queries")?;
+            store.remove_source(source_id);
+        }
+        {
+            let mut registry = mutex_lock(&self.blobs, "blobs")?;
+            registry.retain(|_, registered| registered != source_id);
+        }
+        let _ = report;
+        Ok(())
+    }
+
+    fn verify(&self, source_id: &SourceId) -> Result<VerifyReport, ServiceError> {
+        self.evidence.verify_original(source_id, true)
+    }
+
+    fn hash_status(&self, source_id: &SourceId) -> Result<HashState, ServiceError> {
+        self.evidence.hash_status(source_id)
+    }
+
+    fn list_sources(&self) -> Result<Vec<SourceInfo>, ServiceError> {
+        let entries: Vec<Arc<SourceEntry>> = {
+            let map = read_lock(&self.sources, "sources")?;
+            map.values().cloned().collect()
+        };
+        let mut infos = Vec::with_capacity(entries.len());
+        for entry in entries {
+            infos.push(self.build_info(&entry)?);
+        }
+        infos.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(infos)
+    }
+
+    fn list_datasets(&self, source_id: &SourceId) -> Result<Vec<DatasetSummary>, ServiceError> {
+        let source = self.get_source(source_id)?;
+        let backend = read_lock(&source.backend, "backend")?;
+        match &*backend {
+            Backend::Sqlite(sqlite) => sqlite.list_datasets(),
+            Backend::Plist { rows, .. } => Ok(vec![DatasetSummary {
+                id: DatasetId::new(PLIST_DATASET_ID),
+                source_id: source_id.clone(),
+                name: PLIST_DATASET_ID.to_string(),
+                kind: DatasetKind::PlistRoot,
+                row_count_estimate: Some(rows.len() as u64),
+            }]),
+            Backend::Raw => Ok(vec![DatasetSummary {
+                id: DatasetId::new(RAW_DATASET_ID),
+                source_id: source_id.clone(),
+                name: RAW_DATASET_ID.to_string(),
+                kind: DatasetKind::RawHex,
+                row_count_estimate: None,
+            }]),
+        }
+    }
+
+    fn schema(
+        &self,
+        source_id: &SourceId,
+        dataset_id: &DatasetId,
+    ) -> Result<DatasetSchema, ServiceError> {
+        let source = self.get_source(source_id)?;
+        let backend = read_lock(&source.backend, "backend")?;
+        match &*backend {
+            Backend::Sqlite(sqlite) => sqlite.schema(dataset_id),
+            Backend::Plist { .. } => {
+                if dataset_id.as_str() != PLIST_DATASET_ID {
+                    return Err(ServiceError::NotFound(format!(
+                        "dataset not found: {dataset_id}"
+                    )));
+                }
+                Ok(DatasetSchema {
+                    source_id: source_id.clone(),
+                    dataset_id: dataset_id.clone(),
+                    fields: plist_fields(),
+                    rowid_column: None,
+                    primary_key: Vec::new(),
+                })
+            }
+            Backend::Raw => {
+                if dataset_id.as_str() != RAW_DATASET_ID {
+                    return Err(ServiceError::NotFound(format!(
+                        "dataset not found: {dataset_id}"
+                    )));
+                }
+                Ok(DatasetSchema {
+                    source_id: source_id.clone(),
+                    dataset_id: dataset_id.clone(),
+                    fields: raw_fields(),
+                    rowid_column: None,
+                    primary_key: Vec::new(),
+                })
+            }
+        }
+    }
+
+    fn get_tree(
+        &self,
+        source_id: &SourceId,
+        dataset_id: &DatasetId,
+    ) -> Result<TreeNode, ServiceError> {
+        let source = self.get_source(source_id)?;
+        let backend = read_lock(&source.backend, "backend")?;
+        match &*backend {
+            Backend::Plist { tree, .. } => {
+                if dataset_id.as_str() != PLIST_DATASET_ID {
+                    return Err(ServiceError::NotFound(format!(
+                        "dataset not found: {dataset_id}"
+                    )));
+                }
+                Ok(tree.clone())
+            }
+            Backend::Raw => {
+                if dataset_id.as_str() != RAW_DATASET_ID {
+                    return Err(ServiceError::NotFound(format!(
+                        "dataset not found: {dataset_id}"
+                    )));
+                }
+                let len = optional_file_len(&source.open_path)?;
+                Ok(TreeNode {
+                    key: RAW_DATASET_ID.to_string(),
+                    value_type: "RawHex".to_string(),
+                    display_value: format!("{len} bytes"),
+                    raw_value: None,
+                    children: Vec::new(),
+                })
+            }
+            Backend::Sqlite(_) => Err(ServiceError::Unsupported(
+                "tree view is only available for plist and raw sources".to_string(),
+            )),
+        }
+    }
+
+    fn set_view_mode(
+        &self,
+        source_id: &SourceId,
+        mode: ViewMode,
+    ) -> Result<SourceInfo, ServiceError> {
+        let source = self.get_source(source_id)?;
+        if source.format != "sqlite" {
+            return Err(ServiceError::Unsupported(
+                "view mode switching is only supported for SQLite sources".to_string(),
+            ));
+        }
+        if matches!(source.mode, OpenMode::ZeroCopyImmutable) && mode == ViewMode::MainWithWal {
+            return Err(ServiceError::Unsupported(
+                "zero-copy immutable sources only support the main-only view".to_string(),
+            ));
+        }
+        let old_mode = read_lock(&source.view_mode, "view_mode")?.clone();
+        let new_sqlite = SqliteSource::open(
+            source.source_id.clone(),
+            source.open_path.clone(),
+            mode.clone(),
+        )?;
+        {
+            let mut backend = write_lock(&source.backend, "backend")?;
+            *backend = Backend::Sqlite(new_sqlite);
+        }
+        {
+            let mut view_mode = write_lock(&source.view_mode, "view_mode")?;
+            *view_mode = mode.clone();
+        }
+        let mut meta = BTreeMap::new();
+        meta.insert("from".to_string(), view_mode_label(&old_mode).to_string());
+        meta.insert("to".to_string(), view_mode_label(&mode).to_string());
+        self.evidence
+            .logger()
+            .log(Some(source_id.clone()), "view_mode", meta)?;
+        self.build_info(&source)
+    }
+
+    fn query(&self, request: QueryRequest) -> Result<QueryId, ServiceError> {
+        let source = self.get_source(&request.source_id)?;
+        if request
+            .filter
+            .as_deref()
+            .is_some_and(|filter| !filter.trim().is_empty())
+        {
+            return Err(ServiceError::Unsupported(
+                "filter expressions are scheduled for M2".to_string(),
+            ));
+        }
+        {
+            let backend = read_lock(&source.backend, "backend")?;
+            match &*backend {
+                Backend::Sqlite(sqlite) => {
+                    sqlite.schema(&request.dataset_id)?;
+                }
+                Backend::Plist { .. } => {
+                    if request.dataset_id.as_str() != PLIST_DATASET_ID {
+                        return Err(ServiceError::NotFound(format!(
+                            "dataset not found: {}",
+                            request.dataset_id
+                        )));
+                    }
+                }
+                Backend::Raw => {
+                    if request.dataset_id.as_str() != RAW_DATASET_ID {
+                        return Err(ServiceError::NotFound(format!(
+                            "dataset not found: {}",
+                            request.dataset_id
+                        )));
+                    }
+                }
+            }
+        }
+        let query_id = generate_query_id();
+        let entry = Arc::new(QueryEntry {
+            source_id: request.source_id,
+            dataset_id: request.dataset_id,
+            sort: request.sort,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let mut store = mutex_lock(&self.queries, "queries")?;
+        store.insert(query_id.clone(), entry);
+        Ok(query_id)
+    }
+
+    fn fetch(
+        &self,
+        query_id: &QueryId,
+        cursor: Option<String>,
+        n: u32,
+    ) -> Result<PageResult<RowData>, ServiceError> {
+        if n == 0 {
+            return Err(ServiceError::InvalidArgument(
+                "limit must be greater than zero".to_string(),
+            ));
+        }
+        let query = self.get_query(query_id)?;
+        if query.cancel.load(AtomicOrdering::Relaxed) {
+            return Err(ServiceError::Cancelled("query cancelled".to_string()));
+        }
+        let source = self.get_source(&query.source_id)?;
+        let backend = read_lock(&source.backend, "backend")?;
+        let limit = n as usize;
+        let page = match &*backend {
+            Backend::Sqlite(sqlite) => sqlite.fetch_page(
+                &query.dataset_id,
+                cursor.as_deref(),
+                limit,
+                &query.sort,
+                Some(query.cancel.clone()),
+            )?,
+            Backend::Plist { rows, .. } => {
+                fetch_in_memory_rows(rows, &plist_fields(), cursor.as_deref(), limit, &query.sort)?
+            }
+            Backend::Raw => {
+                fetch_in_memory_rows(&[], &raw_fields(), cursor.as_deref(), limit, &query.sort)?
+            }
+        };
+        drop(backend);
+        self.register_blobs(&query.source_id, &page.rows)?;
+        Ok(page)
+    }
+
+    fn count(&self, query_id: &QueryId) -> Result<CountResult, ServiceError> {
+        let query = self.get_query(query_id)?;
+        if query.cancel.load(AtomicOrdering::Relaxed) {
+            return Err(ServiceError::Cancelled("query cancelled".to_string()));
+        }
+        let source = self.get_source(&query.source_id)?;
+        let backend = read_lock(&source.backend, "backend")?;
+        match &*backend {
+            Backend::Sqlite(sqlite) => {
+                sqlite.count_rows(&query.dataset_id, Some(query.cancel.clone()))
+            }
+            Backend::Plist { rows, .. } => Ok(exact_count(rows.len())),
+            Backend::Raw => Ok(exact_count(0)),
+        }
+    }
+
+    fn cancel_query(&self, query_id: &QueryId) -> Result<(), ServiceError> {
+        let store = mutex_lock(&self.queries, "queries")?;
+        let entry = store
+            .entries
+            .get(query_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("query not found: {query_id}")))?;
+        entry.cancel.store(true, AtomicOrdering::Relaxed);
+        Ok(())
+    }
+
+    fn validate_filter(
+        &self,
+        _expr: &str,
+        _source_id: &SourceId,
+        _dataset_id: &DatasetId,
+    ) -> Result<FilterValidation, ServiceError> {
+        Err(ServiceError::Unsupported(
+            "filter validation is scheduled for M2".to_string(),
+        ))
+    }
+
+    fn filter_fields(
+        &self,
+        source_id: &SourceId,
+        dataset_id: &DatasetId,
+    ) -> Result<Vec<FieldSchema>, ServiceError> {
+        Ok(self.schema(source_id, dataset_id)?.fields)
+    }
+
+    fn raw_size(&self, target: &RawTarget) -> Result<u64, ServiceError> {
+        match target {
+            RawTarget::SourceMain(source_id) => {
+                let source = self.get_source(source_id)?;
+                file_len(&source.open_path)
+            }
+            RawTarget::SourceWal(source_id) => {
+                let source = self.get_source(source_id)?;
+                optional_file_len(&source.wal_path)
+            }
+            RawTarget::Blob(blob_id) => {
+                let source = self.find_blob_source(blob_id)?;
+                let backend = read_lock(&source.backend, "backend")?;
+                match &*backend {
+                    Backend::Sqlite(sqlite) => sqlite.blob_size(blob_id),
+                    _ => Err(ServiceError::NotFound(format!(
+                        "blob reference not found: {blob_id}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn raw_read(
+        &self,
+        target: &RawTarget,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let capped = len.min(MAX_RAW_READ_BYTES);
+        match target {
+            RawTarget::SourceMain(source_id) => {
+                let source = self.get_source(source_id)?;
+                read_file_slice(&source.open_path, offset, capped)
+            }
+            RawTarget::SourceWal(source_id) => {
+                let source = self.get_source(source_id)?;
+                if !source.wal_path.exists() {
+                    return Ok(Vec::new());
+                }
+                read_file_slice(&source.wal_path, offset, capped)
+            }
+            RawTarget::Blob(blob_id) => {
+                let source = self.find_blob_source(blob_id)?;
+                let backend = read_lock(&source.backend, "backend")?;
+                match &*backend {
+                    Backend::Sqlite(sqlite) => sqlite.read_blob(blob_id, offset, capped),
+                    _ => Err(ServiceError::NotFound(format!(
+                        "blob reference not found: {blob_id}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn byte_search(
+        &self,
+        _target: &RawTarget,
+        _mode: ByteSearchMode,
+    ) -> Result<SearchId, ServiceError> {
+        Err(ServiceError::Unsupported(
+            "byte search is scheduled for M3".to_string(),
+        ))
+    }
+
+    fn search_hits(
+        &self,
+        _search_id: &SearchId,
+        _page: u32,
+        _page_size: u32,
+    ) -> Result<PageResult<ByteSearchHit>, ServiceError> {
+        Err(ServiceError::Unsupported(
+            "byte search is scheduled for M3".to_string(),
+        ))
+    }
+
+    fn cancel_search(&self, _search_id: &SearchId) -> Result<(), ServiceError> {
+        Err(ServiceError::Unsupported(
+            "byte search is scheduled for M3".to_string(),
+        ))
+    }
+
+    fn export(
+        &self,
+        _query_id: &QueryId,
+        _format: ExportFormat,
+        _options: ExportOptions,
+    ) -> Result<ExportResult, ServiceError> {
+        Err(ServiceError::Unsupported(
+            "export is scheduled for M3".to_string(),
+        ))
+    }
+
+    fn session_log(&self, source_id: Option<&SourceId>) -> Result<Vec<SessionEvent>, ServiceError> {
+        self.evidence.logger().read_events(source_id)
+    }
+}
+
+fn companion_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut file_name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    file_name.push(suffix);
+    path.with_file_name(file_name)
+}
+
+fn view_mode_label(mode: &ViewMode) -> &'static str {
+    match mode {
+        ViewMode::MainWithWal => "main-with-wal",
+        ViewMode::MainOnly => "main-only",
+        ViewMode::WalFrames => "wal-frames",
+    }
+}
+
+fn plist_fields() -> Vec<FieldSchema> {
+    ["path", "type", "value"]
+        .into_iter()
+        .map(|name| FieldSchema {
+            name: name.to_string(),
+            declared_type: "TEXT".to_string(),
+            storage_affinity: "TEXT".to_string(),
+            semantic: None,
+            pushdown: false,
+        })
+        .collect()
+}
+
+fn raw_fields() -> Vec<FieldSchema> {
+    Vec::new()
+}
+
+fn exact_count(count: usize) -> CountResult {
+    let count = count as u64;
+    CountResult {
+        exact: Some(count),
+        estimate: count,
+        is_exact: true,
+    }
+}
+
+fn fetch_in_memory_rows(
+    rows: &[RowData],
+    fields: &[FieldSchema],
+    cursor: Option<&str>,
+    limit: usize,
+    sort: &[forensic_db_service::SortSpec],
+) -> Result<PageResult<RowData>, ServiceError> {
+    if limit == 0 {
+        return Err(ServiceError::InvalidArgument(
+            "limit must be greater than zero".to_string(),
+        ));
+    }
+    let offset = match cursor {
+        None => 0usize,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ServiceError::InvalidArgument("invalid pagination cursor".to_string()))?,
+    };
+    let mut ordered = rows.to_vec();
+    sort_rows(&mut ordered, fields, sort)?;
+    let total = ordered.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let page_rows = ordered[start..end].to_vec();
+    let has_more = end < total;
+    let next_cursor = has_more.then(|| end.to_string());
+    Ok(PageResult {
+        rows: page_rows,
+        next_cursor,
+        has_more,
+        total_estimate: Some(total as u64),
+    })
+}
+
+fn sort_rows(
+    rows: &mut [RowData],
+    fields: &[FieldSchema],
+    sort: &[forensic_db_service::SortSpec],
+) -> Result<(), ServiceError> {
+    if sort.is_empty() {
+        return Ok(());
+    }
+    let mut keys = Vec::with_capacity(sort.len());
+    for spec in sort {
+        let index = fields
+            .iter()
+            .position(|field| field.name == spec.field)
+            .ok_or_else(|| {
+                ServiceError::InvalidArgument(format!("unknown sort field: {}", spec.field))
+            })?;
+        let descending = matches!(spec.dir, forensic_db_service::SortDir::Desc);
+        keys.push((index, descending));
+    }
+    rows.sort_by(|left, right| {
+        for (index, descending) in &keys {
+            let ordering = compare_cell_values(left.values.get(*index), right.values.get(*index));
+            let ordering = if *descending {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        Ordering::Equal
+    });
+    Ok(())
+}
+
+fn cell_rank(value: Option<&CellValue>) -> u8 {
+    match value {
+        None | Some(CellValue::Null) => 0,
+        Some(CellValue::Int(_)) | Some(CellValue::Float(_)) => 1,
+        Some(CellValue::Text(_)) => 2,
+        Some(CellValue::BlobRef { .. }) => 3,
+    }
+}
+
+fn compare_cell_values(left: Option<&CellValue>, right: Option<&CellValue>) -> Ordering {
+    let left_rank = cell_rank(left);
+    let right_rank = cell_rank(right);
+    if left_rank != right_rank {
+        return left_rank.cmp(&right_rank);
+    }
+    match (left, right) {
+        (Some(CellValue::Int(a)), Some(CellValue::Int(b))) => a.cmp(b),
+        (Some(CellValue::Float(a)), Some(CellValue::Float(b))) => {
+            a.partial_cmp(b).unwrap_or(Ordering::Equal)
+        }
+        (Some(CellValue::Int(a)), Some(CellValue::Float(b))) => {
+            (*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal)
+        }
+        (Some(CellValue::Float(a)), Some(CellValue::Int(b))) => {
+            a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal)
+        }
+        (Some(CellValue::Text(a)), Some(CellValue::Text(b))) => a.cmp(b),
+        (
+            Some(CellValue::BlobRef {
+                preview_hex: left_hex,
+                len: left_len,
+                ..
+            }),
+            Some(CellValue::BlobRef {
+                preview_hex: right_hex,
+                len: right_len,
+                ..
+            }),
+        ) => left_len
+            .cmp(right_len)
+            .then_with(|| left_hex.cmp(right_hex)),
+        _ => Ordering::Equal,
+    }
+}
+
+fn file_len(path: &Path) -> Result<u64, ServiceError> {
+    std::fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .map_err(|error| ServiceError::Io(format!("failed to stat {}: {error}", path.display())))
+}
+
+fn optional_file_len(path: &Path) -> Result<u64, ServiceError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(ServiceError::Io(format!(
+            "failed to stat {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn read_file_slice(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, ServiceError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(path)
+        .map_err(|error| ServiceError::Io(format!("failed to open {}: {error}", path.display())))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| ServiceError::Io(format!("failed to seek {}: {error}", path.display())))?;
+    let mut buffer = vec![0u8; len];
+    let mut total = 0usize;
+    while total < len {
+        let read = file.read(&mut buffer[total..]).map_err(|error| {
+            ServiceError::Io(format!("failed to read {}: {error}", path.display()))
+        })?;
+        if read == 0 {
+            break;
+        }
+        total += read;
+    }
+    buffer.truncate(total);
+    Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CoreService;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn core_service_is_send_and_sync() {
+        assert_send_sync::<CoreService>();
+    }
+}

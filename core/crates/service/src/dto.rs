@@ -383,6 +383,16 @@ pub struct RegionSpan {
     pub label: Option<String>,
 }
 
+/// A node in a hierarchical tree view (for example a plist document).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TreeNode {
+    pub key: String,
+    pub value_type: String,
+    pub display_value: String,
+    pub raw_value: Option<String>,
+    pub children: Vec<TreeNode>,
+}
+
 /// Reserved v0.2 DTO: a node in a BLOB decode chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DecodeNode {

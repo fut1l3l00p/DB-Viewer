@@ -1,0 +1,1107 @@
+//! SQLite dataset adapter: schema introspection, keyset pagination, counts
+//! and BLOB slice access.
+
+use std::os::raw::c_int;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use forensic_db_service::{
+    BlobRefId, CellValue, CountResult, DatasetId, DatasetKind, DatasetSchema, DatasetSummary,
+    FieldSchema, PageResult, RowData, ServiceError, SortDir, SortSpec, SourceId, ViewMode,
+};
+use rusqlite::types::{Value as SqlValue, ValueRef};
+use rusqlite::{params_from_iter, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::hardening::open_hardened;
+use crate::map_sqlite_error;
+
+const PROGRESS_OP_INTERVAL: c_int = 1000;
+const BLOB_PREVIEW_BYTES: usize = 32;
+
+/// A SQLite working-copy database exposed as a read-only [`Service`] source.
+///
+/// [`Service`]: forensic_db_service::Service
+pub struct SqliteSource {
+    source_id: SourceId,
+    path: PathBuf,
+    view_mode: ViewMode,
+    connection: Mutex<Connection>,
+}
+
+impl SqliteSource {
+    /// Open the working-copy database at `path` with the requested view mode
+    /// and §4.3 hardening.
+    pub fn open(
+        source_id: SourceId,
+        path: impl Into<PathBuf>,
+        view_mode: ViewMode,
+    ) -> Result<Self, ServiceError> {
+        let path = path.into();
+        let connection = open_hardened(&path, view_mode.clone())?;
+        Ok(Self {
+            source_id,
+            path,
+            view_mode,
+            connection: Mutex::new(connection),
+        })
+    }
+
+    /// Source identifier associated with this database.
+    pub fn source_id(&self) -> &SourceId {
+        &self.source_id
+    }
+
+    /// Working-copy path used to open this database.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// View mode currently used for this database.
+    pub fn view_mode(&self) -> &ViewMode {
+        &self.view_mode
+    }
+
+    fn lock_connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ServiceError> {
+        self.connection
+            .lock()
+            .map_err(|_| ServiceError::Internal("sqlite connection lock poisoned".to_string()))
+    }
+
+    /// List tables and views from `sqlite_master`.
+    pub fn list_datasets(&self) -> Result<Vec<DatasetSummary>, ServiceError> {
+        let connection = self.lock_connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT name, type, sql FROM sqlite_master \
+                 WHERE type IN ('table', 'view') ORDER BY name",
+            )
+            .map_err(|error| map_sqlite_error("prepare list_datasets", error))?;
+        let mut rows = statement
+            .query([])
+            .map_err(|error| map_sqlite_error("query list_datasets", error))?;
+        let mut datasets = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| map_sqlite_error("read list_datasets", error))?
+        {
+            let name: String = row
+                .get(0)
+                .map_err(|error| map_sqlite_error("read dataset name", error))?;
+            let object_type: String = row
+                .get(1)
+                .map_err(|error| map_sqlite_error("read dataset type", error))?;
+            let sql: Option<String> = row
+                .get(2)
+                .map_err(|error| map_sqlite_error("read dataset sql", error))?;
+            if name.starts_with("sqlite_") {
+                continue;
+            }
+            let kind = match object_type.as_str() {
+                "view" => DatasetKind::View,
+                "table" => {
+                    if sql.as_deref().is_some_and(has_without_rowid) {
+                        DatasetKind::WithoutRowidTable
+                    } else {
+                        DatasetKind::Table
+                    }
+                }
+                _ => continue,
+            };
+            datasets.push(DatasetSummary {
+                id: DatasetId::new(name.clone()),
+                source_id: self.source_id.clone(),
+                name,
+                kind,
+                row_count_estimate: None,
+            });
+        }
+        Ok(datasets)
+    }
+
+    /// Inspect the schema of a single dataset.
+    pub fn schema(&self, dataset: &DatasetId) -> Result<DatasetSchema, ServiceError> {
+        let connection = self.lock_connection()?;
+        let meta = load_meta(&connection, dataset)?;
+        Ok(DatasetSchema {
+            source_id: self.source_id.clone(),
+            dataset_id: dataset.clone(),
+            fields: meta.fields,
+            rowid_column: meta.rowid_column,
+            primary_key: meta.primary_key,
+        })
+    }
+
+    /// Fetch a page of rows.
+    ///
+    /// Normal tables use `_rowid_` keyset pagination by default. `WITHOUT
+    /// ROWID` tables with a single-column primary key use primary-key keyset
+    /// pagination; composite keys, views and custom sorts use `OFFSET`
+    /// pagination in M1.
+    pub fn fetch_page(
+        &self,
+        dataset: &DatasetId,
+        cursor: Option<&str>,
+        limit: usize,
+        sort: &[SortSpec],
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<PageResult<RowData>, ServiceError> {
+        if limit == 0 {
+            return Err(ServiceError::InvalidArgument(
+                "limit must be greater than zero".to_string(),
+            ));
+        }
+        let fetch_limit = limit
+            .checked_add(1)
+            .ok_or_else(|| ServiceError::InvalidArgument("limit is too large".to_string()))?;
+        let fetch_limit_i64 = i64::try_from(fetch_limit)
+            .map_err(|_| ServiceError::InvalidArgument("limit is too large".to_string()))?;
+
+        check_cancelled(&cancel_flag)?;
+        let connection = self.lock_connection()?;
+        install_progress_handler(&connection, &cancel_flag);
+
+        let meta = load_meta(&connection, dataset)?;
+        for spec in sort {
+            if !meta.fields.iter().any(|field| field.name == spec.field) {
+                return Err(ServiceError::InvalidArgument(format!(
+                    "unknown sort field: {}",
+                    spec.field
+                )));
+            }
+        }
+
+        let has_rowid = meta.kind == DatasetKind::Table && meta.rowid_column.is_some();
+        let mut select_items = Vec::with_capacity(meta.fields.len() + usize::from(has_rowid));
+        if has_rowid {
+            select_items.push("_rowid_".to_string());
+        }
+        for field in &meta.fields {
+            select_items.push(quote_ident(&field.name));
+        }
+        let select_clause = select_items.join(", ");
+        let from_clause = quote_ident(&meta.name);
+
+        let mode = if !sort.is_empty() {
+            PageMode::Offset
+        } else {
+            match meta.kind {
+                DatasetKind::Table if has_rowid => PageMode::RowidKeyset,
+                DatasetKind::WithoutRowidTable if meta.primary_key.len() == 1 => {
+                    let pk_name = meta.primary_key[0].clone();
+                    let pk_index = meta
+                        .fields
+                        .iter()
+                        .position(|field| field.name == pk_name)
+                        .ok_or_else(|| {
+                            ServiceError::Internal(format!(
+                                "primary key column not found in schema: {pk_name}"
+                            ))
+                        })?;
+                    PageMode::SinglePkKeyset { pk_name, pk_index }
+                }
+                _ => PageMode::Offset,
+            }
+        };
+
+        match mode {
+            PageMode::RowidKeyset => {
+                let after = match cursor {
+                    None => None,
+                    Some(raw) => match decode_cursor(raw)? {
+                        PageCursor::Rowid(rowid) => Some(rowid),
+                        _ => {
+                            return Err(ServiceError::InvalidArgument(
+                                "cursor does not match rowid keyset pagination".to_string(),
+                            ));
+                        }
+                    },
+                };
+                let mut sql = format!("SELECT {select_clause} FROM {from_clause}");
+                let mut parameters: Vec<SqlValue> = Vec::new();
+                match after {
+                    Some(rowid) => {
+                        sql.push_str(" WHERE _rowid_ > ?1 ORDER BY _rowid_ ASC LIMIT ?2");
+                        parameters.push(SqlValue::Integer(rowid));
+                        parameters.push(SqlValue::Integer(fetch_limit_i64));
+                    }
+                    None => {
+                        sql.push_str(" ORDER BY _rowid_ ASC LIMIT ?1");
+                        parameters.push(SqlValue::Integer(fetch_limit_i64));
+                    }
+                }
+                let mut extracted = run_select(
+                    &connection,
+                    &sql,
+                    parameters,
+                    &meta,
+                    has_rowid,
+                    0,
+                )?;
+                let has_more = extracted.len() > limit;
+                if has_more {
+                    extracted.truncate(limit);
+                }
+                let next_cursor = if has_more {
+                    let last = extracted.last().ok_or_else(|| {
+                        ServiceError::Internal("missing last row for cursor".to_string())
+                    })?;
+                    let rowid = last.data.rowid.ok_or_else(|| {
+                        ServiceError::Internal("missing rowid for keyset cursor".to_string())
+                    })?;
+                    Some(encode_cursor(&PageCursor::Rowid(rowid))?)
+                } else {
+                    None
+                };
+                Ok(PageResult {
+                    rows: extracted.into_iter().map(|row| row.data).collect(),
+                    next_cursor,
+                    has_more,
+                    total_estimate: None,
+                })
+            }
+            PageMode::SinglePkKeyset { pk_name, pk_index } => {
+                let after = match cursor {
+                    None => None,
+                    Some(raw) => match decode_cursor(raw)? {
+                        PageCursor::SingleKey(key) => Some(key),
+                        _ => {
+                            return Err(ServiceError::InvalidArgument(
+                                "cursor does not match keyset pagination".to_string(),
+                            ));
+                        }
+                    },
+                };
+                let quoted_pk = quote_ident(&pk_name);
+                let mut sql = format!("SELECT {select_clause} FROM {from_clause}");
+                let mut parameters: Vec<SqlValue> = Vec::new();
+                match after {
+                    Some(key) => {
+                        sql.push_str(&format!(
+                            " WHERE {quoted_pk} > ?1 ORDER BY {quoted_pk} ASC LIMIT ?2"
+                        ));
+                        parameters.push(key.to_sql_value()?);
+                        parameters.push(SqlValue::Integer(fetch_limit_i64));
+                    }
+                    None => {
+                        sql.push_str(&format!(" ORDER BY {quoted_pk} ASC LIMIT ?1"));
+                        parameters.push(SqlValue::Integer(fetch_limit_i64));
+                    }
+                }
+                let mut extracted = run_select(
+                    &connection,
+                    &sql,
+                    parameters,
+                    &meta,
+                    has_rowid,
+                    0,
+                )?;
+                let has_more = extracted.len() > limit;
+                if has_more {
+                    extracted.truncate(limit);
+                }
+                let next_cursor = if has_more {
+                    let last = extracted.last().ok_or_else(|| {
+                        ServiceError::Internal("missing last row for cursor".to_string())
+                    })?;
+                    let key = last.single_key.clone().ok_or_else(|| {
+                        ServiceError::Internal(
+                            "missing primary key value for keyset cursor".to_string(),
+                        )
+                    })?;
+                    // `pk_index` is validated above; keep the binding explicit
+                    // so schema/row alignment mistakes cannot go unnoticed.
+                    debug_assert_eq!(
+                        meta.fields.get(pk_index).map(|field| field.name.as_str()),
+                        Some(pk_name.as_str())
+                    );
+                    Some(encode_cursor(&PageCursor::SingleKey(key))?)
+                } else {
+                    None
+                };
+                Ok(PageResult {
+                    rows: extracted.into_iter().map(|row| row.data).collect(),
+                    next_cursor,
+                    has_more,
+                    total_estimate: None,
+                })
+            }
+            PageMode::Offset => {
+                let offset = match cursor {
+                    None => 0u64,
+                    Some(raw) => match decode_cursor(raw)? {
+                        PageCursor::Offset(offset) => offset,
+                        _ => {
+                            return Err(ServiceError::InvalidArgument(
+                                "cursor does not match offset pagination".to_string(),
+                            ));
+                        }
+                    },
+                };
+                let offset_i64 = i64::try_from(offset).map_err(|_| {
+                    ServiceError::InvalidArgument("cursor offset is out of range".to_string())
+                })?;
+                let order_clause = if !sort.is_empty() {
+                    let parts: Vec<String> = sort
+                        .iter()
+                        .map(|spec| {
+                            let direction = match spec.dir {
+                                SortDir::Asc => "ASC",
+                                SortDir::Desc => "DESC",
+                            };
+                            format!("{} {direction}", quote_ident(&spec.field))
+                        })
+                        .collect();
+                    format!(" ORDER BY {}", parts.join(", "))
+                } else if meta.kind == DatasetKind::WithoutRowidTable
+                    && !meta.primary_key.is_empty()
+                {
+                    let parts: Vec<String> = meta
+                        .primary_key
+                        .iter()
+                        .map(|name| format!("{} ASC", quote_ident(name)))
+                        .collect();
+                    format!(" ORDER BY {}", parts.join(", "))
+                } else {
+                    String::new()
+                };
+                let sql = format!(
+                    "SELECT {select_clause} FROM {from_clause}{order_clause} LIMIT ?1 OFFSET ?2"
+                );
+                let parameters = vec![
+                    SqlValue::Integer(fetch_limit_i64),
+                    SqlValue::Integer(offset_i64),
+                ];
+                let mut extracted = run_select(
+                    &connection,
+                    &sql,
+                    parameters,
+                    &meta,
+                    has_rowid,
+                    offset,
+                )?;
+                let has_more = extracted.len() > limit;
+                if has_more {
+                    extracted.truncate(limit);
+                }
+                let next_cursor = if has_more {
+                    let limit_u64 = u64::try_from(limit).map_err(|_| {
+                        ServiceError::Internal("limit cannot be represented".to_string())
+                    })?;
+                    let next_offset = offset.checked_add(limit_u64).ok_or_else(|| {
+                        ServiceError::InvalidArgument("pagination offset overflow".to_string())
+                    })?;
+                    Some(encode_cursor(&PageCursor::Offset(next_offset))?)
+                } else {
+                    None
+                };
+                Ok(PageResult {
+                    rows: extracted.into_iter().map(|row| row.data).collect(),
+                    next_cursor,
+                    has_more,
+                    total_estimate: None,
+                })
+            }
+        }
+    }
+
+    /// Return an exact row count for a dataset.
+    pub fn count_rows(
+        &self,
+        dataset: &DatasetId,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<CountResult, ServiceError> {
+        check_cancelled(&cancel_flag)?;
+        let connection = self.lock_connection()?;
+        install_progress_handler(&connection, &cancel_flag);
+        let meta = load_meta(&connection, dataset)?;
+        let sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&meta.name));
+        let count: i64 = connection
+            .query_row(&sql, [], |row| row.get(0))
+            .map_err(|error| map_sqlite_error("count rows", error))?;
+        let count = u64::try_from(count).unwrap_or(0);
+        Ok(CountResult {
+            exact: Some(count),
+            estimate: count,
+            is_exact: true,
+        })
+    }
+
+    /// Read a byte slice from a BLOB cell referenced by `blob_id`.
+    pub fn read_blob(
+        &self,
+        blob_id: &BlobRefId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let offset_i64 = i64::try_from(offset).map_err(|_| {
+            ServiceError::InvalidArgument("blob offset is out of range".to_string())
+        })?;
+        let start_i64 = offset_i64
+            .checked_add(1)
+            .ok_or_else(|| ServiceError::InvalidArgument("blob offset is out of range".to_string()))?;
+        let len_i64 = i64::try_from(len)
+            .map_err(|_| ServiceError::InvalidArgument("blob length is out of range".to_string()))?;
+
+        let connection = self.lock_connection()?;
+        let (meta, row_key, column) = resolve_blob_target(&connection, blob_id.as_str())?;
+        let (locator_sql, locator_values) = build_row_locator(&meta, &row_key, 3)?;
+        let sql = format!(
+            "SELECT substr({}, ?1, ?2) FROM {}{locator_sql}",
+            quote_ident(&column),
+            quote_ident(&meta.name)
+        );
+        let mut parameters = Vec::with_capacity(2 + locator_values.len());
+        parameters.push(SqlValue::Integer(start_i64));
+        parameters.push(SqlValue::Integer(len_i64));
+        parameters.extend(locator_values);
+
+        let mut statement = connection
+            .prepare(&sql)
+            .map_err(|error| map_sqlite_error("prepare read_blob", error))?;
+        let mut rows = statement
+            .query(params_from_iter(parameters))
+            .map_err(|error| map_sqlite_error("query read_blob", error))?;
+        let row = rows
+            .next()
+            .map_err(|error| map_sqlite_error("read read_blob", error))?
+            .ok_or_else(|| ServiceError::NotFound("blob cell not found".to_string()))?;
+        match row
+            .get_ref(0)
+            .map_err(|error| map_sqlite_error("read blob slice", error))?
+        {
+            ValueRef::Blob(bytes) => Ok(bytes.to_vec()),
+            ValueRef::Null => Err(ServiceError::NotFound(
+                "blob cell is NULL or missing".to_string(),
+            )),
+            other => Err(ServiceError::Internal(format!(
+                "expected blob slice, got {:?}",
+                other.data_type()
+            ))),
+        }
+    }
+
+    /// Return the byte length of a BLOB cell referenced by `blob_id`.
+    pub fn blob_size(&self, blob_id: &BlobRefId) -> Result<u64, ServiceError> {
+        let connection = self.lock_connection()?;
+        let (meta, row_key, column) = resolve_blob_target(&connection, blob_id.as_str())?;
+        let (locator_sql, locator_values) = build_row_locator(&meta, &row_key, 1)?;
+        let sql = format!(
+            "SELECT length({}) FROM {}{locator_sql}",
+            quote_ident(&column),
+            quote_ident(&meta.name)
+        );
+        let mut statement = connection
+            .prepare(&sql)
+            .map_err(|error| map_sqlite_error("prepare blob_size", error))?;
+        let mut rows = statement
+            .query(params_from_iter(locator_values))
+            .map_err(|error| map_sqlite_error("query blob_size", error))?;
+        let row = rows
+            .next()
+            .map_err(|error| map_sqlite_error("read blob_size", error))?
+            .ok_or_else(|| ServiceError::NotFound("blob cell not found".to_string()))?;
+        let size: Option<i64> = row
+            .get(0)
+            .map_err(|error| map_sqlite_error("read blob length", error))?;
+        let size = size.ok_or_else(|| ServiceError::NotFound("blob cell is NULL".to_string()))?;
+        u64::try_from(size)
+            .map_err(|_| ServiceError::Internal("negative blob length".to_string()))
+    }
+}
+
+enum PageMode {
+    RowidKeyset,
+    SinglePkKeyset { pk_name: String, pk_index: usize },
+    Offset,
+}
+
+#[derive(Debug, Clone)]
+struct DatasetMeta {
+    name: String,
+    kind: DatasetKind,
+    fields: Vec<FieldSchema>,
+    primary_key: Vec<String>,
+    rowid_column: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value")]
+enum KeyValue {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+    BlobHex(String),
+}
+
+impl KeyValue {
+    fn from_ref(value: ValueRef<'_>) -> Self {
+        match value {
+            ValueRef::Null => Self::Null,
+            ValueRef::Integer(value) => Self::Int(value),
+            ValueRef::Real(value) => Self::Float(value),
+            ValueRef::Text(bytes) => Self::Text(String::from_utf8_lossy(bytes).into_owned()),
+            ValueRef::Blob(bytes) => Self::BlobHex(encode_hex(bytes)),
+        }
+    }
+
+    fn to_sql_value(&self) -> Result<SqlValue, ServiceError> {
+        Ok(match self {
+            Self::Null => SqlValue::Null,
+            Self::Int(value) => SqlValue::Integer(*value),
+            Self::Float(value) => SqlValue::Real(*value),
+            Self::Text(value) => SqlValue::Text(value.clone()),
+            Self::BlobHex(hex) => SqlValue::Blob(decode_hex(hex).ok_or_else(|| {
+                ServiceError::InvalidArgument("invalid blob key encoding".to_string())
+            })?),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "value")]
+enum PageCursor {
+    Rowid(i64),
+    SingleKey(KeyValue),
+    Offset(u64),
+}
+
+struct ExtractedRow {
+    data: RowData,
+    single_key: Option<KeyValue>,
+}
+
+fn load_meta(connection: &Connection, dataset: &DatasetId) -> Result<DatasetMeta, ServiceError> {
+    let row: Option<(String, Option<String>)> = connection
+        .query_row(
+            "SELECT type, sql FROM sqlite_master \
+             WHERE name = ?1 AND type IN ('table', 'view')",
+            [dataset.0.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| map_sqlite_error("lookup dataset", error))?;
+    let (object_type, sql) = row.ok_or_else(|| {
+        ServiceError::NotFound(format!("dataset not found: {}", dataset.0))
+    })?;
+
+    let kind = match object_type.as_str() {
+        "view" => DatasetKind::View,
+        "table" => {
+            if sql.as_deref().is_some_and(has_without_rowid) {
+                DatasetKind::WithoutRowidTable
+            } else {
+                DatasetKind::Table
+            }
+        }
+        _ => {
+            return Err(ServiceError::NotFound(format!(
+                "dataset not found: {}",
+                dataset.0
+            )));
+        }
+    };
+    let (fields, primary_key) = load_columns(connection, &dataset.0)?;
+    let rowid_column = if kind == DatasetKind::Table {
+        Some("_rowid_".to_string())
+    } else {
+        None
+    };
+    Ok(DatasetMeta {
+        name: dataset.0.clone(),
+        kind,
+        fields,
+        primary_key,
+        rowid_column,
+    })
+}
+
+fn load_columns(
+    connection: &Connection,
+    table_name: &str,
+) -> Result<(Vec<FieldSchema>, Vec<String>), ServiceError> {
+    let sql = format!("PRAGMA table_xinfo({})", quote_ident(table_name));
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|error| map_sqlite_error("prepare table_xinfo", error))?;
+    if statement.column_count() < 6 {
+        return Err(ServiceError::Internal(
+            "unexpected table_xinfo result shape".to_string(),
+        ));
+    }
+    let mut rows = statement
+        .query([])
+        .map_err(|error| map_sqlite_error("query table_xinfo", error))?;
+    let mut fields = Vec::new();
+    let mut pk_entries: Vec<(i64, String)> = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| map_sqlite_error("read table_xinfo", error))?
+    {
+        let name: String = row
+            .get(1)
+            .map_err(|error| map_sqlite_error("read column name", error))?;
+        let declared_type: Option<String> = row
+            .get(2)
+            .map_err(|error| map_sqlite_error("read column type", error))?;
+        let declared_type = declared_type.unwrap_or_default();
+        let pk_order: i64 = row
+            .get(5)
+            .map_err(|error| map_sqlite_error("read column pk", error))?;
+        if pk_order > 0 {
+            pk_entries.push((pk_order, name.clone()));
+        }
+        fields.push(FieldSchema {
+            storage_affinity: storage_affinity(&declared_type),
+            name,
+            declared_type,
+            semantic: None,
+            pushdown: true,
+        });
+    }
+    pk_entries.sort_by_key(|(order, _)| *order);
+    let primary_key = pk_entries.into_iter().map(|(_, name)| name).collect();
+    Ok((fields, primary_key))
+}
+
+fn run_select(
+    connection: &Connection,
+    sql: &str,
+    parameters: Vec<SqlValue>,
+    meta: &DatasetMeta,
+    has_rowid: bool,
+    row_position_base: u64,
+) -> Result<Vec<ExtractedRow>, ServiceError> {
+    let mut statement = connection
+        .prepare(sql)
+        .map_err(|error| map_sqlite_error("prepare fetch_page", error))?;
+    let mut rows = statement
+        .query(params_from_iter(parameters))
+        .map_err(|error| map_sqlite_error("query fetch_page", error))?;
+    let mut extracted = Vec::new();
+    let mut index = 0u64;
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| map_sqlite_error("read fetch_page", error))?
+    {
+        let row_position = row_position_base.saturating_add(index);
+        extracted.push(extract_row(row, meta, has_rowid, row_position)?);
+        index = index.saturating_add(1);
+    }
+    Ok(extracted)
+}
+
+fn extract_row(
+    row: &rusqlite::Row<'_>,
+    meta: &DatasetMeta,
+    has_rowid: bool,
+    row_position: u64,
+) -> Result<ExtractedRow, ServiceError> {
+    let column_offset = usize::from(has_rowid);
+    let rowid = if has_rowid {
+        Some(
+            row.get::<_, i64>(0)
+                .map_err(|error| map_sqlite_error("read rowid", error))?,
+        )
+    } else {
+        None
+    };
+
+    let without_rowid_keys = if meta.kind == DatasetKind::WithoutRowidTable {
+        let mut keys = Vec::with_capacity(meta.primary_key.len());
+        for pk_name in &meta.primary_key {
+            let pk_index = meta
+                .fields
+                .iter()
+                .position(|field| field.name == *pk_name)
+                .ok_or_else(|| {
+                    ServiceError::Internal(format!(
+                        "primary key column not found in schema: {pk_name}"
+                    ))
+                })?;
+            let value = row
+                .get_ref(column_offset + pk_index)
+                .map_err(|error| map_sqlite_error("read primary key value", error))?;
+            keys.push(KeyValue::from_ref(value));
+        }
+        Some(keys)
+    } else {
+        None
+    };
+
+    let row_key_for_blob = |rowid: Option<i64>| -> Result<String, ServiceError> {
+        match meta.kind {
+            DatasetKind::Table => rowid
+                .map(|value| value.to_string())
+                .ok_or_else(|| ServiceError::Internal("missing rowid for blob".to_string())),
+            DatasetKind::WithoutRowidTable => {
+                let keys = without_rowid_keys.as_ref().ok_or_else(|| {
+                    ServiceError::Internal("missing without-rowid key".to_string())
+                })?;
+                encode_without_rowid_key(keys)
+            }
+            DatasetKind::View => Ok(row_position.to_string()),
+            _ => Err(ServiceError::Unsupported(
+                "blob reference not supported for this dataset kind".to_string(),
+            )),
+        }
+    };
+
+    let mut values = Vec::with_capacity(meta.fields.len());
+    for (column_index, field) in meta.fields.iter().enumerate() {
+        let value = row
+            .get_ref(column_offset + column_index)
+            .map_err(|error| map_sqlite_error("read cell value", error))?;
+        let cell = match value {
+            ValueRef::Null => CellValue::Null,
+            ValueRef::Integer(value) => CellValue::Int(value),
+            ValueRef::Real(value) => CellValue::Float(value),
+            ValueRef::Text(bytes) => {
+                CellValue::Text(String::from_utf8_lossy(bytes).into_owned())
+            }
+            ValueRef::Blob(bytes) => {
+                let row_key = row_key_for_blob(rowid)?;
+                let preview_len = bytes.len().min(BLOB_PREVIEW_BYTES);
+                CellValue::BlobRef {
+                    id: BlobRefId::new(format!(
+                        "sqlite:{}:{}:{}",
+                        meta.name, row_key, field.name
+                    )),
+                    len: bytes.len() as u64,
+                    preview_hex: encode_hex(&bytes[..preview_len]),
+                }
+            }
+        };
+        values.push(cell);
+    }
+
+    let single_key = if meta.kind == DatasetKind::WithoutRowidTable {
+        without_rowid_keys
+            .as_ref()
+            .and_then(|keys| if keys.len() == 1 { Some(keys[0].clone()) } else { None })
+    } else {
+        None
+    };
+
+    Ok(ExtractedRow {
+        data: RowData {
+            rowid,
+            values,
+        },
+        single_key,
+    })
+}
+
+fn check_cancelled(cancel_flag: &Option<Arc<AtomicBool>>) -> Result<(), ServiceError> {
+    if cancel_flag
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return Err(ServiceError::Cancelled("query cancelled".to_string()));
+    }
+    Ok(())
+}
+
+fn install_progress_handler(connection: &Connection, cancel_flag: &Option<Arc<AtomicBool>>) {
+    match cancel_flag {
+        Some(flag) => {
+            let flag = Arc::clone(flag);
+            connection.progress_handler(PROGRESS_OP_INTERVAL, Some(move || flag.load(Ordering::Relaxed)));
+        }
+        None => {
+            connection.progress_handler(0, None::<fn() -> bool>);
+        }
+    }
+}
+
+fn resolve_blob_target(
+    connection: &Connection,
+    blob_id: &str,
+) -> Result<(DatasetMeta, String, String), ServiceError> {
+    let rest = blob_id.strip_prefix("sqlite:").ok_or_else(|| {
+        ServiceError::InvalidArgument(format!("invalid blob reference: {blob_id}"))
+    })?;
+    let colon_positions: Vec<usize> = rest
+        .char_indices()
+        .filter_map(|(index, character)| (character == ':').then_some(index))
+        .collect();
+    let mut candidates: Vec<(&str, &str, &str)> = Vec::new();
+    // Prefer the longest possible dataset name so dataset names containing
+    // colons still resolve correctly.
+    for (first_index, first) in colon_positions.iter().enumerate().rev() {
+        for second in colon_positions.iter().skip(first_index + 1) {
+            let dataset = &rest[..*first];
+            let row_key = &rest[first + 1..*second];
+            let column = &rest[second + 1..];
+            if !dataset.is_empty() && !row_key.is_empty() && !column.is_empty() {
+                candidates.push((dataset, row_key, column));
+            }
+        }
+    }
+    for (dataset, row_key, column) in candidates {
+        let exists: Option<i64> = connection
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE name = ?1 AND type IN ('table', 'view')",
+                [dataset],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| map_sqlite_error("lookup blob dataset", error))?;
+        if exists.is_none() {
+            continue;
+        }
+        let meta = load_meta(connection, &DatasetId::new(dataset.to_string()))?;
+        if meta.fields.iter().any(|field| field.name == column) {
+            return Ok((meta, row_key.to_string(), column.to_string()));
+        }
+    }
+    Err(ServiceError::NotFound(format!(
+        "blob reference not found: {blob_id}"
+    )))
+}
+
+fn build_row_locator(
+    meta: &DatasetMeta,
+    row_key: &str,
+    first_parameter: usize,
+) -> Result<(String, Vec<SqlValue>), ServiceError> {
+    match meta.kind {
+        DatasetKind::Table => {
+            let rowid = row_key.parse::<i64>().map_err(|_| {
+                ServiceError::InvalidArgument("invalid rowid in blob reference".to_string())
+            })?;
+            Ok((
+                format!(" WHERE _rowid_ = ?{first_parameter}"),
+                vec![SqlValue::Integer(rowid)],
+            ))
+        }
+        DatasetKind::WithoutRowidTable => {
+            let keys = decode_without_rowid_key(row_key)?;
+            if keys.len() != meta.primary_key.len() || keys.is_empty() {
+                return Err(ServiceError::InvalidArgument(
+                    "blob row key does not match primary key".to_string(),
+                ));
+            }
+            let mut conditions = Vec::with_capacity(keys.len());
+            let mut values = Vec::with_capacity(keys.len());
+            for (index, (pk_name, key)) in meta.primary_key.iter().zip(&keys).enumerate() {
+                conditions.push(format!(
+                    "{} = ?{}",
+                    quote_ident(pk_name),
+                    first_parameter + index
+                ));
+                values.push(key.to_sql_value()?);
+            }
+            Ok((format!(" WHERE {}", conditions.join(" AND ")), values))
+        }
+        DatasetKind::View => {
+            let offset = row_key.parse::<i64>().map_err(|_| {
+                ServiceError::InvalidArgument("invalid row offset in blob reference".to_string())
+            })?;
+            if offset < 0 {
+                return Err(ServiceError::InvalidArgument(
+                    "invalid row offset in blob reference".to_string(),
+                ));
+            }
+            Ok((
+                format!(" LIMIT 1 OFFSET ?{first_parameter}"),
+                vec![SqlValue::Integer(offset)],
+            ))
+        }
+        _ => Err(ServiceError::Unsupported(
+            "blob access not supported for this dataset kind".to_string(),
+        )),
+    }
+}
+
+fn encode_cursor(cursor: &PageCursor) -> Result<String, ServiceError> {
+    serde_json::to_string(cursor).map_err(ServiceError::from)
+}
+
+fn decode_cursor(raw: &str) -> Result<PageCursor, ServiceError> {
+    serde_json::from_str(raw)
+        .map_err(|_| ServiceError::InvalidArgument("invalid pagination cursor".to_string()))
+}
+
+fn encode_without_rowid_key(keys: &[KeyValue]) -> Result<String, ServiceError> {
+    let bytes = serde_json::to_vec(keys).map_err(ServiceError::from)?;
+    Ok(format!("w{}", encode_hex(&bytes)))
+}
+
+fn decode_without_rowid_key(row_key: &str) -> Result<Vec<KeyValue>, ServiceError> {
+    let hex = row_key.strip_prefix('w').ok_or_else(|| {
+        ServiceError::InvalidArgument("invalid without-rowid key".to_string())
+    })?;
+    let bytes = decode_hex(hex)
+        .ok_or_else(|| ServiceError::InvalidArgument("invalid without-rowid key".to_string()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ServiceError::InvalidArgument("invalid without-rowid key".to_string()))
+}
+
+fn quote_ident(name: &str) -> String {
+    let mut quoted = String::with_capacity(name.len() + 2);
+    quoted.push('"');
+    for character in name.chars() {
+        if character == '"' {
+            quoted.push('"');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn storage_affinity(declared_type: &str) -> String {
+    let upper = declared_type.to_ascii_uppercase();
+    if upper.contains("INT") {
+        "INTEGER".to_string()
+    } else if upper.contains("CHAR") || upper.contains("CLOB") || upper.contains("TEXT") {
+        "TEXT".to_string()
+    } else if upper.is_empty() || upper.contains("BLOB") {
+        "BLOB".to_string()
+    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
+        "REAL".to_string()
+    } else {
+        "NUMERIC".to_string()
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let chunks = bytes.as_chunks::<2>().0;
+    let mut output = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let high = hex_nibble(chunk[0])?;
+        let low = hex_nibble(chunk[1])?;
+        output.push((high << 4) | low);
+    }
+    Some(output)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Detect a trailing `WITHOUT ROWID` table option outside quoted strings and
+/// comments. Only tokens after the column-definition closing parenthesis are
+/// inspected, so column names or defaults containing those words do not
+/// trigger a false positive.
+fn has_without_rowid(sql: &str) -> bool {
+    let Some(tail) = table_options_tail(sql) else {
+        return false;
+    };
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for character in tail.chars() {
+        if character.is_ascii_alphanumeric() || character == '_' {
+            current.push(character.to_ascii_lowercase());
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+        .windows(2)
+        .any(|pair| pair[0] == "without" && pair[1] == "rowid")
+}
+
+fn table_options_tail(sql: &str) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut index = 0usize;
+    let mut depth = 0i32;
+    let mut saw_open = false;
+    let mut last_close = None;
+    while index < len {
+        match bytes[index] {
+            b'\'' => {
+                index += 1;
+                while index < len {
+                    if bytes[index] == b'\'' {
+                        if index + 1 < len && bytes[index + 1] == b'\'' {
+                            index += 2;
+                        } else {
+                            index += 1;
+                            break;
+                        }
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            b'"' | b'`' => {
+                let quote = bytes[index];
+                index += 1;
+                while index < len {
+                    if bytes[index] == quote {
+                        if index + 1 < len && bytes[index + 1] == quote {
+                            index += 2;
+                        } else {
+                            index += 1;
+                            break;
+                        }
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            b'[' => {
+                index += 1;
+                while index < len && bytes[index] != b']' {
+                    index += 1;
+                }
+                if index < len {
+                    index += 1;
+                }
+            }
+            b'-' if index + 1 < len && bytes[index + 1] == b'-' => {
+                index += 2;
+                while index < len && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if index + 1 < len && bytes[index + 1] == b'*' => {
+                index += 2;
+                while index + 1 < len && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                    index += 1;
+                }
+                index = (index + 2).min(len);
+            }
+            b'(' => {
+                depth += 1;
+                saw_open = true;
+                index += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if saw_open && depth == 0 {
+                    last_close = Some(index + 1);
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    last_close.and_then(|end| sql.get(end..))
+}
