@@ -1,0 +1,11 @@
+{
+  "id": "realm-format-plugin",
+  "name": "Realm 数据库独立进程解析插件",
+  "version": "0.1.0",
+  "kind": "format",
+  "license": "MIT",
+  "command": "python",
+  "args": ["plugin.py"],
+  "formats": ["realm"],
+  "description_zh": "只读解析 Realm (T-DB) 文件头、格式版本、AAAA 数组节点与表/字符串元数据，并识别加密 Realm 文件。"
+}

@@ -18,17 +18,40 @@ use forensic_db_evidence::EvidenceManager;
 use forensic_db_export::{export_rows, ExportProvenance};
 use forensic_db_filter::ast::Expr;
 use forensic_db_filter::{compile_sqlite_where, eval_row, CompiledWhere, DEFAULT_TZ_OFFSET_SECS};
-use forensic_db_format_plist::{flatten_plist_rows, is_plist_header, parse_plist_file};
-use forensic_db_format_sqlite::{is_sqlite_header, SqliteSource};
+use forensic_db_format_detect::detect_file;
+use forensic_db_format_leveldb::{
+    entries_to_rows as leveldb_entries_to_rows, leveldb_dataset_schema, leveldb_dataset_summary,
+    parse_sstable_file,
+};
+use forensic_db_format_mmkv::{
+    mmkv_dataset_schema, mmkv_dataset_summary, parse_mmkv_file,
+    records_to_rows as mmkv_records_to_rows,
+};
+use forensic_db_format_plist::{flatten_plist_rows, parse_plist_file};
+use forensic_db_format_protobuf::decode_blob_chain;
+use forensic_db_format_sqlite::{
+    recover_deleted_fragments, RecoveredFragment, SqlitePageReader, SqliteSource,
+};
+use forensic_db_plugin_host::{
+    builtin_profiles, discover_plugins, match_profiles, translate_offline, AppProfile,
+    JsonRpcPluginClient, PluginManifest, TranslateRequest, TranslateResponse,
+};
+use forensic_db_format_text::{
+    flatten_json_rows, json_dataset_schema, json_dataset_summary, parse_json_tree,
+    read_text_lines, text_dataset_schema, text_dataset_summary,
+};
+use forensic_db_model::{
+    FormatDetectionResult, PageAccess, PageData, PageSummary, ParserCapabilities,
+};
 use forensic_db_service::{
     BlobRefId, ByteSearchHit, ByteSearchMode, Capabilities, CellValue, CountResult, DatasetId,
-    DatasetKind, DatasetSchema, DatasetSummary, ExportFormat, ExportOptions, ExportResult,
-    FieldSchema, FilterValidation, HashState, OpenMode, PageResult, QueryId, QueryRequest,
-    RawTarget, RowData, SearchId, Service, ServiceError, SessionEvent, SourceId, SourceInfo,
-    TreeNode, VerifyReport, ViewMode,
+    DatasetKind, DatasetSchema, DatasetSummary, DecodeNode, ExportFormat, ExportOptions,
+    ExportResult, FieldSchema, FilterValidation, HashState, LocateResult, OpenMode, PageResult,
+    QueryId, QueryRequest, RawTarget, RegionSpan, RowData, SearchId, Service, ServiceError,
+    SessionEvent, SourceId, SourceInfo, SqlCipherParams, SqlQueryResult, TreeNode, VerifyReport,
+    ViewMode,
 };
 
-const SNIFF_BYTES: usize = 64;
 const MAX_RAW_READ_BYTES: usize = 16 * 1024 * 1024;
 const QUERY_CACHE_CAPACITY: usize = 64;
 const SEARCH_CACHE_CAPACITY: usize = 32;
@@ -81,6 +104,10 @@ fn mutex_lock<'a, T>(lock: &'a Mutex<T>, label: &str) -> Result<MutexGuard<'a, T
 enum Backend {
     Sqlite(SqliteSource),
     Plist { tree: TreeNode, rows: Vec<RowData> },
+    Json { tree: TreeNode, rows: Vec<RowData> },
+    Text { label: String, rows: Vec<RowData> },
+    LevelDb { rows: Vec<RowData> },
+    Mmkv { rows: Vec<RowData> },
     Raw,
 }
 
@@ -93,6 +120,8 @@ struct SourceEntry {
     size_bytes: u64,
     mtime_unix_nanos: Option<i128>,
     format: String,
+    detection: FormatDetectionResult,
+    parser_capabilities: ParserCapabilities,
     mode: OpenMode,
     working_copy_dir: Option<PathBuf>,
     view_mode: RwLock<ViewMode>,
@@ -235,6 +264,62 @@ impl CoreService {
         self.evidence.wait_hash(source_id)
     }
 
+    /// Scan SQLite unallocated gaps, freeblocks, and freelist pages for deleted text fragments.
+    pub fn recover_deleted(
+        &self,
+        source_id: &SourceId,
+        max_pages: u32,
+        max_results: usize,
+    ) -> Result<Vec<RecoveredFragment>, ServiceError> {
+        let source = self.get_source(source_id)?;
+        if source.format != "sqlite" {
+            return Err(ServiceError::Unsupported(
+                "deleted-record recovery is currently supported for SQLite sources".to_string(),
+            ));
+        }
+        recover_deleted_fragments(&source.open_path, max_pages, max_results)
+            .map_err(ServiceError::Io)
+    }
+
+    /// Match built-in declarative App semantic profiles against an open SQLite source's tables.
+    pub fn match_app_profiles(&self, source_id: &SourceId) -> Result<Vec<AppProfile>, ServiceError> {
+        let datasets = self.list_datasets(source_id)?;
+        let table_names: Vec<String> = datasets.into_iter().map(|d| d.name).collect();
+        let all = builtin_profiles();
+        Ok(match_profiles(&all, &table_names))
+    }
+
+    /// Run optional local offline translation via Argos Translate CLI.
+    pub fn translate_text(
+        &self,
+        req: &TranslateRequest,
+    ) -> Result<TranslateResponse, ServiceError> {
+        translate_offline(req).map_err(ServiceError::Io)
+    }
+
+    /// Discover installed out-of-process plugins in `plugins_dir`.
+    pub fn list_plugins(&self, plugins_dir: &Path) -> Vec<PluginManifest> {
+        discover_plugins(plugins_dir)
+    }
+
+    /// Spawn a discovered plugin by `plugin_id`, invoke `method` with `params`
+    /// over JSON-RPC 2.0 stdio, and return its result.
+    pub fn call_plugin(
+        &self,
+        plugins_dir: &Path,
+        plugin_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let manifests = discover_plugins(plugins_dir);
+        let manifest = manifests
+            .into_iter()
+            .find(|m| m.id == plugin_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("plugin not found: {plugin_id}")))?;
+        let mut client = JsonRpcPluginClient::spawn(&manifest).map_err(ServiceError::Io)?;
+        client.call(method, params).map_err(ServiceError::Io)
+    }
+
     fn get_source(&self, source_id: &SourceId) -> Result<Arc<SourceEntry>, ServiceError> {
         let map = read_lock(&self.sources, "sources")?;
         map.get(source_id).cloned().ok_or_else(|| {
@@ -280,6 +365,8 @@ impl CoreService {
                 supports_wal_views,
                 supports_sqlcipher: false,
             },
+            detection: Some(entry.detection.clone()),
+            parser_capabilities: Some(entry.parser_capabilities.clone()),
         })
     }
 
@@ -351,28 +438,19 @@ impl Service for CoreService {
         let prepared = self.evidence.open_evidence(&original_path, mode.clone())?;
         let source_id = prepared.source_id.clone();
 
-        let mut header = Vec::with_capacity(SNIFF_BYTES);
-        let header_result = File::open(&prepared.open_path)
-            .map_err(|error| {
-                ServiceError::Io(format!(
-                    "failed to open prepared evidence {}: {error}",
+        let detection = match detect_file(&prepared.open_path) {
+            Ok(det) => det,
+            Err(error) => {
+                let _ = self.evidence.close_evidence(&source_id);
+                return Err(ServiceError::Io(format!(
+                    "failed to detect evidence format {}: {error}",
                     prepared.open_path.display()
-                ))
-            })
-            .and_then(|file| {
-                file.take(SNIFF_BYTES as u64)
-                    .read_to_end(&mut header)
-                    .map(|_| ())
-                    .map_err(|error| {
-                        ServiceError::Io(format!(
-                            "failed to read evidence header {}: {error}",
-                            prepared.open_path.display()
-                        ))
-                    })
-            });
+                )));
+            }
+        };
 
-        let built = header_result.and_then(|()| {
-            if is_sqlite_header(&header) {
+        let built = match detection.format_id.as_str() {
+            "sqlite3" => {
                 let view_mode = match prepared.mode {
                     OpenMode::WorkingCopy { .. } => ViewMode::MainWithWal,
                     OpenMode::ZeroCopyImmutable => ViewMode::MainOnly,
@@ -382,16 +460,169 @@ impl Service for CoreService {
                     prepared.open_path.clone(),
                     view_mode.clone(),
                 )?;
-                Ok((Backend::Sqlite(sqlite), view_mode, "sqlite".to_string()))
-            } else if is_plist_header(&header) {
+                let caps = ParserCapabilities {
+                    supports_tables: true,
+                    supports_tree: false,
+                    supports_kv: false,
+                    supports_sql_query: true,
+                    supports_page_access: true,
+                    supports_deleted_recovery: true,
+                    supports_wal: true,
+                    supports_encryption: true,
+                    supports_timestamp_hints: true,
+                };
+                Ok((Backend::Sqlite(sqlite), view_mode, "sqlite".to_string(), caps))
+            }
+            "bplist00" | "xml_plist" => {
                 let tree = parse_plist_file(&prepared.open_path)?;
                 let rows = flatten_plist_rows(&tree);
+                let caps = ParserCapabilities {
+                    supports_tables: true,
+                    supports_tree: true,
+                    supports_timestamp_hints: true,
+                    ..ParserCapabilities::default()
+                };
                 Ok((
                     Backend::Plist { tree, rows },
                     ViewMode::MainWithWal,
                     "plist".to_string(),
+                    caps,
                 ))
-            } else {
+            }
+            "json" => match parse_json_tree(&prepared.open_path) {
+                Ok(tree) => {
+                    let rows = flatten_json_rows(&tree);
+                    let caps = ParserCapabilities {
+                        supports_tables: true,
+                        supports_tree: true,
+                        supports_timestamp_hints: true,
+                        ..ParserCapabilities::default()
+                    };
+                    Ok((
+                        Backend::Json { tree, rows },
+                        ViewMode::MainWithWal,
+                        "json".to_string(),
+                        caps,
+                    ))
+                }
+                Err(_) => Ok((
+                    Backend::Raw,
+                    ViewMode::MainWithWal,
+                    "raw".to_string(),
+                    ParserCapabilities::default(),
+                )),
+            },
+            "xml" | "text_log" => {
+                let is_db_ext = original_path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "db" | "sqlite" | "sqlite3"
+                        )
+                    })
+                    .unwrap_or(false);
+                if detection.format_id == "text_log" && is_db_ext {
+                    Ok((
+                        Backend::Raw,
+                        ViewMode::MainWithWal,
+                        "unknown-or-encrypted".to_string(),
+                        ParserCapabilities {
+                            supports_encryption: true,
+                            ..ParserCapabilities::default()
+                        },
+                    ))
+                } else {
+                    match read_text_lines(&prepared.open_path) {
+                        Ok(rows) => {
+                            let label = if detection.format_id == "xml" {
+                                "XML 文本".to_string()
+                            } else {
+                                "文本 / 日志".to_string()
+                            };
+                            let caps = ParserCapabilities {
+                                supports_tables: true,
+                                supports_timestamp_hints: true,
+                                ..ParserCapabilities::default()
+                            };
+                            Ok((
+                                Backend::Text { label, rows },
+                                ViewMode::MainWithWal,
+                                detection.format_id.clone(),
+                                caps,
+                            ))
+                        }
+                        Err(_) => Ok((
+                            Backend::Raw,
+                            ViewMode::MainWithWal,
+                            "raw".to_string(),
+                            ParserCapabilities::default(),
+                        )),
+                    }
+                }
+            }
+            "leveldb" => match parse_sstable_file(&prepared.open_path) {
+                Ok(entries) => {
+                    let rows = leveldb_entries_to_rows(&entries);
+                    let caps = ParserCapabilities {
+                        supports_tables: true,
+                        supports_kv: true,
+                        supports_page_access: true,
+                        supports_deleted_recovery: true,
+                        supports_timestamp_hints: true,
+                        ..ParserCapabilities::default()
+                    };
+                    Ok((
+                        Backend::LevelDb { rows },
+                        ViewMode::MainWithWal,
+                        "leveldb".to_string(),
+                        caps,
+                    ))
+                }
+                Err(_) => Ok((
+                    Backend::Raw,
+                    ViewMode::MainWithWal,
+                    "raw".to_string(),
+                    ParserCapabilities::default(),
+                )),
+            },
+            "mmkv" if detection.encryption.is_none() => match parse_mmkv_file(&prepared.open_path) {
+                Ok(recs) => {
+                    let rows = mmkv_records_to_rows(&recs);
+                    let caps = ParserCapabilities {
+                        supports_tables: true,
+                        supports_kv: true,
+                        supports_page_access: true,
+                        supports_deleted_recovery: true,
+                        supports_encryption: true,
+                        supports_timestamp_hints: true,
+                        ..ParserCapabilities::default()
+                    };
+                    Ok((
+                        Backend::Mmkv { rows },
+                        ViewMode::MainWithWal,
+                        "mmkv".to_string(),
+                        caps,
+                    ))
+                }
+                Err(_) => Ok((
+                    Backend::Raw,
+                    ViewMode::MainWithWal,
+                    "raw".to_string(),
+                    ParserCapabilities::default(),
+                )),
+            },
+            "sqlcipher_suspected" => Ok((
+                Backend::Raw,
+                ViewMode::MainWithWal,
+                "unknown-or-encrypted".to_string(),
+                ParserCapabilities {
+                    supports_encryption: true,
+                    ..ParserCapabilities::default()
+                },
+            )),
+            _ => {
                 let extension = original_path
                     .extension()
                     .and_then(|ext| ext.to_str())
@@ -400,11 +631,16 @@ impl Service for CoreService {
                     Some("db" | "sqlite" | "sqlite3") => "unknown-or-encrypted",
                     _ => "raw",
                 };
-                Ok((Backend::Raw, ViewMode::MainWithWal, format.to_string()))
+                Ok((
+                    Backend::Raw,
+                    ViewMode::MainWithWal,
+                    format.to_string(),
+                    ParserCapabilities::default(),
+                ))
             }
-        });
+        };
 
-        let (backend, view_mode, format) = match built {
+        let (backend, view_mode, format, parser_capabilities) = match built {
             Ok(value) => value,
             Err(error) => {
                 let _ = self.evidence.close_evidence(&source_id);
@@ -426,6 +662,8 @@ impl Service for CoreService {
             size_bytes: prepared.size_bytes,
             mtime_unix_nanos: prepared.mtime_unix_nanos,
             format,
+            detection,
+            parser_capabilities,
             mode,
             working_copy_dir: prepared.working_copy_dir.clone(),
             view_mode: RwLock::new(view_mode),
@@ -501,6 +739,16 @@ impl Service for CoreService {
                 kind: DatasetKind::PlistRoot,
                 row_count_estimate: Some(rows.len() as u64),
             }]),
+            Backend::Json { rows, .. } => Ok(vec![json_dataset_summary(source_id, rows.len() as u64)]),
+            Backend::Text { label, rows } => {
+                Ok(vec![text_dataset_summary(source_id, label, rows.len() as u64)])
+            }
+            Backend::LevelDb { rows } => {
+                Ok(vec![leveldb_dataset_summary(source_id, rows.len() as u64)])
+            }
+            Backend::Mmkv { rows } => {
+                Ok(vec![mmkv_dataset_summary(source_id, rows.len() as u64)])
+            }
             Backend::Raw => Ok(vec![DatasetSummary {
                 id: DatasetId::new(RAW_DATASET_ID),
                 source_id: source_id.clone(),
@@ -534,6 +782,10 @@ impl Service for CoreService {
                     primary_key: Vec::new(),
                 })
             }
+            Backend::Json { .. } => Ok(json_dataset_schema(source_id)),
+            Backend::Text { .. } => Ok(text_dataset_schema(source_id)),
+            Backend::LevelDb { .. } => Ok(leveldb_dataset_schema(source_id)),
+            Backend::Mmkv { .. } => Ok(mmkv_dataset_schema(source_id)),
             Backend::Raw => {
                 if dataset_id.as_str() != RAW_DATASET_ID {
                     return Err(ServiceError::NotFound(format!(
@@ -567,6 +819,7 @@ impl Service for CoreService {
                 }
                 Ok(tree.clone())
             }
+            Backend::Json { tree, .. } => Ok(tree.clone()),
             Backend::Raw => {
                 if dataset_id.as_str() != RAW_DATASET_ID {
                     return Err(ServiceError::NotFound(format!(
@@ -582,8 +835,11 @@ impl Service for CoreService {
                     children: Vec::new(),
                 })
             }
-            Backend::Sqlite(_) => Err(ServiceError::Unsupported(
-                "tree view is only available for plist and raw sources".to_string(),
+            Backend::Text { .. }
+            | Backend::LevelDb { .. }
+            | Backend::Mmkv { .. }
+            | Backend::Sqlite(_) => Err(ServiceError::Unsupported(
+                "tree view is only available for plist, json and raw sources".to_string(),
             )),
         }
     }
@@ -747,7 +1003,7 @@ impl Service for CoreService {
                     None,
                 )?,
             },
-            Backend::Plist { rows, .. } => match &query.filter {
+            Backend::Plist { rows, .. } | Backend::Json { rows, .. } => match &query.filter {
                 Some(filter) => fetch_filtered_in_memory(
                     rows,
                     filter,
@@ -763,6 +1019,63 @@ impl Service for CoreService {
                     &query.sort,
                 )?,
             },
+            Backend::Text { rows, .. } => {
+                let text_schema = text_dataset_schema(&query.source_id);
+                match &query.filter {
+                    Some(filter) => fetch_filtered_in_memory(
+                        rows,
+                        filter,
+                        cursor.as_deref(),
+                        limit,
+                        &query.sort,
+                    )?,
+                    None => fetch_in_memory_rows(
+                        rows,
+                        &text_schema.fields,
+                        cursor.as_deref(),
+                        limit,
+                        &query.sort,
+                    )?,
+                }
+            }
+            Backend::LevelDb { rows } => {
+                let schema = leveldb_dataset_schema(&query.source_id);
+                match &query.filter {
+                    Some(filter) => fetch_filtered_in_memory(
+                        rows,
+                        filter,
+                        cursor.as_deref(),
+                        limit,
+                        &query.sort,
+                    )?,
+                    None => fetch_in_memory_rows(
+                        rows,
+                        &schema.fields,
+                        cursor.as_deref(),
+                        limit,
+                        &query.sort,
+                    )?,
+                }
+            }
+            Backend::Mmkv { rows } => {
+                let schema = mmkv_dataset_schema(&query.source_id);
+                match &query.filter {
+                    Some(filter) => fetch_filtered_in_memory(
+                        rows,
+                        filter,
+                        cursor.as_deref(),
+                        limit,
+                        &query.sort,
+                    )?,
+                    None => fetch_in_memory_rows(
+                        rows,
+                        &schema.fields,
+                        cursor.as_deref(),
+                        limit,
+                        &query.sort,
+                    )?,
+                }
+            }
             Backend::Raw => match &query.filter {
                 Some(filter) => fetch_filtered_in_memory(
                     &[],
@@ -822,7 +1135,11 @@ impl Service for CoreService {
                     None,
                 ),
             },
-            Backend::Plist { rows, .. } => match &query.filter {
+            Backend::Plist { rows, .. }
+            | Backend::Json { rows, .. }
+            | Backend::Text { rows, .. }
+            | Backend::LevelDb { rows }
+            | Backend::Mmkv { rows } => match &query.filter {
                 Some(filter) => {
                     let (matched, _) = filter_rows(
                         rows,
@@ -1121,10 +1438,7 @@ impl Service for CoreService {
                 None => break,
             }
         }
-        let sha256 = match self.evidence.hash_status(&query.source_id)? {
-            HashState::Ready { sha256 } => Some(sha256),
-            _ => None,
-        };
+        let sha256 = Some(self.evidence.ensure_hash_ready(&query.source_id)?);
         let view_mode = read_lock(&source.view_mode, "view_mode")?.clone();
         let tz_offset_secs = query
             .filter
@@ -1169,6 +1483,200 @@ impl Service for CoreService {
 
     fn session_log(&self, source_id: Option<&SourceId>) -> Result<Vec<SessionEvent>, ServiceError> {
         self.evidence.logger().read_events(source_id)
+    }
+
+    fn list_pages(
+        &self,
+        source_id: &SourceId,
+        start_page: u32,
+        limit: u32,
+    ) -> Result<Vec<PageSummary>, ServiceError> {
+        let source = self.get_source(source_id)?;
+        if source.format != "sqlite" {
+            return Err(ServiceError::Unsupported(
+                "page-level listing is only supported for SQLite sources".to_string(),
+            ));
+        }
+        let reader = SqlitePageReader::open(&source.open_path).map_err(ServiceError::Io)?;
+        reader
+            .list_pages(start_page, limit)
+            .map_err(ServiceError::Io)
+    }
+
+    fn read_page(
+        &self,
+        source_id: &SourceId,
+        page_number: u32,
+    ) -> Result<PageData, ServiceError> {
+        let source = self.get_source(source_id)?;
+        if source.format != "sqlite" {
+            return Err(ServiceError::Unsupported(
+                "page-level reading is only supported for SQLite sources".to_string(),
+            ));
+        }
+        let reader = SqlitePageReader::open(&source.open_path).map_err(ServiceError::Io)?;
+        reader.read_page(page_number).map_err(ServiceError::Io)
+    }
+
+    fn open_sqlcipher(
+        &self,
+        path: &str,
+        mode: OpenMode,
+        params: SqlCipherParams,
+    ) -> Result<SourceInfo, ServiceError> {
+        let original_path = PathBuf::from(path);
+        let prepared = self.evidence.open_evidence(&original_path, mode.clone())?;
+        let source_id = prepared.source_id.clone();
+        let view_mode = match prepared.mode {
+            OpenMode::WorkingCopy { .. } => ViewMode::MainWithWal,
+            OpenMode::ZeroCopyImmutable => ViewMode::MainOnly,
+        };
+        let sqlite = match SqliteSource::open_sqlcipher(
+            source_id.clone(),
+            prepared.open_path.clone(),
+            view_mode.clone(),
+            &params,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = self.evidence.close_evidence(&source_id);
+                return Err(err);
+            }
+        };
+        let detection = detect_file(&prepared.open_path)
+            .unwrap_or_else(|_| forensic_db_format_detect::detect_bytes(&[], &[], 0, false, false));
+        let name = original_path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| original_path.display().to_string());
+        let wal_path = companion_path(&prepared.open_path, "-wal");
+        let entry = Arc::new(SourceEntry {
+            source_id: source_id.clone(),
+            original_path: prepared.original_path.clone(),
+            open_path: prepared.open_path.clone(),
+            wal_path,
+            name,
+            size_bytes: prepared.size_bytes,
+            mtime_unix_nanos: prepared.mtime_unix_nanos,
+            format: "sqlite".to_string(),
+            detection,
+            parser_capabilities: ParserCapabilities {
+                supports_tables: true,
+                supports_sql_query: true,
+                supports_page_access: true,
+                supports_wal: true,
+                supports_encryption: true,
+                supports_timestamp_hints: true,
+                ..ParserCapabilities::default()
+            },
+            mode,
+            working_copy_dir: prepared.working_copy_dir.clone(),
+            view_mode: RwLock::new(view_mode),
+            backend: RwLock::new(Backend::Sqlite(sqlite)),
+        });
+        {
+            let mut map = write_lock(&self.sources, "sources")?;
+            map.insert(source_id, entry.clone());
+        }
+        self.build_info(&entry)
+    }
+
+    fn execute_sql(
+        &self,
+        source_id: &SourceId,
+        sql: &str,
+        limit: u32,
+    ) -> Result<SqlQueryResult, ServiceError> {
+        let source = self.get_source(source_id)?;
+        let backend = read_lock(&source.backend, "backend")?;
+        match &*backend {
+            Backend::Sqlite(sqlite) => sqlite.execute_readonly_sql(sql, limit),
+            _ => Err(ServiceError::Unsupported(
+                "read-only SQL console is only supported for SQLite sources".to_string(),
+            )),
+        }
+    }
+
+    fn locate_offset(
+        &self,
+        source_id: &SourceId,
+        offset: u64,
+    ) -> Result<LocateResult, ServiceError> {
+        let source = self.get_source(source_id)?;
+        if source.format != "sqlite" {
+            return Err(ServiceError::Unsupported(
+                "offset-to-page lookup is only supported for SQLite sources".to_string(),
+            ));
+        }
+        let reader = SqlitePageReader::open(&source.open_path).map_err(ServiceError::Io)?;
+        let page_size = reader.page_size();
+        let page_num = (offset / u64::from(page_size)) + 1;
+        let page_no_u32 = u32::try_from(page_num)
+            .map_err(|_| ServiceError::InvalidArgument("offset exceeds u32 page range".to_string()))?;
+        let page_data = reader.read_page(page_no_u32).map_err(ServiceError::Io)?;
+        let table_map = {
+            let backend = read_lock(&source.backend, "backend")?;
+            match &*backend {
+                Backend::Sqlite(sqlite) => sqlite.rootpage_table_map().unwrap_or_default(),
+                _ => HashMap::new(),
+            }
+        };
+        let table = table_map.get(&page_no_u32).cloned().or_else(|| {
+            if page_no_u32 == 1 {
+                Some("sqlite_schema".to_string())
+            } else {
+                None
+            }
+        });
+        let page_offset = offset % u64::from(page_size);
+        let region = if page_no_u32 == 1 && page_offset < 100 {
+            Some(RegionSpan {
+                kind: "FileHeader".to_string(),
+                offset: 0,
+                len: 100,
+                label: Some("SQLite 100-byte Database Header".to_string()),
+            })
+        } else {
+            Some(RegionSpan {
+                kind: page_data.summary.page_kind.clone(),
+                offset: page_data.summary.offset,
+                len: u64::from(page_data.summary.len),
+                label: page_data.summary.label.clone(),
+            })
+        };
+        let description = Some(format!(
+            "第 {page_no_u32} 页（页内偏移 +0x{page_offset:x}），类型: {}{}",
+            page_data.summary.page_kind,
+            table
+                .as_ref()
+                .map(|t| format!("，关联对象: {t}"))
+                .unwrap_or_default()
+        ));
+        Ok(LocateResult {
+            offset,
+            page: page_num,
+            page_size,
+            kind: page_data.summary.page_kind,
+            table,
+            rowid: None,
+            region,
+            description,
+        })
+    }
+
+    fn decode_blob(
+        &self,
+        target: &RawTarget,
+        max_depth: u32,
+    ) -> Result<Vec<DecodeNode>, ServiceError> {
+        let bytes = match target {
+            RawTarget::Blob(blob_id) => self.read_blob_bytes(blob_id)?,
+            RawTarget::SourceMain(_) | RawTarget::SourceWal(_) => {
+                let sz = self.raw_size(target)?.min(4 * 1024 * 1024) as usize;
+                self.raw_read(target, 0, sz)?
+            }
+        };
+        Ok(decode_blob_chain(&bytes, max_depth.clamp(1, 8) as usize))
     }
 }
 

@@ -1,7 +1,10 @@
 [workspace]
 resolver = "2"
-exclude = ["spikes/spike2-sqlcipher", "spikes/spike3-tauri-ipc", "spikes/spike5-ts-gen", "ui/src-tauri"]
+exclude = ["spikes/spike2-sqlcipher", "spikes/spike3-tauri-ipc", "spikes/spike5-ts-gen", "core/crates/napi-bridge"]
 members = [
+    "core/crates/model",
+    "core/crates/timestamp",
+    "core/crates/format-detect",
     "core/crates/service",
     "core/crates/filter",
     "core/crates/byte-search",
@@ -9,6 +12,11 @@ members = [
     "core/crates/evidence",
     "core/crates/format-plist",
     "core/crates/format-sqlite",
+    "core/crates/format-text",
+    "core/crates/format-leveldb",
+    "core/crates/format-mmkv",
+    "core/crates/format-protobuf",
+    "core/crates/plugin-host",
     "core/crates/core-app",
     "core/crates/cli",
     "spikes/m0-spikes",

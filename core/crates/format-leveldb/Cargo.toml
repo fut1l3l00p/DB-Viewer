@@ -1,0 +1,10 @@
+[package]
+name = "forensic-db-format-leveldb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+forensic-db-model = { path = "../model" }
+forensic-db-service = { path = "../service" }
+snap = "1"

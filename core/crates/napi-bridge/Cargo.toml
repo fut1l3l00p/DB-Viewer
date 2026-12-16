@@ -1,0 +1,21 @@
+[package]
+name = "forensic-db-napi"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+forensic-db-core = { path = "../core-app" }
+forensic-db-plugin-host = { path = "../plugin-host" }
+forensic-db-service = { path = "../service" }
+napi = { version = "2", default-features = false, features = ["napi8", "serde-json", "tokio_rt"] }
+napi-derive = "2"
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[build-dependencies]
+napi-build = "2"

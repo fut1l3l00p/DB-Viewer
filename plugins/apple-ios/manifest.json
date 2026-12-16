@@ -1,0 +1,11 @@
+{
+  "id": "apple-ios-timeline",
+  "name": "Apple iOS 生态综合时间线插件",
+  "version": "0.1.0",
+  "kind": "app_timeline",
+  "license": "MIT",
+  "command": "python",
+  "args": ["plugin.py"],
+  "formats": ["sqlite"],
+  "description_zh": "自动识别并聚合 Safari 历史、短信 sms.db、通话 CallHistory.storedata、日历 Calendar.sqlitedb、照片 Photos.sqlite、TCC 与交互记录，输出统一 UTC+8 时间线。"
+}

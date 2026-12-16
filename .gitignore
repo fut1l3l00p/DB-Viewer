@@ -3,13 +3,16 @@ target/
 **/*.rs.bk
 Cargo.lock
 
-# Node / Vite / Tauri
+# Node / Vite / Electron / Native
 node_modules/
 dist/
 dist-ssr/
 *.tsbuildinfo
-ui/src-tauri/gen/
-ui/src-tauri/target/
+desktop/release/
+desktop/native/*.node
+**/__pycache__/
+*.pyc
+*.pyo
 
 # Forensic safety & local secrets (never commit real evidence, keys or local paths)
 local.toml

@@ -168,6 +168,7 @@ impl ViewArg {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Output {
     Info(SourceInfo),
     Datasets(Vec<DatasetSummary>),

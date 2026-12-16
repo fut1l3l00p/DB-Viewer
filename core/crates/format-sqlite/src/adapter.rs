@@ -1,15 +1,18 @@
 //! SQLite dataset adapter: schema introspection, keyset pagination, counts
 //! and BLOB slice access.
 
+use std::collections::HashMap;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use forensic_db_filter::{CompiledWhere, SqlParam};
 use forensic_db_service::{
     BlobRefId, CellValue, CountResult, DatasetId, DatasetKind, DatasetSchema, DatasetSummary,
-    FieldSchema, PageResult, RowData, ServiceError, SortDir, SortSpec, SourceId, ViewMode,
+    FieldSchema, PageResult, RowData, ServiceError, SortDir, SortSpec, SourceId, SqlCipherParams,
+    SqlQueryResult, ViewMode,
 };
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params_from_iter, Connection, OptionalExtension};
@@ -62,6 +65,172 @@ impl SqliteSource {
     /// View mode currently used for this database.
     pub fn view_mode(&self) -> &ViewMode {
         &self.view_mode
+    }
+
+    /// Open a SQLCipher-encrypted database read-only with user-supplied parameters.
+    #[cfg(feature = "sqlcipher")]
+    pub fn open_sqlcipher(
+        source_id: SourceId,
+        path: impl Into<PathBuf>,
+        view_mode: ViewMode,
+        params: &SqlCipherParams,
+    ) -> Result<Self, ServiceError> {
+        let path = path.into();
+        let connection = open_hardened(&path, view_mode.clone())?;
+        let key_sql = if params.key_is_raw_hex {
+            let clean = params.key.trim().trim_start_matches("0x").trim_start_matches("0X");
+            if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ServiceError::InvalidArgument(
+                    "SQLCipher raw hex key must contain only hex digits".to_string(),
+                ));
+            }
+            format!("PRAGMA key = \"x'{clean}'\";")
+        } else {
+            let escaped = params.key.replace('\'', "''");
+            format!("PRAGMA key = '{escaped}';")
+        };
+        connection
+            .execute_batch(&key_sql)
+            .map_err(|e| map_sqlite_error("apply sqlcipher key", e))?;
+        if let Some(compat) = params.cipher_compatibility {
+            connection
+                .execute_batch(&format!("PRAGMA cipher_compatibility = {compat};"))
+                .map_err(|e| map_sqlite_error("apply cipher_compatibility", e))?;
+        }
+        if let Some(ps) = params.cipher_page_size {
+            connection
+                .execute_batch(&format!("PRAGMA cipher_page_size = {ps};"))
+                .map_err(|e| map_sqlite_error("apply cipher_page_size", e))?;
+        }
+        if let Some(iter) = params.kdf_iter {
+            connection
+                .execute_batch(&format!("PRAGMA kdf_iter = {iter};"))
+                .map_err(|e| map_sqlite_error("apply kdf_iter", e))?;
+        }
+        // Verify decryption succeeded by reading sqlite_master
+        connection
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| {
+                ServiceError::PermissionDenied(format!(
+                    "SQLCipher 解密校验失败（密钥或参数可能不正确）: {e}"
+                ))
+            })?;
+        Ok(Self {
+            source_id,
+            path,
+            view_mode,
+            connection: Mutex::new(connection),
+        })
+    }
+
+    /// Fallback when compiled without the `sqlcipher` feature.
+    #[cfg(not(feature = "sqlcipher"))]
+    pub fn open_sqlcipher(
+        _source_id: SourceId,
+        _path: impl Into<PathBuf>,
+        _view_mode: ViewMode,
+        _params: &SqlCipherParams,
+    ) -> Result<Self, ServiceError> {
+        Err(ServiceError::Unsupported(
+            "当前构建未启用 sqlcipher 特性；请使用 `--features sqlcipher` 编译或通过密钥辅助插件解密".to_string(),
+        ))
+    }
+
+    /// Execute a single read-only SQL query against the hardened connection.
+    pub fn execute_readonly_sql(
+        &self,
+        sql: &str,
+        limit: u32,
+    ) -> Result<SqlQueryResult, ServiceError> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            return Err(ServiceError::InvalidArgument(
+                "SQL 语句不能为空".to_string(),
+            ));
+        }
+        let max_rows = limit.clamp(1, 50_000) as usize;
+        let started = Instant::now();
+        let connection = self.lock_connection()?;
+        let mut stmt = connection
+            .prepare(trimmed)
+            .map_err(|e| map_sqlite_error("prepare readonly sql", e))?;
+        let columns: Vec<String> = stmt.column_names().iter().map(|s| (*s).to_string()).collect();
+        let col_count = columns.len();
+        let mut query_rows = stmt
+            .query([])
+            .map_err(|e| map_sqlite_error("execute readonly sql", e))?;
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        while let Some(row) = query_rows
+            .next()
+            .map_err(|e| map_sqlite_error("fetch readonly sql row", e))?
+        {
+            if rows.len() >= max_rows {
+                truncated = true;
+                break;
+            }
+            let mut values = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let cell = match row
+                    .get_ref(i)
+                    .map_err(|e| map_sqlite_error("read sql cell", e))?
+                {
+                    ValueRef::Null => CellValue::Null,
+                    ValueRef::Integer(v) => CellValue::Int(v),
+                    ValueRef::Real(v) => CellValue::Float(v),
+                    ValueRef::Text(bytes) => {
+                        CellValue::Text(String::from_utf8_lossy(bytes).into_owned())
+                    }
+                    ValueRef::Blob(bytes) => {
+                        let preview_len = bytes.len().min(BLOB_PREVIEW_BYTES);
+                        let mut hex = String::with_capacity(preview_len * 2);
+                        for b in &bytes[..preview_len] {
+                            use std::fmt::Write as _;
+                            let _ = write!(&mut hex, "{b:02x}");
+                        }
+                        CellValue::BlobRef {
+                            id: BlobRefId::new(format!("sql-blob-{}-{i}", rows.len())),
+                            len: bytes.len() as u64,
+                            preview_hex: hex,
+                        }
+                    }
+                };
+                values.push(cell);
+            }
+            rows.push(RowData {
+                rowid: Some((rows.len() + 1) as i64),
+                values,
+            });
+        }
+        Ok(SqlQueryResult {
+            columns,
+            rows,
+            truncated,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Map `sqlite_master.rootpage -> object name` for offset-to-table lookup.
+    pub fn rootpage_table_map(&self) -> Result<HashMap<u32, String>, ServiceError> {
+        let connection = self.lock_connection()?;
+        let mut stmt = connection
+            .prepare("SELECT rootpage, name FROM sqlite_master WHERE rootpage IS NOT NULL AND rootpage > 0")
+            .map_err(|e| map_sqlite_error("query rootpage map", e))?;
+        let mut map = HashMap::new();
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| map_sqlite_error("read rootpage map", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| map_sqlite_error("iter rootpage map", e))?
+        {
+            if let (Ok(rp), Ok(name)) = (row.get::<_, i64>(0), row.get::<_, String>(1)) {
+                if let Ok(page_no) = u32::try_from(rp) {
+                    map.insert(page_no, name);
+                }
+            }
+        }
+        Ok(map)
     }
 
     fn lock_connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ServiceError> {

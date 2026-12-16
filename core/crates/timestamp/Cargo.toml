@@ -1,0 +1,11 @@
+[package]
+name = "forensic-db-timestamp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+forensic-db-model = { path = "../model" }
+serde = { version = "1", features = ["derive"] }
+ts-rs = "10"

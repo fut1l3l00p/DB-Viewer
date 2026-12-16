@@ -1,0 +1,11 @@
+{
+  "id": "example-python-plugin",
+  "name": "示例 Python 取证插件模板",
+  "version": "0.1.0",
+  "kind": "format",
+  "license": "MIT",
+  "command": "python",
+  "args": ["plugin.py"],
+  "formats": ["example"],
+  "description_zh": "独立进程 JSON-RPC 2.0 (stdio Content-Length) 插件最小模板，可直接改写为 Berkeley DB / libesedb / Realm / 微信密钥推导 / App 时间线插件。"
+}

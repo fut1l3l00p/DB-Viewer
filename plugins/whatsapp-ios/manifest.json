@@ -1,0 +1,11 @@
+{
+  "id": "whatsapp-ios-timeline",
+  "name": "WhatsApp iOS 语义与时间线插件",
+  "version": "0.1.0",
+  "kind": "app_timeline",
+  "license": "MIT",
+  "command": "python",
+  "args": ["plugin.py"],
+  "formats": ["sqlite"],
+  "description_zh": "关联 WhatsApp iOS 的 ChatStorage.sqlite（消息/会话/群组成员变更）与 ContactsV2.sqlite，按 Cocoa 纪元输出统一聊天时间线。"
+}

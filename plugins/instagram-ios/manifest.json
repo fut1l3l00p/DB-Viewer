@@ -1,0 +1,11 @@
+{
+  "id": "instagram-ios-timeline",
+  "name": "Instagram iOS 语义与时间线插件",
+  "version": "0.1.0",
+  "kind": "app_timeline",
+  "license": "MIT",
+  "command": "python",
+  "args": ["plugin.py"],
+  "formats": ["sqlite", "plist"],
+  "description_zh": "解析 Instagram iOS 的 com.burbn.instagram.plist（登录账号、设备/版本、会话与同步时间线）、IGDWellBeing.db 与 NotificationFeed.db。"
+}

@@ -43,6 +43,9 @@ enum EncKind {
     Utf16Le,
     Utf16Be,
     Latin1,
+    Gb18030,
+    Big5,
+    ShiftJis,
 }
 
 impl EncKind {
@@ -54,6 +57,9 @@ impl EncKind {
             "utf-16le" | "utf16le" => Some(("utf-16le".to_string(), Self::Utf16Le)),
             "utf-16be" | "utf16be" => Some(("utf-16be".to_string(), Self::Utf16Be)),
             "latin-1" | "latin1" | "iso-8859-1" => Some(("latin-1".to_string(), Self::Latin1)),
+            "gb18030" | "gbk" | "gb2312" => Some(("gb18030".to_string(), Self::Gb18030)),
+            "big5" => Some(("big5".to_string(), Self::Big5)),
+            "shift-jis" | "shift_jis" | "sjis" => Some(("shift-jis".to_string(), Self::ShiftJis)),
             _ => None,
         }
     }
@@ -96,6 +102,33 @@ impl EncKind {
                 }
                 Ok(out)
             }
+            Self::Gb18030 => {
+                let (encoded, _, had_errors) = encoding_rs::GB18030.encode(pattern);
+                if had_errors {
+                    return Err(ServiceError::InvalidArgument(
+                        "gb18030 encoding cannot represent one or more characters".to_string(),
+                    ));
+                }
+                Ok(encoded.into_owned())
+            }
+            Self::Big5 => {
+                let (encoded, _, had_errors) = encoding_rs::BIG5.encode(pattern);
+                if had_errors {
+                    return Err(ServiceError::InvalidArgument(
+                        "big5 encoding cannot represent one or more characters".to_string(),
+                    ));
+                }
+                Ok(encoded.into_owned())
+            }
+            Self::ShiftJis => {
+                let (encoded, _, had_errors) = encoding_rs::SHIFT_JIS.encode(pattern);
+                if had_errors {
+                    return Err(ServiceError::InvalidArgument(
+                        "shift-jis encoding cannot represent one or more characters".to_string(),
+                    ));
+                }
+                Ok(encoded.into_owned())
+            }
         }
     }
 }
@@ -108,6 +141,9 @@ fn fold_ascii(input: &[u8], kind: EncKind) -> Vec<u8> {
             .iter()
             .map(|&b| if b.is_ascii_uppercase() { b + 32 } else { b })
             .collect(),
+        // Multi-byte CJK encodings can contain 0x41..=0x5A as trail bytes, so
+        // leave bytes untouched during ASCII case folding.
+        EncKind::Gb18030 | EncKind::Big5 | EncKind::ShiftJis => input.to_vec(),
         EncKind::Utf16Le => {
             let mut out = input.to_vec();
             if out.len() < 2 {

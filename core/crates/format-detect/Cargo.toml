@@ -1,0 +1,8 @@
+[package]
+name = "forensic-db-format-detect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+forensic-db-model = { path = "../model" }

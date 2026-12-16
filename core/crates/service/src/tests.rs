@@ -171,6 +171,8 @@ fn core_dtos_roundtrip() {
         read_only: true,
         working_copy_dir: Some("work/b".to_string()),
         capabilities: capabilities.clone(),
+        detection: None,
+        parser_capabilities: None,
     };
     assert_json_roundtrip(&source, None);
 

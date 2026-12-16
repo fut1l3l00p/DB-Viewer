@@ -1,0 +1,10 @@
+[package]
+name = "forensic-db-format-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+forensic-db-model = { path = "../model" }
+forensic-db-service = { path = "../service" }
+serde_json = "1"

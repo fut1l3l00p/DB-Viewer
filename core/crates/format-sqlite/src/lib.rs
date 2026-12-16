@@ -6,9 +6,13 @@
 
 mod adapter;
 mod hardening;
+pub mod page;
+pub mod recovery;
 
 pub use adapter::SqliteSource;
 pub use hardening::{build_immutable_uri, is_sqlite_header, open_hardened};
+pub use page::{SqliteHeaderInfo, SqlitePageReader, WalFrameSummary};
+pub use recovery::{recover_deleted_fragments, RecoveredFragment};
 
 use forensic_db_service::ServiceError;
 use rusqlite::ErrorCode;

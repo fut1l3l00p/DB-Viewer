@@ -5,11 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+forensic-db-model = { path = "../model" }
+forensic-db-format-detect = { path = "../format-detect" }
+forensic-db-format-text = { path = "../format-text" }
 forensic-db-service = { path = "../service" }
 forensic-db-filter = { path = "../filter" }
 forensic-db-evidence = { path = "../evidence" }
 forensic-db-format-sqlite = { path = "../format-sqlite" }
 forensic-db-format-plist = { path = "../format-plist" }
+forensic-db-format-leveldb = { path = "../format-leveldb" }
+forensic-db-format-mmkv = { path = "../format-mmkv" }
+forensic-db-format-protobuf = { path = "../format-protobuf" }
+forensic-db-plugin-host = { path = "../plugin-host" }
 forensic-db-byte-search = { path = "../byte-search" }
 forensic-db-export = { path = "../export" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

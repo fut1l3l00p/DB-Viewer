@@ -10,6 +10,12 @@ pub mod service;
 
 pub use dto::*;
 pub use error::ServiceError;
+pub use forensic_db_model::{
+    ByteSpan, Confidence, DeletedStatus, EncryptionHint, FormatDetectionResult, FormatMetadata,
+    FormatParser, PageAccess, PageData, PageSummary, ParserCapabilities, Record, RecordValue,
+    TimestampCandidate,
+};
+pub use forensic_db_timestamp::EpochInfo;
 pub use service::Service;
 
 #[cfg(test)]

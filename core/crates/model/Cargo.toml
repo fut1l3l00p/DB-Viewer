@@ -1,0 +1,10 @@
+[package]
+name = "forensic-db-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+indexmap = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+ts-rs = { version = "10", features = ["indexmap-impl"] }

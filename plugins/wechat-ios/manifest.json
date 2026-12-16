@@ -1,0 +1,11 @@
+{
+  "id": "wechat-ios-timeline",
+  "name": "微信 iOS 语义与时间线插件",
+  "version": "0.1.0",
+  "kind": "app_timeline",
+  "license": "MIT",
+  "command": "python",
+  "args": ["plugin.py"],
+  "formats": ["sqlite"],
+  "description_zh": "自动枚举微信 iOS 动态 Chat_<md5> 分表，关联 WCDB_Contact.sqlite 还原联系人，并整合 session.db 与朋友圈 wc005_008.db 输出统一时间线。"
+}

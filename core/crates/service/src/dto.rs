@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use forensic_db_model::{FormatDetectionResult, ParserCapabilities};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -133,6 +134,10 @@ pub struct SourceInfo {
     pub read_only: bool,
     pub working_copy_dir: Option<String>,
     pub capabilities: Capabilities,
+    #[serde(default)]
+    pub detection: Option<FormatDetectionResult>,
+    #[serde(default)]
+    pub parser_capabilities: Option<ParserCapabilities>,
 }
 
 /// Result of re-verifying the original evidence when closing or on demand.
@@ -411,4 +416,26 @@ pub struct DecodeNode {
     pub preview: Option<String>,
     pub value: Option<String>,
     pub children: Vec<DecodeNode>,
+}
+
+/// Parameters for opening an encrypted SQLCipher database read-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SqlCipherParams {
+    pub key: String,
+    #[serde(default)]
+    pub key_is_raw_hex: bool,
+    pub cipher_compatibility: Option<u8>,
+    pub cipher_page_size: Option<u32>,
+    pub kdf_iter: Option<u32>,
+    pub hmac_algorithm: Option<String>,
+    pub kdf_algorithm: Option<String>,
+}
+
+/// Result of executing a read-only SQL query in the SQL console.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SqlQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<RowData>,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
 }

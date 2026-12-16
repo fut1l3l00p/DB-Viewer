@@ -1,0 +1,11 @@
+{
+  "id": "wechat-android-key-helper",
+  "name": "Android 微信 SQLCipher 密钥推导辅助插件",
+  "version": "0.1.0",
+  "kind": "key_helper",
+  "license": "MIT",
+  "command": "python",
+  "args": ["plugin.py"],
+  "formats": ["sqlcipher"],
+  "description_zh": "按 Android 微信公开规则（旧版 MD5(IMEI+uin)[:7]、新版 6.0+ MD5('1234567890ABCDEF'+uin)[:7]）从 system_config_prefs.xml / CompatibleInfo.cfg 或手动参数推导 EnMicroMsg.db 密钥。"
+}

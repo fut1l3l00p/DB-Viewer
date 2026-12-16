@@ -6,8 +6,10 @@
 //! `-journal`) are copied into `<work_dir>/<source_id>/copy/`.
 
 mod logger;
+mod reader;
 
 pub use logger::SessionLogger;
+pub use reader::ReadOnlyFileView;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -24,7 +26,7 @@ use forensic_db_service::{
 };
 use sha2::{Digest, Sha256};
 
-const COMPANION_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+const COMPANION_SUFFIXES: [&str; 4] = ["-wal", "-shm", "-journal", ".crc"];
 const HASH_BUFFER_BYTES: usize = 1024 * 1024;
 const DEFAULT_COPY_WARN_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -577,6 +579,38 @@ impl EvidenceManager {
             hash_matches,
             mtime_unchanged,
             warnings,
+        })
+    }
+
+    /// Enforce the SHA-256 export gate: returns the verified hex digest only
+    /// when background hashing has completed (`HashState::Ready`).
+    pub fn ensure_hash_ready(&self, source_id: &SourceId) -> Result<String, ServiceError> {
+        let state = self.hash_status(source_id)?;
+        match state {
+            HashState::Ready { sha256 } => Ok(sha256),
+            HashState::Pending | HashState::Computing { .. } => Err(ServiceError::InvalidArgument(
+                "SHA-256 哈希校验尚未完成，请等待校验完成后再导出".to_string(),
+            )),
+            HashState::Failed { error } => Err(ServiceError::Io(format!(
+                "SHA-256 哈希校验失败，无法导出: {error}"
+            ))),
+        }
+    }
+
+    /// Open a streaming read-only view (`memmap2` with paged fallback) over the
+    /// active source's readable path without mutating the original evidence.
+    pub fn open_readonly_view(&self, source_id: &SourceId) -> Result<ReadOnlyFileView, ServiceError> {
+        let active = self.lookup_active(source_id)?;
+        let target = active
+            .entry
+            .copy_path
+            .as_deref()
+            .unwrap_or(active.entry.original_path.as_path());
+        ReadOnlyFileView::open(target).map_err(|error| {
+            ServiceError::Io(format!(
+                "failed to open read-only view for {}: {error}",
+                target.display()
+            ))
         })
     }
 
