@@ -1,5 +1,8 @@
+import { useEffect, useRef, useState } from 'react';
+
+import { api } from '../api';
 import { t } from '../i18n';
-import type { CellValue, DatasetSchema, RowData } from '../types';
+import type { CellValue, DatasetSchema, FieldSchema, RowData } from '../types';
 
 export interface CellSelection {
   rowIndex: number;
@@ -22,7 +25,20 @@ interface TableViewProps {
   onPrev: () => void;
   onNext: () => void;
   onLoadMore: () => void;
+  tzOffsetSecs: number;
 }
+
+const EPOCH_NAMES = [
+  'unix_s',
+  'unix_ms',
+  'unix_us',
+  'unix_ns',
+  'cocoa_s',
+  'webkit_us',
+  'windows_filetime',
+  'dotnet_ticks',
+  'hfs_plus_s',
+];
 
 function displayCell(value: CellValue): string {
   switch (value.kind) {
@@ -36,6 +52,50 @@ function displayCell(value: CellValue): string {
     case 'BlobRef':
       return t('table.blobCell', { len: value.value.len });
   }
+}
+
+function isNumericField(field: FieldSchema): boolean {
+  const source = (
+    field.storage_affinity.trim() !== '' ? field.storage_affinity : field.declared_type
+  ).toUpperCase();
+  return (
+    source.includes('INT') ||
+    source.includes('REAL') ||
+    source.includes('FLOA') ||
+    source.includes('DOUB')
+  );
+}
+
+function semanticEpoch(field: FieldSchema): string | null {
+  if (field.semantic && field.semantic.kind === 'timestamp' && field.semantic.epoch) {
+    return field.semantic.epoch;
+  }
+  return null;
+}
+
+function effectiveEpoch(
+  field: FieldSchema,
+  overrides: Record<string, string>,
+): string | null {
+  if (!isNumericField(field)) {
+    return null;
+  }
+  const override = overrides[field.name];
+  if (override !== undefined) {
+    return override === '' ? null : override;
+  }
+  return semanticEpoch(field);
+}
+
+function decodeCacheKey(
+  value: CellValue,
+  epoch: string,
+  tzOffsetSecs: number,
+): string {
+  if (value.kind === 'Int' || value.kind === 'Float') {
+    return `${tzOffsetSecs}|${epoch}|${value.kind}:${value.value}`;
+  }
+  return `${tzOffsetSecs}|${epoch}|${value.kind}`;
 }
 
 export function TableView({
@@ -52,9 +112,68 @@ export function TableView({
   onPrev,
   onNext,
   onLoadMore,
+  tzOffsetSecs,
 }: TableViewProps) {
   const fields = schema?.fields ?? [];
   const showRowid = schema?.rowid_column !== null && schema?.rowid_column !== undefined;
+  const [epochOverrides, setEpochOverrides] = useState<Record<string, string>>({});
+  const decodeCacheRef = useRef<Map<string, string | null>>(new Map());
+  const [, forceTick] = useState(0);
+
+  useEffect(() => {
+    setEpochOverrides({});
+  }, [schema?.source_id, schema?.dataset_id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const tasks = new Map<string, { value: CellValue; epoch: string }>();
+    const activeFields = schema?.fields ?? [];
+    for (let colIndex = 0; colIndex < activeFields.length; colIndex += 1) {
+      const field = activeFields[colIndex];
+      const epoch = effectiveEpoch(field, epochOverrides);
+      if (!epoch) {
+        continue;
+      }
+      for (const row of rows) {
+        const value = row.values[colIndex];
+        if (!value || (value.kind !== 'Int' && value.kind !== 'Float')) {
+          continue;
+        }
+        const key = decodeCacheKey(value, epoch, tzOffsetSecs);
+        if (!decodeCacheRef.current.has(key)) {
+          tasks.set(key, { value, epoch });
+        }
+      }
+    }
+    if (tasks.size === 0) {
+      return;
+    }
+    void Promise.all(
+      Array.from(tasks.entries()).map(async ([key, task]) => {
+        try {
+          const formatted = await api.decodeTimestampValue(
+            task.value,
+            task.epoch,
+            tzOffsetSecs,
+          );
+          if (!cancelled) {
+            decodeCacheRef.current.set(key, formatted);
+          }
+        } catch {
+          if (!cancelled) {
+            decodeCacheRef.current.set(key, null);
+          }
+        }
+      }),
+    ).then(() => {
+      if (!cancelled) {
+        forceTick((value) => value + 1);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [schema, rows, epochOverrides, tzOffsetSecs]);
 
   return (
     <div className="table-view">
@@ -70,6 +189,26 @@ export function TableView({
                   <th key={field.name} title={`${field.declared_type} (${field.storage_affinity})`}>
                     <span className="col-name">{field.name}</span>
                     <span className="col-type">{field.declared_type}</span>
+                    {isNumericField(field) ? (
+                      <select
+                        className="col-epoch-select mono"
+                        title={t('table.epochSelectTitle', { field: field.name })}
+                        value={effectiveEpoch(field, epochOverrides) ?? ''}
+                        onChange={(event) =>
+                          setEpochOverrides((previous) => ({
+                            ...previous,
+                            [field.name]: event.target.value,
+                          }))
+                        }
+                      >
+                        <option value="">{t('table.raw')}</option>
+                        {EPOCH_NAMES.map((name) => (
+                          <option key={name} value={name}>
+                            {t(`epoch.${name}`)}
+                          </option>
+                        ))}
+                      </select>
+                    ) : null}
                   </th>
                 ))}
               </tr>
@@ -86,10 +225,24 @@ export function TableView({
                       selected !== null &&
                       selected.rowIndex === rowIndex &&
                       selected.colIndex === colIndex;
+                    const rawText = displayCell(value);
+                    const epoch = effectiveEpoch(field, epochOverrides);
+                    let cellText = rawText;
+                    let decoded = false;
+                    if (epoch && (value.kind === 'Int' || value.kind === 'Float')) {
+                      const cached = decodeCacheRef.current.get(
+                        decodeCacheKey(value, epoch, tzOffsetSecs),
+                      );
+                      if (cached !== undefined && cached !== null) {
+                        cellText = cached;
+                        decoded = true;
+                      }
+                    }
                     return (
                       <td
                         key={field.name}
-                        className={`cell cell-${value.kind}${isSelected ? ' cell-selected' : ''}`}
+                        title={rawText}
+                        className={`cell cell-${value.kind}${decoded ? ' cell-decoded' : ''}${isSelected ? ' cell-selected' : ''}`}
                         onClick={() =>
                           onSelect({
                             rowIndex,
@@ -99,7 +252,7 @@ export function TableView({
                           })
                         }
                       >
-                        {displayCell(value)}
+                        {cellText}
                       </td>
                     );
                   })}

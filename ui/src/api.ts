@@ -11,6 +11,8 @@ import type {
   DatasetSchema,
   DatasetSummary,
   FieldSchema,
+  FilterDiagnostic,
+  FilterValidation,
   HashState,
   PageResult,
   RawTarget,
@@ -18,6 +20,7 @@ import type {
   SessionEvent,
   SourceId,
   SourceInfo,
+  TimestampCandidateDto,
   TreeNode,
   VerifyReport,
   ViewMode,
@@ -63,8 +66,30 @@ export interface ViewerApi {
     datasetId: DatasetId,
     cursor: string | null,
     limit: number,
+    filter?: string | null,
+    tzOffsetSecs?: number | null,
   ): Promise<PageResult<RowData>>;
-  countDataset(sourceId: SourceId, datasetId: DatasetId): Promise<CountResult>;
+  countDataset(
+    sourceId: SourceId,
+    datasetId: DatasetId,
+    filter?: string | null,
+    tzOffsetSecs?: number | null,
+  ): Promise<CountResult>;
+  validateFilter(
+    expr: string,
+    sourceId: SourceId,
+    datasetId: DatasetId,
+  ): Promise<FilterValidation>;
+  cancelQuery(queryId: string): Promise<void>;
+  decodeTimestampCandidates(
+    value: CellValue,
+    tzOffsetSecs: number,
+  ): Promise<TimestampCandidateDto[]>;
+  decodeTimestampValue(
+    value: CellValue,
+    epoch: string,
+    tzOffsetSecs: number,
+  ): Promise<string | null>;
   rawSize(target: RawTarget): Promise<number>;
   rawReadBinary(target: RawTarget, offset: number, len: number): Promise<Uint8Array>;
   getSessionLog(sourceId: SourceId | null): Promise<SessionEvent[]>;
@@ -125,17 +150,41 @@ const tauriApi: ViewerApi = {
     }),
   setViewMode: (sourceId, mode) =>
     call<SourceInfo>('set_view_mode', { source_id: sourceId, mode }),
-  queryPage: (sourceId, datasetId, cursor, limit) =>
+  queryPage: (sourceId, datasetId, cursor, limit, filter = null, tzOffsetSecs = null) =>
     call<PageResult<RowData>>('query_page', {
       source_id: sourceId,
       dataset_id: datasetId,
       cursor,
       limit,
+      filter,
+      tz_offset_secs: tzOffsetSecs,
     }),
-  countDataset: (sourceId, datasetId) =>
+  countDataset: (sourceId, datasetId, filter = null, tzOffsetSecs = null) =>
     call<CountResult>('count_dataset', {
       source_id: sourceId,
       dataset_id: datasetId,
+      filter,
+      tz_offset_secs: tzOffsetSecs,
+    }),
+  validateFilter: (expr, sourceId, datasetId) =>
+    call<FilterValidation>('validate_filter', {
+      expr,
+      source_id: sourceId,
+      dataset_id: datasetId,
+    }),
+  cancelQuery: async (queryId) => {
+    await call<void>('cancel_query', { query_id: queryId });
+  },
+  decodeTimestampCandidates: (value, tzOffsetSecs) =>
+    call<TimestampCandidateDto[]>('decode_timestamp_candidates', {
+      value,
+      tz_offset_secs: tzOffsetSecs,
+    }),
+  decodeTimestampValue: (value, epoch, tzOffsetSecs) =>
+    call<string | null>('decode_timestamp_value', {
+      value,
+      epoch,
+      tz_offset_secs: tzOffsetSecs,
     }),
   rawSize: (target) => call<number>('raw_size', { target }),
   rawReadBinary: invokeRawReadBinary,
@@ -241,12 +290,13 @@ function field(
   name: string,
   declaredType: string,
   affinity: string,
+  semantic: FieldSchema['semantic'] = null,
 ): FieldSchema {
   return {
     name,
     declared_type: declaredType,
     storage_affinity: affinity,
-    semantic: null,
+    semantic,
     pushdown: false,
   };
 }
@@ -304,6 +354,7 @@ function buildSqliteDemo(sourceId: string): SqliteDemoData {
         { kind: 'Int', value: index % 2 },
         makeBlobRef(blobId, blobBytes),
         index % 5 === 0 ? { kind: 'Null' } : { kind: 'Text', value: `Case note ${index}` },
+        { kind: 'Int', value: 1735689600000 + index * 3600000 },
       ],
     });
   }
@@ -347,6 +398,11 @@ function buildSqliteDemo(sourceId: string): SqliteDemoData {
       field('active', 'INTEGER', 'INTEGER'),
       field('avatar', 'BLOB', 'BLOB'),
       field('note', 'TEXT', 'TEXT'),
+      field('created_at', 'INTEGER', 'INTEGER', {
+        kind: 'timestamp',
+        epoch: 'unix_ms',
+        translatable: false,
+      }),
     ],
     rowid_column: 'rowid',
     primary_key: ['id'],
@@ -358,7 +414,11 @@ function buildSqliteDemo(sourceId: string): SqliteDemoData {
       field('id', 'INTEGER', 'INTEGER'),
       field('contact_id', 'INTEGER', 'INTEGER'),
       field('body', 'TEXT', 'TEXT'),
-      field('sent_at', 'INTEGER', 'INTEGER'),
+      field('sent_at', 'INTEGER', 'INTEGER', {
+        kind: 'timestamp',
+        epoch: 'unix_s',
+        translatable: false,
+      }),
       field('attachment', 'BLOB', 'BLOB'),
     ],
     rowid_column: 'rowid',
@@ -690,6 +750,686 @@ function demoBytesForTarget(target: RawTarget): Uint8Array {
   return blob;
 }
 
+// ---------------------------------------------------------------------------
+// Browser preview demo filter engine & timestamp decoding
+// ---------------------------------------------------------------------------
+
+interface DemoLiteral {
+  kind: 'string' | 'number' | 'bool';
+  value: string | number | boolean;
+}
+
+type DemoFilterExpr =
+  | { kind: 'and' | 'or'; left: DemoFilterExpr; right: DemoFilterExpr }
+  | { kind: 'not'; expr: DemoFilterExpr }
+  | { kind: 'is_null'; field: string; negated: boolean }
+  | { kind: 'compare'; field: string; op: string; literal: DemoLiteral };
+
+interface DemoToken {
+  kind: 'ident' | 'string' | 'number' | 'op' | 'lparen' | 'rparen' | 'eof';
+  text: string;
+  start: number;
+  end: number;
+  literal?: DemoLiteral;
+}
+
+class DemoFilterError extends Error {
+  diagnostic: FilterDiagnostic;
+
+  constructor(message: string, start: number, end: number) {
+    super(message);
+    this.name = 'DemoFilterError';
+    this.diagnostic = { message, span_start: start, span_end: end };
+  }
+}
+
+function lexDemoFilter(input: string): DemoToken[] {
+  const tokens: DemoToken[] = [];
+  let index = 0;
+  while (index < input.length) {
+    const ch = input[index];
+    if (/\s/.test(ch)) {
+      index += 1;
+      continue;
+    }
+    const start = index;
+    if (ch === '"') {
+      index += 1;
+      let value = '';
+      let closed = false;
+      const escapes: Record<string, string> = {
+        '"': '"',
+        '\\': '\\',
+        n: '\n',
+        r: '\r',
+        t: '\t',
+      };
+      while (index < input.length) {
+        const current = input[index];
+        if (current === '\\') {
+          if (index + 1 >= input.length) {
+            break;
+          }
+          const escaped = input[index + 1];
+          if (!Object.prototype.hasOwnProperty.call(escapes, escaped)) {
+            throw new DemoFilterError(
+              `invalid_escape: invalid escape sequence '\\${escaped}'`,
+              index,
+              index + 2,
+            );
+          }
+          value += escapes[escaped];
+          index += 2;
+          continue;
+        }
+        if (current === '"') {
+          closed = true;
+          index += 1;
+          break;
+        }
+        value += current;
+        index += 1;
+      }
+      if (!closed) {
+        throw new DemoFilterError(
+          'unterminated_string: unterminated string literal',
+          start,
+          input.length,
+        );
+      }
+      tokens.push({
+        kind: 'string',
+        text: input.slice(start, index),
+        start,
+        end: index,
+        literal: { kind: 'string', value },
+      });
+      continue;
+    }
+    if (ch === '`') {
+      index += 1;
+      let value = '';
+      let closed = false;
+      while (index < input.length) {
+        const current = input[index];
+        if (current === '\\' && index + 1 < input.length) {
+          value += input[index + 1];
+          index += 2;
+          continue;
+        }
+        if (current === '`') {
+          closed = true;
+          index += 1;
+          break;
+        }
+        value += current;
+        index += 1;
+      }
+      if (!closed) {
+        throw new DemoFilterError(
+          'unterminated_identifier: unterminated backtick identifier',
+          start,
+          input.length,
+        );
+      }
+      tokens.push({ kind: 'ident', text: value, start, end: index });
+      continue;
+    }
+    if (ch === '(') {
+      tokens.push({ kind: 'lparen', text: '(', start, end: index + 1 });
+      index += 1;
+      continue;
+    }
+    if (ch === ')') {
+      tokens.push({ kind: 'rparen', text: ')', start, end: index + 1 });
+      index += 1;
+      continue;
+    }
+    if (ch === '&' && input[index + 1] === '&') {
+      tokens.push({ kind: 'op', text: '&&', start, end: index + 2 });
+      index += 2;
+      continue;
+    }
+    if (ch === '|' && input[index + 1] === '|') {
+      tokens.push({ kind: 'op', text: '||', start, end: index + 2 });
+      index += 2;
+      continue;
+    }
+    if (
+      (ch === '=' || ch === '!' || ch === '<' || ch === '>') &&
+      input[index + 1] === '='
+    ) {
+      tokens.push({ kind: 'op', text: `${ch}=`, start, end: index + 2 });
+      index += 2;
+      continue;
+    }
+    if (ch === '<' || ch === '>') {
+      tokens.push({ kind: 'op', text: ch, start, end: index + 1 });
+      index += 1;
+      continue;
+    }
+    if (ch === '!') {
+      tokens.push({ kind: 'op', text: '!', start, end: index + 1 });
+      index += 1;
+      continue;
+    }
+    if (ch === '=') {
+      throw new DemoFilterError("unexpected_token: unexpected token '='", start, index + 1);
+    }
+    if (/\d/.test(ch) || (ch === '-' && /\d/.test(input[index + 1] ?? ''))) {
+      let cursor = index;
+      if (input[cursor] === '-') {
+        cursor += 1;
+      }
+      while (/\d/.test(input[cursor] ?? '')) {
+        cursor += 1;
+      }
+      if (input[cursor] === '.' && /\d/.test(input[cursor + 1] ?? '')) {
+        cursor += 1;
+        while (/\d/.test(input[cursor] ?? '')) {
+          cursor += 1;
+        }
+      }
+      const text = input.slice(start, cursor);
+      const value = Number(text);
+      if (!Number.isFinite(value)) {
+        throw new DemoFilterError('invalid_number: invalid number literal', start, cursor);
+      }
+      tokens.push({
+        kind: 'number',
+        text,
+        start,
+        end: cursor,
+        literal: { kind: 'number', value },
+      });
+      index = cursor;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let cursor = index + 1;
+      while (/[A-Za-z0-9_]/.test(input[cursor] ?? '')) {
+        cursor += 1;
+      }
+      tokens.push({ kind: 'ident', text: input.slice(start, cursor), start, end: cursor });
+      index = cursor;
+      continue;
+    }
+    throw new DemoFilterError(
+      `unexpected_token: unexpected character '${ch}'`,
+      start,
+      index + 1,
+    );
+  }
+  tokens.push({ kind: 'eof', text: '', start: input.length, end: input.length });
+  return tokens;
+}
+
+class DemoFilterParser {
+  private readonly tokens: DemoToken[];
+  private readonly fields: Set<string>;
+  private pos = 0;
+
+  constructor(input: string, schema: DatasetSchema) {
+    this.tokens = lexDemoFilter(input);
+    this.fields = new Set(schema.fields.map((item) => item.name));
+  }
+
+  parse(): DemoFilterExpr {
+    const first = this.current();
+    if (first.kind === 'eof') {
+      throw new DemoFilterError(
+        'missing_operand: expected expression but reached end of input',
+        first.start,
+        first.end,
+      );
+    }
+    const expr = this.parseOr();
+    const trailing = this.current();
+    if (trailing.kind !== 'eof') {
+      throw new DemoFilterError(
+        `unexpected_token: unexpected trailing token '${trailing.text}'`,
+        trailing.start,
+        trailing.end,
+      );
+    }
+    return expr;
+  }
+
+  private current(): DemoToken {
+    return this.tokens[Math.min(this.pos, this.tokens.length - 1)];
+  }
+
+  private advance(): DemoToken {
+    const token = this.current();
+    if (this.pos < this.tokens.length - 1) {
+      this.pos += 1;
+    }
+    return token;
+  }
+
+  private isKeyword(token: DemoToken, keyword: string): boolean {
+    return token.kind === 'ident' && token.text === keyword;
+  }
+
+  private parseOr(): DemoFilterExpr {
+    let left = this.parseAnd();
+    while (
+      this.isKeyword(this.current(), 'or') ||
+      (this.current().kind === 'op' && this.current().text === '||')
+    ) {
+      this.advance();
+      left = { kind: 'or', left, right: this.parseAnd() };
+    }
+    return left;
+  }
+
+  private parseAnd(): DemoFilterExpr {
+    let left = this.parseNot();
+    while (
+      this.isKeyword(this.current(), 'and') ||
+      (this.current().kind === 'op' && this.current().text === '&&')
+    ) {
+      this.advance();
+      left = { kind: 'and', left, right: this.parseNot() };
+    }
+    return left;
+  }
+
+  private parseNot(): DemoFilterExpr {
+    const token = this.current();
+    if (
+      this.isKeyword(token, 'not') ||
+      (token.kind === 'op' && token.text === '!')
+    ) {
+      this.advance();
+      if (this.current().kind === 'eof') {
+        throw new DemoFilterError(
+          "missing_operand: expected expression after 'not'",
+          token.end,
+          token.end,
+        );
+      }
+      return { kind: 'not', expr: this.parseNot() };
+    }
+    return this.parseComparison();
+  }
+
+  private parseComparison(): DemoFilterExpr {
+    const token = this.current();
+    if (token.kind === 'lparen') {
+      this.advance();
+      const inner = this.parseOr();
+      const close = this.current();
+      if (close.kind !== 'rparen') {
+        throw new DemoFilterError(
+          'unmatched_paren: expected closing parenthesis',
+          close.start,
+          close.end,
+        );
+      }
+      this.advance();
+      return inner;
+    }
+    if (token.kind !== 'ident') {
+      throw new DemoFilterError(
+        `unexpected_token: expected field name but found '${token.text || 'end of input'}'`,
+        token.start,
+        token.end,
+      );
+    }
+    const fieldToken = this.advance();
+    if (!this.fields.has(fieldToken.text)) {
+      throw new DemoFilterError(
+        `unknown_field: unknown field '${fieldToken.text}'`,
+        fieldToken.start,
+        fieldToken.end,
+      );
+    }
+    const next = this.current();
+    if (next.kind === 'eof') {
+      throw new DemoFilterError(
+        'missing_operand: expected comparison operator after field',
+        next.start,
+        next.end,
+      );
+    }
+    if (this.isKeyword(next, 'is')) {
+      this.advance();
+      let negated = false;
+      if (this.isKeyword(this.current(), 'not')) {
+        negated = true;
+        this.advance();
+      }
+      if (!this.isKeyword(this.current(), 'null')) {
+        const bad = this.current();
+        throw new DemoFilterError(
+          "unexpected_token: expected 'null' after 'is'",
+          bad.start,
+          bad.end,
+        );
+      }
+      this.advance();
+      return { kind: 'is_null', field: fieldToken.text, negated };
+    }
+    const textOps = ['contains', 'icontains', 'starts_with', 'ends_with'];
+    let op: string | null = null;
+    if (
+      next.kind === 'op' &&
+      ['==', '!=', '<', '<=', '>', '>='].includes(next.text)
+    ) {
+      op = next.text;
+    } else if (next.kind === 'ident' && textOps.includes(next.text)) {
+      op = next.text;
+    }
+    if (op === null) {
+      throw new DemoFilterError(
+        `unexpected_token: expected comparison operator but found '${next.text}'`,
+        next.start,
+        next.end,
+      );
+    }
+    this.advance();
+    const literalToken = this.current();
+    let literal: DemoLiteral;
+    if (literalToken.literal) {
+      literal = literalToken.literal;
+    } else if (
+      literalToken.kind === 'ident' &&
+      (literalToken.text === 'true' || literalToken.text === 'false')
+    ) {
+      literal = { kind: 'bool', value: literalToken.text === 'true' };
+    } else {
+      throw new DemoFilterError(
+        'missing_operand: expected literal value',
+        literalToken.start,
+        literalToken.end,
+      );
+    }
+    this.advance();
+    return { kind: 'compare', field: fieldToken.text, op, literal };
+  }
+}
+
+function parseDemoFilter(
+  expr: string,
+  schema: DatasetSchema,
+): { expr: DemoFilterExpr | null; validation: FilterValidation } {
+  try {
+    const parser = new DemoFilterParser(expr, schema);
+    const parsed = parser.parse();
+    return {
+      expr: parsed,
+      validation: { valid: true, pushdown_supported: false, diagnostics: [] },
+    };
+  } catch (error) {
+    if (error instanceof DemoFilterError) {
+      return {
+        expr: null,
+        validation: {
+          valid: false,
+          pushdown_supported: false,
+          diagnostics: [error.diagnostic],
+        },
+      };
+    }
+    throw error;
+  }
+}
+
+interface DemoEvalOutcome {
+  matched: boolean;
+  mismatch: boolean;
+}
+
+function compareDemoLiteral(
+  cell: CellValue,
+  op: string,
+  literal: DemoLiteral,
+): DemoEvalOutcome {
+  if (cell.kind === 'Null') {
+    return { matched: false, mismatch: false };
+  }
+  if (literal.kind === 'string') {
+    if (cell.kind !== 'Text') {
+      return { matched: false, mismatch: true };
+    }
+    const left = cell.value;
+    const right = literal.value as string;
+    switch (op) {
+      case '==':
+        return { matched: left === right, mismatch: false };
+      case '!=':
+        return { matched: left !== right, mismatch: false };
+      case 'contains':
+        return { matched: left.includes(right), mismatch: false };
+      case 'icontains':
+        return { matched: left.toLowerCase().includes(right.toLowerCase()), mismatch: false };
+      case 'starts_with':
+        return { matched: left.startsWith(right), mismatch: false };
+      case 'ends_with':
+        return { matched: left.endsWith(right), mismatch: false };
+      case '<':
+        return { matched: left < right, mismatch: false };
+      case '<=':
+        return { matched: left <= right, mismatch: false };
+      case '>':
+        return { matched: left > right, mismatch: false };
+      case '>=':
+        return { matched: left >= right, mismatch: false };
+      default:
+        return { matched: false, mismatch: true };
+    }
+  }
+  if (literal.kind === 'number') {
+    if (cell.kind !== 'Int' && cell.kind !== 'Float') {
+      return { matched: false, mismatch: true };
+    }
+    const left = cell.value;
+    const right = literal.value as number;
+    switch (op) {
+      case '==':
+        return { matched: left === right, mismatch: false };
+      case '!=':
+        return { matched: left !== right, mismatch: false };
+      case '<':
+        return { matched: left < right, mismatch: false };
+      case '<=':
+        return { matched: left <= right, mismatch: false };
+      case '>':
+        return { matched: left > right, mismatch: false };
+      case '>=':
+        return { matched: left >= right, mismatch: false };
+      default:
+        return { matched: false, mismatch: true };
+    }
+  }
+  return { matched: false, mismatch: true };
+}
+
+function evalDemoExpr(
+  expr: DemoFilterExpr,
+  row: RowData,
+  fields: FieldSchema[],
+): DemoEvalOutcome {
+  switch (expr.kind) {
+    case 'and': {
+      const left = evalDemoExpr(expr.left, row, fields);
+      const right = evalDemoExpr(expr.right, row, fields);
+      return {
+        matched: left.matched && right.matched,
+        mismatch: left.mismatch || right.mismatch,
+      };
+    }
+    case 'or': {
+      const left = evalDemoExpr(expr.left, row, fields);
+      const right = evalDemoExpr(expr.right, row, fields);
+      return {
+        matched: left.matched || right.matched,
+        mismatch: left.mismatch || right.mismatch,
+      };
+    }
+    case 'not': {
+      const inner = evalDemoExpr(expr.expr, row, fields);
+      return { matched: !inner.matched, mismatch: inner.mismatch };
+    }
+    case 'is_null': {
+      const index = fields.findIndex((item) => item.name === expr.field);
+      const cell = index >= 0 ? row.values[index] ?? { kind: 'Null' as const } : { kind: 'Null' as const };
+      const isNull = cell.kind === 'Null';
+      return { matched: expr.negated ? !isNull : isNull, mismatch: false };
+    }
+    case 'compare': {
+      const index = fields.findIndex((item) => item.name === expr.field);
+      const cell = index >= 0 ? row.values[index] ?? { kind: 'Null' as const } : { kind: 'Null' as const };
+      return compareDemoLiteral(cell, expr.op, expr.literal);
+    }
+  }
+}
+
+function filterDemoRows(
+  rows: RowData[],
+  schema: DatasetSchema,
+  expr: DemoFilterExpr,
+): { rows: RowData[]; mismatchCount: number } {
+  const matched: RowData[] = [];
+  let mismatchCount = 0;
+  for (const row of rows) {
+    const outcome = evalDemoExpr(expr, row, schema.fields);
+    if (outcome.mismatch) {
+      mismatchCount += 1;
+    }
+    if (outcome.matched) {
+      matched.push(row);
+    }
+  }
+  return { rows: matched, mismatchCount };
+}
+
+interface DemoEpochDef {
+  name: string;
+  unitNs: number;
+  offsetNs: number;
+}
+
+const DEMO_EPOCHS: DemoEpochDef[] = [
+  { name: 'unix_s', unitNs: 1_000_000_000, offsetNs: 0 },
+  { name: 'unix_ms', unitNs: 1_000_000, offsetNs: 0 },
+  { name: 'unix_us', unitNs: 1_000, offsetNs: 0 },
+  { name: 'unix_ns', unitNs: 1, offsetNs: 0 },
+  { name: 'cocoa_s', unitNs: 1_000_000_000, offsetNs: 978_307_200 * 1_000_000_000 },
+  { name: 'webkit_us', unitNs: 1_000, offsetNs: -11_644_473_600 * 1_000_000_000 },
+  { name: 'windows_filetime', unitNs: 100, offsetNs: -11_644_473_600 * 1_000_000_000 },
+  { name: 'dotnet_ticks', unitNs: 100, offsetNs: -621_355_968_000_000_000 * 100 },
+  { name: 'hfs_plus_s', unitNs: 1_000_000_000, offsetNs: -2_082_844_800 * 1_000_000_000 },
+];
+
+const DEMO_EPOCH_ALIASES: Record<string, string> = {
+  unix: 'unix_s',
+  unix_sec: 'unix_s',
+  unix_seconds: 'unix_s',
+  unixsec: 'unix_s',
+  unix_millis: 'unix_ms',
+  unixmillis: 'unix_ms',
+  unix_micros: 'unix_us',
+  unixmicros: 'unix_us',
+  unix_nanos: 'unix_ns',
+  unixnanos: 'unix_ns',
+  cocoa: 'cocoa_s',
+  cocoa_sec: 'cocoa_s',
+  cocoa_seconds: 'cocoa_s',
+  mac_absolute: 'cocoa_s',
+  webkit: 'webkit_us',
+  chrome_us: 'webkit_us',
+  chrome: 'webkit_us',
+  filetime: 'windows_filetime',
+  windows_ft: 'windows_filetime',
+  dotnet: 'dotnet_ticks',
+  net_ticks: 'dotnet_ticks',
+  ticks: 'dotnet_ticks',
+  hfs_plus: 'hfs_plus_s',
+  hfsplus: 'hfs_plus_s',
+  hfs: 'hfs_plus_s',
+  mac_hfs_s: 'hfs_plus_s',
+};
+
+const DEMO_PLAUSIBLE_START_MS = Date.UTC(1995, 0, 1);
+const DEMO_PLAUSIBLE_END_MS = Date.UTC(2041, 0, 1);
+
+function resolveDemoEpoch(name: string): DemoEpochDef | null {
+  const normalized = name.trim().toLowerCase();
+  const canonical = DEMO_EPOCH_ALIASES[normalized] ?? normalized;
+  return DEMO_EPOCHS.find((epoch) => epoch.name === canonical) ?? null;
+}
+
+function formatDemoTimestamp(unixMs: number, tzOffsetSecs: number): string {
+  const localMs = unixMs + tzOffsetSecs * 1000;
+  const local = new Date(localMs);
+  const iso = local.toISOString();
+  const base = iso.slice(0, 19);
+  const millis = local.getUTCMilliseconds();
+  const fractional = millis === 0 ? '' : `.${String(millis).padStart(3, '0')}`;
+  const sign = tzOffsetSecs >= 0 ? '+' : '-';
+  const abs = Math.abs(Math.trunc(tzOffsetSecs));
+  const hours = String(Math.floor(abs / 3600)).padStart(2, '0');
+  const minutes = String(Math.floor((abs % 3600) / 60)).padStart(2, '0');
+  return `${base}${fractional}${sign}${hours}:${minutes}`;
+}
+
+function decodeDemoTimestamp(
+  value: CellValue,
+  epoch: DemoEpochDef,
+  tzOffsetSecs: number,
+): { unixMs: number; formatted: string } | null {
+  let nativeNs: number;
+  if (value.kind === 'Int') {
+    nativeNs = value.value * epoch.unitNs;
+  } else if (value.kind === 'Float') {
+    if (!Number.isFinite(value.value)) {
+      return null;
+    }
+    nativeNs = Math.round(value.value * epoch.unitNs);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(nativeNs)) {
+    return null;
+  }
+  const utcNs = nativeNs + epoch.offsetNs;
+  if (!Number.isFinite(utcNs)) {
+    return null;
+  }
+  const unixMs = Math.floor(utcNs / 1_000_000);
+  if (!Number.isFinite(unixMs) || Math.abs(unixMs) > 8_640_000_000_000_000) {
+    return null;
+  }
+  return { unixMs, formatted: formatDemoTimestamp(unixMs, tzOffsetSecs) };
+}
+
+function demoGuessTimestampCandidates(
+  value: CellValue,
+  tzOffsetSecs: number,
+): TimestampCandidateDto[] {
+  if (value.kind !== 'Int' && value.kind !== 'Float') {
+    return [];
+  }
+  const candidates: TimestampCandidateDto[] = [];
+  for (const epoch of DEMO_EPOCHS) {
+    const decoded = decodeDemoTimestamp(value, epoch, tzOffsetSecs);
+    if (
+      decoded &&
+      decoded.unixMs >= DEMO_PLAUSIBLE_START_MS &&
+      decoded.unixMs < DEMO_PLAUSIBLE_END_MS
+    ) {
+      candidates.push({
+        epoch: epoch.name,
+        unix_ms: decoded.unixMs,
+        formatted: decoded.formatted,
+      });
+    }
+  }
+  return candidates;
+}
+
 const demoApi: ViewerApi = {
   openSource: async (path, zeroCopy, copyDir) => demoOpenSource(path, zeroCopy, copyDir),
   closeSource: async (sourceId) => {
@@ -747,7 +1487,7 @@ const demoApi: ViewerApi = {
     pushEvent(sourceId, 'view_mode', { from: previous, to: mode });
     return source.info;
   },
-  queryPage: async (sourceId, datasetId, cursor, limit) => {
+  queryPage: async (sourceId, datasetId, cursor, limit, filter, _tzOffsetSecs) => {
     const source = requireDemoSource(sourceId);
     if (limit <= 0) {
       throw new Error('limit must be greater than zero');
@@ -756,6 +1496,23 @@ const demoApi: ViewerApi = {
     if (!allRows) {
       throw new Error(`dataset not found: ${datasetId}`);
     }
+    let rows = allRows;
+    let mismatchCount = 0;
+    if (filter && filter.trim().length > 0) {
+      const schema = source.schemas.get(datasetId);
+      if (!schema) {
+        throw new Error(`dataset not found: ${datasetId}`);
+      }
+      const parsed = parseDemoFilter(filter, schema);
+      if (!parsed.expr) {
+        throw new Error(
+          `invalid filter: ${parsed.validation.diagnostics.map((item) => item.message).join('; ')}`,
+        );
+      }
+      const filtered = filterDemoRows(allRows, schema, parsed.expr);
+      rows = filtered.rows;
+      mismatchCount = filtered.mismatchCount;
+    }
     let offset = 0;
     if (cursor !== null) {
       offset = Number.parseInt(cursor, 10);
@@ -763,27 +1520,61 @@ const demoApi: ViewerApi = {
         throw new Error('invalid pagination cursor');
       }
     }
-    const start = Math.min(offset, allRows.length);
-    const end = Math.min(start + limit, allRows.length);
-    const hasMore = end < allRows.length;
+    const start = Math.min(offset, rows.length);
+    const end = Math.min(start + limit, rows.length);
+    const hasMore = end < rows.length;
     return {
-      rows: allRows.slice(start, end),
+      rows: rows.slice(start, end),
       next_cursor: hasMore ? String(end) : null,
       has_more: hasMore,
-      total_estimate: allRows.length,
+      total_estimate: rows.length,
+      type_mismatch_count: mismatchCount,
     };
   },
-  countDataset: async (sourceId, datasetId) => {
+  countDataset: async (sourceId, datasetId, filter, _tzOffsetSecs) => {
     const source = requireDemoSource(sourceId);
     const allRows = source.rows.get(datasetId);
     if (!allRows) {
       throw new Error(`dataset not found: ${datasetId}`);
     }
+    let count = allRows.length;
+    if (filter && filter.trim().length > 0) {
+      const schema = source.schemas.get(datasetId);
+      if (!schema) {
+        throw new Error(`dataset not found: ${datasetId}`);
+      }
+      const parsed = parseDemoFilter(filter, schema);
+      if (!parsed.expr) {
+        throw new Error(
+          `invalid filter: ${parsed.validation.diagnostics.map((item) => item.message).join('; ')}`,
+        );
+      }
+      count = filterDemoRows(allRows, schema, parsed.expr).rows.length;
+    }
     return {
-      exact: allRows.length,
-      estimate: allRows.length,
+      exact: count,
+      estimate: count,
       is_exact: true,
     };
+  },
+  validateFilter: async (expr, sourceId, datasetId) => {
+    const source = requireDemoSource(sourceId);
+    const schema = source.schemas.get(datasetId);
+    if (!schema) {
+      throw new Error(`dataset not found: ${datasetId}`);
+    }
+    return parseDemoFilter(expr, schema).validation;
+  },
+  cancelQuery: async () => {},
+  decodeTimestampCandidates: async (value, tzOffsetSecs) =>
+    demoGuessTimestampCandidates(value, tzOffsetSecs),
+  decodeTimestampValue: async (value, epoch, tzOffsetSecs) => {
+    const resolved = resolveDemoEpoch(epoch);
+    if (!resolved) {
+      throw new Error(`unknown timestamp epoch '${epoch}'`);
+    }
+    const decoded = decodeDemoTimestamp(value, resolved, tzOffsetSecs);
+    return decoded ? decoded.formatted : null;
   },
   rawSize: async (target) => demoBytesForTarget(target).length,
   rawReadBinary: async (target, offset, len) => {

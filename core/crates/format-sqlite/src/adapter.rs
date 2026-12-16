@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use forensic_db_filter::{CompiledWhere, SqlParam};
 use forensic_db_service::{
     BlobRefId, CellValue, CountResult, DatasetId, DatasetKind, DatasetSchema, DatasetSummary,
     FieldSchema, PageResult, RowData, ServiceError, SortDir, SortSpec, SourceId, ViewMode,
@@ -146,6 +147,7 @@ impl SqliteSource {
         limit: usize,
         sort: &[SortSpec],
         cancel_flag: Option<Arc<AtomicBool>>,
+        compiled_where: Option<&CompiledWhere>,
     ) -> Result<PageResult<RowData>, ServiceError> {
         if limit == 0 {
             return Err(ServiceError::InvalidArgument(
@@ -218,19 +220,19 @@ impl SqliteSource {
                         }
                     },
                 };
-                let mut sql = format!("SELECT {select_clause} FROM {from_clause}");
+                let mut conditions: Vec<String> = Vec::new();
                 let mut parameters: Vec<SqlValue> = Vec::new();
-                match after {
-                    Some(rowid) => {
-                        sql.push_str(" WHERE _rowid_ > ?1 ORDER BY _rowid_ ASC LIMIT ?2");
-                        parameters.push(SqlValue::Integer(rowid));
-                        parameters.push(SqlValue::Integer(fetch_limit_i64));
-                    }
-                    None => {
-                        sql.push_str(" ORDER BY _rowid_ ASC LIMIT ?1");
-                        parameters.push(SqlValue::Integer(fetch_limit_i64));
-                    }
+                append_pushdown_condition(&mut conditions, &mut parameters, compiled_where);
+                if let Some(rowid) = after {
+                    conditions.push("_rowid_ > ?".to_string());
+                    parameters.push(SqlValue::Integer(rowid));
                 }
+                let where_clause = where_clause(&conditions);
+                parameters.push(SqlValue::Integer(fetch_limit_i64));
+                let sql = format!(
+                    "SELECT {select_clause} FROM {from_clause}{where_clause} \
+                     ORDER BY _rowid_ ASC LIMIT ?"
+                );
                 let mut extracted = run_select(
                     &connection,
                     &sql,
@@ -259,6 +261,7 @@ impl SqliteSource {
                     next_cursor,
                     has_more,
                     total_estimate: None,
+                    type_mismatch_count: 0,
                 })
             }
             PageMode::SinglePkKeyset { pk_name, pk_index } => {
@@ -274,21 +277,19 @@ impl SqliteSource {
                     },
                 };
                 let quoted_pk = quote_ident(&pk_name);
-                let mut sql = format!("SELECT {select_clause} FROM {from_clause}");
+                let mut conditions: Vec<String> = Vec::new();
                 let mut parameters: Vec<SqlValue> = Vec::new();
-                match after {
-                    Some(key) => {
-                        sql.push_str(&format!(
-                            " WHERE {quoted_pk} > ?1 ORDER BY {quoted_pk} ASC LIMIT ?2"
-                        ));
-                        parameters.push(key.to_sql_value()?);
-                        parameters.push(SqlValue::Integer(fetch_limit_i64));
-                    }
-                    None => {
-                        sql.push_str(&format!(" ORDER BY {quoted_pk} ASC LIMIT ?1"));
-                        parameters.push(SqlValue::Integer(fetch_limit_i64));
-                    }
+                append_pushdown_condition(&mut conditions, &mut parameters, compiled_where);
+                if let Some(key) = after {
+                    conditions.push(format!("{quoted_pk} > ?"));
+                    parameters.push(key.to_sql_value()?);
                 }
+                let where_clause = where_clause(&conditions);
+                parameters.push(SqlValue::Integer(fetch_limit_i64));
+                let sql = format!(
+                    "SELECT {select_clause} FROM {from_clause}{where_clause} \
+                     ORDER BY {quoted_pk} ASC LIMIT ?"
+                );
                 let mut extracted = run_select(
                     &connection,
                     &sql,
@@ -325,6 +326,7 @@ impl SqliteSource {
                     next_cursor,
                     has_more,
                     total_estimate: None,
+                    type_mismatch_count: 0,
                 })
             }
             PageMode::Offset => {
@@ -366,13 +368,16 @@ impl SqliteSource {
                 } else {
                     String::new()
                 };
+                let mut conditions: Vec<String> = Vec::new();
+                let mut parameters: Vec<SqlValue> = Vec::new();
+                append_pushdown_condition(&mut conditions, &mut parameters, compiled_where);
+                let where_clause = where_clause(&conditions);
+                parameters.push(SqlValue::Integer(fetch_limit_i64));
+                parameters.push(SqlValue::Integer(offset_i64));
                 let sql = format!(
-                    "SELECT {select_clause} FROM {from_clause}{order_clause} LIMIT ?1 OFFSET ?2"
+                    "SELECT {select_clause} FROM {from_clause}{where_clause}{order_clause} \
+                     LIMIT ? OFFSET ?"
                 );
-                let parameters = vec![
-                    SqlValue::Integer(fetch_limit_i64),
-                    SqlValue::Integer(offset_i64),
-                ];
                 let mut extracted = run_select(
                     &connection,
                     &sql,
@@ -401,6 +406,7 @@ impl SqliteSource {
                     next_cursor,
                     has_more,
                     total_estimate: None,
+                    type_mismatch_count: 0,
                 })
             }
         }
@@ -411,14 +417,20 @@ impl SqliteSource {
         &self,
         dataset: &DatasetId,
         cancel_flag: Option<Arc<AtomicBool>>,
+        compiled_where: Option<&CompiledWhere>,
     ) -> Result<CountResult, ServiceError> {
         check_cancelled(&cancel_flag)?;
         let connection = self.lock_connection()?;
         install_progress_handler(&connection, &cancel_flag);
         let meta = load_meta(&connection, dataset)?;
-        let sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&meta.name));
+        let mut sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&meta.name));
+        let mut parameters: Vec<SqlValue> = Vec::new();
+        if let Some(compiled) = compiled_where {
+            sql.push_str(&format!(" WHERE ({})", compiled.sql));
+            parameters.extend(compiled.params.iter().map(sql_param_to_value));
+        }
         let count: i64 = connection
-            .query_row(&sql, [], |row| row.get(0))
+            .query_row(&sql, params_from_iter(parameters), |row| row.get(0))
             .map_err(|error| map_sqlite_error("count rows", error))?;
         let count = u64::try_from(count).unwrap_or(0);
         Ok(CountResult {
@@ -792,6 +804,34 @@ fn extract_row(
         },
         single_key,
     })
+}
+
+fn sql_param_to_value(param: &SqlParam) -> SqlValue {
+    match param {
+        SqlParam::Null => SqlValue::Null,
+        SqlParam::Int(value) => SqlValue::Integer(*value),
+        SqlParam::Float(value) => SqlValue::Real(*value),
+        SqlParam::Text(value) => SqlValue::Text(value.clone()),
+    }
+}
+
+fn append_pushdown_condition(
+    conditions: &mut Vec<String>,
+    parameters: &mut Vec<SqlValue>,
+    compiled_where: Option<&CompiledWhere>,
+) {
+    if let Some(compiled) = compiled_where {
+        conditions.push(format!("({})", compiled.sql));
+        parameters.extend(compiled.params.iter().map(sql_param_to_value));
+    }
+}
+
+fn where_clause(conditions: &[String]) -> String {
+    if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    }
 }
 
 fn check_cancelled(cancel_flag: &Option<Arc<AtomicBool>>) -> Result<(), ServiceError> {

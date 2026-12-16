@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 forensic-db-service = { path = "../service" }
+forensic-db-filter = { path = "../filter" }
 forensic-db-evidence = { path = "../evidence" }
 forensic-db-format-sqlite = { path = "../format-sqlite" }
 forensic-db-format-plist = { path = "../format-plist" }

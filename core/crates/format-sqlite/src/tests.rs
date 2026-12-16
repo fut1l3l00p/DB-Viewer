@@ -86,14 +86,14 @@ fn main_with_wal_and_main_only_report_different_row_counts() {
 
     let source_wal = source_for(&path, ViewMode::MainWithWal);
     let count_wal = source_wal
-        .count_rows(&DatasetId::new("events"), None)
+        .count_rows(&DatasetId::new("events"), None, None)
         .expect("count main+wal");
     assert_eq!(count_wal.exact, Some(15));
     assert!(count_wal.is_exact);
 
     let source_main = source_for(&path, ViewMode::MainOnly);
     let count_main = source_main
-        .count_rows(&DatasetId::new("events"), None)
+        .count_rows(&DatasetId::new("events"), None, None)
         .expect("count main only");
     assert_eq!(count_main.exact, Some(10));
     assert!(count_main.is_exact);
@@ -184,7 +184,7 @@ fn keyset_pagination_walks_all_pages_with_accurate_has_more() {
     let mut page_count = 0;
     loop {
         let page = source
-            .fetch_page(&dataset, cursor.as_deref(), 7, &[], None)
+            .fetch_page(&dataset, cursor.as_deref(), 7, &[], None, None)
             .expect("fetch page");
         page_count += 1;
         assert!(page_count <= 10, "pagination did not terminate");
@@ -216,7 +216,7 @@ fn keyset_pagination_walks_all_pages_with_accurate_has_more() {
     let mut sorted = Vec::new();
     loop {
         let page = source
-            .fetch_page(&dataset, cursor.as_deref(), 5, &sort, None)
+            .fetch_page(&dataset, cursor.as_deref(), 5, &sort, None, None)
             .expect("fetch sorted page");
         for row in &page.rows {
             match &row.values[1] {
@@ -297,7 +297,7 @@ fn without_rowid_tables_are_detected_and_paginated_by_single_pk() {
     let mut pages = 0;
     loop {
         let page = source
-            .fetch_page(&single_id, cursor.as_deref(), 5, &[], None)
+            .fetch_page(&single_id, cursor.as_deref(), 5, &[], None, None)
             .expect("fetch kv_single page");
         pages += 1;
         assert!(pages <= 10, "without-rowid pagination did not terminate");
@@ -333,7 +333,7 @@ fn without_rowid_tables_are_detected_and_paginated_by_single_pk() {
     let mut total = 0usize;
     loop {
         let page = source
-            .fetch_page(&composite_id, cursor.as_deref(), 4, &[], None)
+            .fetch_page(&composite_id, cursor.as_deref(), 4, &[], None, None)
             .expect("fetch composite page");
         assert!(page.rows.len() <= 4);
         total += page.rows.len();
@@ -351,7 +351,7 @@ fn without_rowid_tables_are_detected_and_paginated_by_single_pk() {
     assert!(view_schema.rowid_column.is_none());
     assert!(view_schema.primary_key.is_empty());
     let view_page = source
-        .fetch_page(&view_id, None, 3, &[], None)
+        .fetch_page(&view_id, None, 3, &[], None, None)
         .expect("fetch view page");
     assert_eq!(view_page.rows.len(), 3);
     assert!(view_page.has_more);
@@ -384,7 +384,7 @@ fn blob_columns_produce_blob_refs_and_support_sliced_reads() {
     let source = source_for(&path, ViewMode::MainWithWal);
     let dataset = DatasetId::new("blobs");
     let page = source
-        .fetch_page(&dataset, None, 10, &[], None)
+        .fetch_page(&dataset, None, 10, &[], None, None)
         .expect("fetch blob page");
     assert_eq!(page.rows.len(), 1);
     let row = &page.rows[0];
@@ -412,7 +412,7 @@ fn blob_columns_produce_blob_refs_and_support_sliced_reads() {
 
     let kv_dataset = DatasetId::new("blob_kv");
     let kv_page = source
-        .fetch_page(&kv_dataset, None, 10, &[], None)
+        .fetch_page(&kv_dataset, None, 10, &[], None, None)
         .expect("fetch kv blob page");
     let kv_id = match &kv_page.rows[0].values[1] {
         CellValue::BlobRef { id, .. } => id.clone(),
@@ -470,7 +470,7 @@ fn unicode_and_quoted_identifiers_are_validated_not_interpolated() {
     assert_eq!(schema.fields[2].storage_affinity, "BLOB");
 
     let page = source
-        .fetch_page(&dataset, None, 10, &[], None)
+        .fetch_page(&dataset, None, 10, &[], None, None)
         .expect("fetch quoted page");
     assert_eq!(page.rows.len(), 1);
     assert!(matches!(page.rows[0].values[0], CellValue::Text(ref text) if text == "你好"));
@@ -489,7 +489,7 @@ fn unicode_and_quoted_identifiers_are_validated_not_interpolated() {
         dir: SortDir::Desc,
     }];
     let sorted = source
-        .fetch_page(&dataset, None, 10, &sort, None)
+        .fetch_page(&dataset, None, 10, &sort, None, None)
         .expect("sort quoted column");
     assert_eq!(sorted.rows.len(), 1);
 
@@ -499,7 +499,7 @@ fn unicode_and_quoted_identifiers_are_validated_not_interpolated() {
         Err(ServiceError::NotFound(_))
     ));
     assert!(matches!(
-        source.count_rows(&injection_dataset, None),
+        source.count_rows(&injection_dataset, None, None),
         Err(ServiceError::NotFound(_))
     ));
     let injection_sort = [SortSpec {
@@ -507,13 +507,13 @@ fn unicode_and_quoted_identifiers_are_validated_not_interpolated() {
         dir: SortDir::Asc,
     }];
     assert!(matches!(
-        source.fetch_page(&dataset, None, 10, &injection_sort, None),
+        source.fetch_page(&dataset, None, 10, &injection_sort, None, None),
         Err(ServiceError::InvalidArgument(_))
     ));
 
-    assert_eq!(source.count_rows(&dataset, None).expect("count").exact, Some(1));
+    assert_eq!(source.count_rows(&dataset, None, None).expect("count").exact, Some(1));
     let after = source
-        .fetch_page(&dataset, None, 10, &[], None)
+        .fetch_page(&dataset, None, 10, &[], None, None)
         .expect("table still intact");
     assert_eq!(after.rows.len(), 1);
 }
@@ -537,7 +537,7 @@ fn immutable_uri_encodes_special_characters_and_opens_unicode_paths() {
     drop(writer);
     let source = source_for(&path, ViewMode::MainOnly);
     assert_eq!(
-        source.count_rows(&DatasetId::new("t"), None).expect("count").exact,
+        source.count_rows(&DatasetId::new("t"), None, None).expect("count").exact,
         Some(2)
     );
 }
@@ -554,17 +554,17 @@ fn cancelled_flag_interrupts_fetch_and_count() {
     let flag = Arc::new(AtomicBool::new(true));
     assert!(flag.load(Ordering::Relaxed));
     assert!(matches!(
-        source.fetch_page(&dataset, None, 10, &[], Some(Arc::clone(&flag))),
+        source.fetch_page(&dataset, None, 10, &[], Some(Arc::clone(&flag)), None),
         Err(ServiceError::Cancelled(_))
     ));
     assert!(matches!(
-        source.count_rows(&dataset, Some(Arc::clone(&flag))),
+        source.count_rows(&dataset, Some(Arc::clone(&flag)), None),
         Err(ServiceError::Cancelled(_))
     ));
     flag.store(false, Ordering::Relaxed);
     assert_eq!(
         source
-            .fetch_page(&dataset, None, 10, &[], Some(Arc::clone(&flag)))
+            .fetch_page(&dataset, None, 10, &[], Some(Arc::clone(&flag)), None)
             .expect("fetch after clearing cancel")
             .rows
             .len(),

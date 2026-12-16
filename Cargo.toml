@@ -3,6 +3,7 @@ resolver = "2"
 exclude = ["spikes/spike2-sqlcipher", "spikes/spike3-tauri-ipc", "spikes/spike5-ts-gen", "ui/src-tauri"]
 members = [
     "core/crates/service",
+    "core/crates/filter",
     "core/crates/evidence",
     "core/crates/format-plist",
     "core/crates/format-sqlite",

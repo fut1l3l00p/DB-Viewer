@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 forensic-db-service = { path = "../../core/crates/service" }
 forensic-db-core = { path = "../../core/crates/core-app" }
+forensic-db-filter = { path = "../../core/crates/filter" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }

@@ -85,6 +85,8 @@ pub fn open_hardened(path: &Path, view_mode: ViewMode) -> Result<Connection, Ser
     }
     .map_err(|error| map_sqlite_error("open sqlite database", error))?;
 
+    forensic_db_filter::pushdown::register_filter_udfs(&connection)
+        .map_err(|error| map_sqlite_error("register filter functions", error))?;
     apply_hardening(&connection)?;
     Ok(connection)
 }

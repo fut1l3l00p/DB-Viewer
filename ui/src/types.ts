@@ -124,12 +124,31 @@ export interface PageResult<T> {
   next_cursor: string | null;
   has_more: boolean;
   total_estimate: number | null;
+  type_mismatch_count?: number;
 }
 
 export interface CountResult {
   exact: number | null;
   estimate: number;
   is_exact: boolean;
+}
+
+export interface FilterDiagnostic {
+  message: string;
+  span_start: number;
+  span_end: number;
+}
+
+export interface FilterValidation {
+  valid: boolean;
+  pushdown_supported: boolean;
+  diagnostics: FilterDiagnostic[];
+}
+
+export interface TimestampCandidateDto {
+  epoch: string;
+  unix_ms: number;
+  formatted: string;
 }
 
 export type RawTarget =

@@ -245,6 +245,10 @@ pub struct QueryRequest {
     pub filter: Option<String>,
     pub sort: Vec<SortSpec>,
     pub page_size: Option<u32>,
+    /// Display timezone offset in seconds used for timestamp literals.
+    /// Defaults to UTC+8 (`28800`) when omitted.
+    #[serde(default)]
+    pub tz_offset_secs: Option<i32>,
 }
 
 /// A page of results plus an opaque continuation cursor.
@@ -254,6 +258,10 @@ pub struct PageResult<T> {
     pub next_cursor: Option<String>,
     pub has_more: bool,
     pub total_estimate: Option<u64>,
+    /// Number of storage-type mismatches encountered while evaluating a
+    /// streaming filter for this page. Always zero for pushdown queries.
+    #[serde(default)]
+    pub type_mismatch_count: u64,
 }
 
 /// Row count information; `exact` may be unavailable for large tables.

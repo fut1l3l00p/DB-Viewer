@@ -6,15 +6,25 @@
 use std::sync::Arc;
 
 use forensic_db_core::CoreService;
+use forensic_db_filter::timestamp::{decode_timestamp, guess_candidate_epochs};
+use forensic_db_filter::TimestampEpoch;
 use forensic_db_service::{
-    CountResult, DatasetId, DatasetSchema, DatasetSummary, HashState, OpenMode, PageResult,
-    QueryRequest, RawTarget, RowData, Service, SessionEvent, SourceId, SourceInfo, TreeNode,
-    VerifyReport, ViewMode,
+    CellValue, CountResult, DatasetId, DatasetSchema, DatasetSummary, FilterValidation, HashState,
+    OpenMode, PageResult, QueryId, QueryRequest, RawTarget, RowData, Service, SessionEvent,
+    SourceId, SourceInfo, TreeNode, VerifyReport, ViewMode,
 };
+use serde::Serialize;
 use tauri::ipc::Response;
 use tauri::{Manager, State};
 
 type SharedService<'a> = State<'a, Arc<CoreService>>;
+
+#[derive(Debug, Clone, Serialize)]
+struct TimestampCandidateDto {
+    epoch: String,
+    unix_ms: i64,
+    formatted: String,
+}
 
 #[tauri::command(rename_all = "snake_case")]
 fn open_source(
@@ -108,14 +118,17 @@ fn query_page(
     dataset_id: String,
     cursor: Option<String>,
     limit: u32,
+    filter: Option<String>,
+    tz_offset_secs: Option<i32>,
 ) -> Result<PageResult<RowData>, String> {
     let query_id = state
         .query(QueryRequest {
             source_id: SourceId::new(source_id),
             dataset_id: DatasetId::new(dataset_id),
-            filter: None,
+            filter,
             sort: Vec::new(),
             page_size: Some(limit),
+            tz_offset_secs,
         })
         .map_err(|error| error.to_string())?;
     state
@@ -128,19 +141,67 @@ fn count_dataset(
     state: SharedService<'_>,
     source_id: String,
     dataset_id: String,
+    filter: Option<String>,
+    tz_offset_secs: Option<i32>,
 ) -> Result<CountResult, String> {
     let query_id = state
         .query(QueryRequest {
             source_id: SourceId::new(source_id),
             dataset_id: DatasetId::new(dataset_id),
-            filter: None,
+            filter,
             sort: Vec::new(),
             page_size: None,
+            tz_offset_secs,
         })
         .map_err(|error| error.to_string())?;
     state
         .count(&query_id)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn validate_filter(
+    state: SharedService<'_>,
+    expr: String,
+    source_id: String,
+    dataset_id: String,
+) -> Result<FilterValidation, String> {
+    state
+        .validate_filter(&expr, &SourceId::new(source_id), &DatasetId::new(dataset_id))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn cancel_query(state: SharedService<'_>, query_id: String) -> Result<(), String> {
+    state
+        .cancel_query(&QueryId::new(query_id))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn decode_timestamp_candidates(
+    value: CellValue,
+    tz_offset_secs: i32,
+) -> Result<Vec<TimestampCandidateDto>, String> {
+    Ok(guess_candidate_epochs(&value, tz_offset_secs)
+        .into_iter()
+        .map(|candidate| TimestampCandidateDto {
+            epoch: candidate.epoch.canonical_name().to_string(),
+            unix_ms: candidate.utc_ms,
+            formatted: candidate.iso8601,
+        })
+        .collect())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn decode_timestamp_value(
+    value: CellValue,
+    epoch: String,
+    tz_offset_secs: i32,
+) -> Result<Option<String>, String> {
+    let parsed_epoch = TimestampEpoch::from_name(&epoch)
+        .ok_or_else(|| format!("unknown timestamp epoch '{epoch}'"))?;
+    Ok(decode_timestamp(&value, parsed_epoch, tz_offset_secs).map(|decoded| decoded.iso8601))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -193,6 +254,10 @@ pub fn run() {
             set_view_mode,
             query_page,
             count_dataset,
+            validate_filter,
+            cancel_query,
+            decode_timestamp_candidates,
+            decode_timestamp_value,
             raw_size,
             raw_read_binary,
             get_session_log

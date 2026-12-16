@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forensic_db_evidence::EvidenceManager;
+use forensic_db_filter::ast::Expr;
+use forensic_db_filter::{compile_sqlite_where, eval_row, CompiledWhere, DEFAULT_TZ_OFFSET_SECS};
 use forensic_db_format_plist::{flatten_plist_rows, is_plist_header, parse_plist_file};
 use forensic_db_format_sqlite::{is_sqlite_header, SqliteSource};
 use forensic_db_service::{
@@ -28,6 +30,7 @@ const MAX_RAW_READ_BYTES: usize = 16 * 1024 * 1024;
 const QUERY_CACHE_CAPACITY: usize = 64;
 const PLIST_DATASET_ID: &str = "root";
 const RAW_DATASET_ID: &str = "raw";
+const STREAMING_SCAN_PAGE_SIZE: usize = 1024;
 
 static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -87,6 +90,14 @@ struct QueryEntry {
     dataset_id: DatasetId,
     sort: Vec<forensic_db_service::SortSpec>,
     cancel: Arc<AtomicBool>,
+    filter: Option<QueryFilter>,
+}
+
+struct QueryFilter {
+    expr: Expr,
+    schema: DatasetSchema,
+    tz_offset_secs: i32,
+    pushdown: Option<CompiledWhere>,
 }
 
 struct QueryStore {
@@ -515,45 +526,63 @@ impl Service for CoreService {
 
     fn query(&self, request: QueryRequest) -> Result<QueryId, ServiceError> {
         let source = self.get_source(&request.source_id)?;
-        if request
-            .filter
-            .as_deref()
-            .is_some_and(|filter| !filter.trim().is_empty())
-        {
-            return Err(ServiceError::Unsupported(
-                "filter expressions are scheduled for M2".to_string(),
-            ));
-        }
-        {
-            let backend = read_lock(&source.backend, "backend")?;
-            match &*backend {
-                Backend::Sqlite(sqlite) => {
-                    sqlite.schema(&request.dataset_id)?;
-                }
-                Backend::Plist { .. } => {
-                    if request.dataset_id.as_str() != PLIST_DATASET_ID {
-                        return Err(ServiceError::NotFound(format!(
-                            "dataset not found: {}",
-                            request.dataset_id
-                        )));
-                    }
-                }
-                Backend::Raw => {
-                    if request.dataset_id.as_str() != RAW_DATASET_ID {
-                        return Err(ServiceError::NotFound(format!(
-                            "dataset not found: {}",
-                            request.dataset_id
-                        )));
-                    }
-                }
+        let schema = self.schema(&request.source_id, &request.dataset_id)?;
+        let query_filter = match request.filter.as_deref() {
+            Some(raw_filter) if !raw_filter.trim().is_empty() => {
+                let tz_offset_secs = request
+                    .tz_offset_secs
+                    .unwrap_or(DEFAULT_TZ_OFFSET_SECS);
+                let (expr, validation) =
+                    forensic_db_filter::validate_filter(raw_filter, &schema);
+                let Some(expr) = expr else {
+                    let details = validation
+                        .diagnostics
+                        .iter()
+                        .map(|diagnostic| {
+                            format!(
+                                "{} (span {}..{})",
+                                diagnostic.message, diagnostic.span_start, diagnostic.span_end
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let details = if details.is_empty() {
+                        "filter expression is invalid".to_string()
+                    } else {
+                        details
+                    };
+                    return Err(ServiceError::InvalidArgument(format!(
+                        "invalid filter: {details}"
+                    )));
+                };
+                let pushdown = if source.format == "sqlite" {
+                    compile_sqlite_where(&expr, &schema, tz_offset_secs)
+                } else {
+                    None
+                };
+                let mut meta = BTreeMap::new();
+                meta.insert("expr".to_string(), raw_filter.to_string());
+                meta.insert("pushdown".to_string(), pushdown.is_some().to_string());
+                meta.insert("tz_offset_secs".to_string(), tz_offset_secs.to_string());
+                self.evidence
+                    .logger()
+                    .log(Some(request.source_id.clone()), "filter", meta)?;
+                Some(QueryFilter {
+                    expr,
+                    schema,
+                    tz_offset_secs,
+                    pushdown,
+                })
             }
-        }
+            _ => None,
+        };
         let query_id = generate_query_id();
         let entry = Arc::new(QueryEntry {
             source_id: request.source_id,
             dataset_id: request.dataset_id,
             sort: request.sort,
             cancel: Arc::new(AtomicBool::new(false)),
+            filter: query_filter,
         });
         let mut store = mutex_lock(&self.queries, "queries")?;
         store.insert(query_id.clone(), entry);
@@ -579,19 +608,73 @@ impl Service for CoreService {
         let backend = read_lock(&source.backend, "backend")?;
         let limit = n as usize;
         let page = match &*backend {
-            Backend::Sqlite(sqlite) => sqlite.fetch_page(
-                &query.dataset_id,
-                cursor.as_deref(),
-                limit,
-                &query.sort,
-                Some(query.cancel.clone()),
-            )?,
-            Backend::Plist { rows, .. } => {
-                fetch_in_memory_rows(rows, &plist_fields(), cursor.as_deref(), limit, &query.sort)?
-            }
-            Backend::Raw => {
-                fetch_in_memory_rows(&[], &raw_fields(), cursor.as_deref(), limit, &query.sort)?
-            }
+            Backend::Sqlite(sqlite) => match &query.filter {
+                Some(filter) => match &filter.pushdown {
+                    Some(compiled_where) => sqlite.fetch_page(
+                        &query.dataset_id,
+                        cursor.as_deref(),
+                        limit,
+                        &query.sort,
+                        Some(query.cancel.clone()),
+                        Some(compiled_where),
+                    )?,
+                    None => {
+                        let rows = collect_sqlite_rows(
+                            sqlite,
+                            &query.dataset_id,
+                            &query.sort,
+                            Some(query.cancel.clone()),
+                        )?;
+                        fetch_filtered_in_memory(
+                            &rows,
+                            filter,
+                            cursor.as_deref(),
+                            limit,
+                            &query.sort,
+                        )?
+                    }
+                },
+                None => sqlite.fetch_page(
+                    &query.dataset_id,
+                    cursor.as_deref(),
+                    limit,
+                    &query.sort,
+                    Some(query.cancel.clone()),
+                    None,
+                )?,
+            },
+            Backend::Plist { rows, .. } => match &query.filter {
+                Some(filter) => fetch_filtered_in_memory(
+                    rows,
+                    filter,
+                    cursor.as_deref(),
+                    limit,
+                    &query.sort,
+                )?,
+                None => fetch_in_memory_rows(
+                    rows,
+                    &plist_fields(),
+                    cursor.as_deref(),
+                    limit,
+                    &query.sort,
+                )?,
+            },
+            Backend::Raw => match &query.filter {
+                Some(filter) => fetch_filtered_in_memory(
+                    &[],
+                    filter,
+                    cursor.as_deref(),
+                    limit,
+                    &query.sort,
+                )?,
+                None => fetch_in_memory_rows(
+                    &[],
+                    &raw_fields(),
+                    cursor.as_deref(),
+                    limit,
+                    &query.sort,
+                )?,
+            },
         };
         drop(backend);
         self.register_blobs(&query.source_id, &page.rows)?;
@@ -606,10 +689,47 @@ impl Service for CoreService {
         let source = self.get_source(&query.source_id)?;
         let backend = read_lock(&source.backend, "backend")?;
         match &*backend {
-            Backend::Sqlite(sqlite) => {
-                sqlite.count_rows(&query.dataset_id, Some(query.cancel.clone()))
-            }
-            Backend::Plist { rows, .. } => Ok(exact_count(rows.len())),
+            Backend::Sqlite(sqlite) => match &query.filter {
+                Some(filter) => match &filter.pushdown {
+                    Some(compiled_where) => sqlite.count_rows(
+                        &query.dataset_id,
+                        Some(query.cancel.clone()),
+                        Some(compiled_where),
+                    ),
+                    None => {
+                        let rows = collect_sqlite_rows(
+                            sqlite,
+                            &query.dataset_id,
+                            &[],
+                            Some(query.cancel.clone()),
+                        )?;
+                        let (matched, _) = filter_rows(
+                            &rows,
+                            &filter.schema,
+                            &filter.expr,
+                            filter.tz_offset_secs,
+                        );
+                        Ok(exact_count(matched.len()))
+                    }
+                },
+                None => sqlite.count_rows(
+                    &query.dataset_id,
+                    Some(query.cancel.clone()),
+                    None,
+                ),
+            },
+            Backend::Plist { rows, .. } => match &query.filter {
+                Some(filter) => {
+                    let (matched, _) = filter_rows(
+                        rows,
+                        &filter.schema,
+                        &filter.expr,
+                        filter.tz_offset_secs,
+                    );
+                    Ok(exact_count(matched.len()))
+                }
+                None => Ok(exact_count(rows.len())),
+            },
             Backend::Raw => Ok(exact_count(0)),
         }
     }
@@ -626,13 +746,13 @@ impl Service for CoreService {
 
     fn validate_filter(
         &self,
-        _expr: &str,
-        _source_id: &SourceId,
-        _dataset_id: &DatasetId,
+        expr: &str,
+        source_id: &SourceId,
+        dataset_id: &DatasetId,
     ) -> Result<FilterValidation, ServiceError> {
-        Err(ServiceError::Unsupported(
-            "filter validation is scheduled for M2".to_string(),
-        ))
+        let schema = self.schema(source_id, dataset_id)?;
+        let (_parsed, validation) = forensic_db_filter::validate_filter(expr, &schema);
+        Ok(validation)
     }
 
     fn filter_fields(
@@ -815,6 +935,95 @@ fn fetch_in_memory_rows(
         next_cursor,
         has_more,
         total_estimate: Some(total as u64),
+        type_mismatch_count: 0,
+    })
+}
+
+fn collect_sqlite_rows(
+    sqlite: &SqliteSource,
+    dataset: &DatasetId,
+    sort: &[forensic_db_service::SortSpec],
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<Vec<RowData>, ServiceError> {
+    let mut rows = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = sqlite.fetch_page(
+            dataset,
+            cursor.as_deref(),
+            STREAMING_SCAN_PAGE_SIZE,
+            sort,
+            cancel.clone(),
+            None,
+        )?;
+        rows.extend(page.rows);
+        if !page.has_more {
+            break;
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(rows)
+}
+
+fn filter_rows(
+    rows: &[RowData],
+    schema: &DatasetSchema,
+    expr: &Expr,
+    tz_offset_secs: i32,
+) -> (Vec<RowData>, u64) {
+    let mut matched = Vec::new();
+    let mut type_mismatch_count = 0u64;
+    for row in rows {
+        let outcome = eval_row(expr, row, schema, tz_offset_secs);
+        type_mismatch_count = type_mismatch_count.saturating_add(outcome.type_mismatches);
+        if outcome.matched {
+            matched.push(row.clone());
+        }
+    }
+    (matched, type_mismatch_count)
+}
+
+fn fetch_filtered_in_memory(
+    rows: &[RowData],
+    filter: &QueryFilter,
+    cursor: Option<&str>,
+    limit: usize,
+    sort: &[forensic_db_service::SortSpec],
+) -> Result<PageResult<RowData>, ServiceError> {
+    if limit == 0 {
+        return Err(ServiceError::InvalidArgument(
+            "limit must be greater than zero".to_string(),
+        ));
+    }
+    let offset = match cursor {
+        None => 0usize,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ServiceError::InvalidArgument("invalid pagination cursor".to_string()))?,
+    };
+    let mut ordered = rows.to_vec();
+    sort_rows(&mut ordered, &filter.schema.fields, sort)?;
+    let (matched, type_mismatch_count) = filter_rows(
+        &ordered,
+        &filter.schema,
+        &filter.expr,
+        filter.tz_offset_secs,
+    );
+    let total = matched.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let page_rows = matched[start..end].to_vec();
+    let has_more = end < total;
+    let next_cursor = has_more.then(|| end.to_string());
+    Ok(PageResult {
+        rows: page_rows,
+        next_cursor,
+        has_more,
+        total_estimate: Some(total as u64),
+        type_mismatch_count,
     })
 }
 

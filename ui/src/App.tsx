@@ -1,6 +1,13 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 
 import { api, isTauriRuntime } from './api';
+import { AppearanceModal } from './components/AppearanceModal';
 import { HexView, HEX_PAGE_SIZE } from './components/HexView';
 import { InspectorPanel, type InspectorSelection } from './components/InspectorPanel';
 import { SessionLogModal } from './components/SessionLogModal';
@@ -8,10 +15,20 @@ import { StatusBar } from './components/StatusBar';
 import { TableView, type CellSelection } from './components/TableView';
 import { TreeView } from './components/TreeView';
 import { t } from './i18n';
+import {
+  applyTheme,
+  loadLayoutPrefs,
+  loadStoredTheme,
+  saveLayoutPrefs,
+  saveStoredTheme,
+  type LayoutPreferences,
+  type ThemeDefinition,
+} from './theme';
 import type {
   CountResult,
   DatasetSchema,
   DatasetSummary,
+  FilterValidation,
   HashState,
   RawTarget,
   RowData,
@@ -23,7 +40,36 @@ import type {
 } from './types';
 
 const PAGE_ROWS = 25;
+const DEFAULT_TZ_OFFSET_SECS = 28800;
+const FILTER_HISTORY_KEY = 'forensic-db.filter-history.v1';
+const MAX_FILTER_HISTORY = 8;
 type ViewKind = 'table' | 'tree' | 'hex';
+
+function loadFilterHistory(): string[] {
+  try {
+    const raw = window.localStorage.getItem(FILTER_HISTORY_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed
+      .filter((item): item is string => typeof item === 'string')
+      .slice(0, MAX_FILTER_HISTORY);
+  } catch {
+    return [];
+  }
+}
+
+function saveFilterHistory(history: string[]): void {
+  try {
+    window.localStorage.setItem(FILTER_HISTORY_KEY, JSON.stringify(history));
+  } catch {
+    // Ignore storage failures in restricted webviews.
+  }
+}
 
 function errorMessage(error: unknown): string {
   if (typeof error === 'string') {
@@ -62,6 +108,14 @@ export default function App() {
   const [count, setCount] = useState<CountResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedCell, setSelectedCell] = useState<CellSelection | null>(null);
+  const [filterInput, setFilterInput] = useState('');
+  const [appliedFilter, setAppliedFilter] = useState<string | null>(null);
+  const [filterValidation, setFilterValidation] = useState<FilterValidation | null>(null);
+  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [filterHistory, setFilterHistory] = useState<string[]>(() => loadFilterHistory());
+  const [tzOffsetSecs, setTzOffsetSecs] = useState(DEFAULT_TZ_OFFSET_SECS);
+  const [typeMismatchCount, setTypeMismatchCount] = useState(0);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
 
   const [tree, setTree] = useState<TreeNode | null>(null);
 
@@ -82,7 +136,105 @@ export default function App() {
   const [sessionEvents, setSessionEvents] = useState<SessionEvent[]>([]);
   const [sessionLoading, setSessionLoading] = useState(false);
 
+  const [theme, setTheme] = useState<ThemeDefinition>(() => loadStoredTheme());
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [layout, setLayout] = useState<LayoutPreferences>(() => loadLayoutPrefs());
+  const [draggingPane, setDraggingPane] = useState<'sidebar' | 'inspector' | null>(null);
+  const [dragOverFile, setDragOverFile] = useState(false);
+  const dragStartRef = useRef<{ x: number; startWidth: number } | null>(null);
+  const openPathRef = useRef<(rawPath: string) => Promise<void>>(async () => {});
+
+  const handleThemeChange = (next: ThemeDefinition) => {
+    setTheme(next);
+    applyTheme(next);
+    saveStoredTheme(next);
+  };
+
+  const updateLayout = (patch: Partial<LayoutPreferences>) => {
+    setLayout((prev) => {
+      const next = { ...prev, ...patch };
+      saveLayoutPrefs(next);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!draggingPane) {
+      return;
+    }
+    const handleMove = (event: MouseEvent) => {
+      if (!dragStartRef.current) {
+        return;
+      }
+      const delta = event.clientX - dragStartRef.current.x;
+      if (draggingPane === 'sidebar') {
+        const width = Math.min(380, Math.max(170, dragStartRef.current.startWidth + delta));
+        updateLayout({ sidebarWidth: width });
+      } else {
+        const width = Math.min(440, Math.max(220, dragStartRef.current.startWidth - delta));
+        updateLayout({ inspectorWidth: width });
+      }
+    };
+    const handleUp = () => {
+      setDraggingPane(null);
+      dragStartRef.current = null;
+    };
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
+    };
+  }, [draggingPane]);
+
+  // Native Tauri 2 drag-and-drop file listener (opens dropped evidence read-only).
+  useEffect(() => {
+    if (!isTauriRuntime) {
+      return;
+    }
+    let unlisten: (() => void) | null = null;
+    let active = true;
+    void (async () => {
+      try {
+        const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+        const stop = await getCurrentWebview().onDragDropEvent((event) => {
+          if (!active) {
+            return;
+          }
+          const payload = event.payload;
+          if (payload.type === 'enter' || payload.type === 'over') {
+            setDragOverFile(true);
+          } else if (payload.type === 'leave') {
+            setDragOverFile(false);
+          } else if (payload.type === 'drop') {
+            setDragOverFile(false);
+            for (const filePath of payload.paths) {
+              void openPathRef.current(filePath);
+            }
+          }
+        });
+        if (active) {
+          unlisten = stop;
+        } else {
+          stop();
+        }
+      } catch {
+        // Ignore if webview drag-drop API is unavailable.
+      }
+    })();
+    return () => {
+      active = false;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, []);
+
   const activeSource = sources.find((source) => source.id === activeSourceId) ?? null;
+  const schemaReady =
+    schema !== null &&
+    schema.source_id === activeSourceId &&
+    schema.dataset_id === activeDatasetId;
 
   // Bootstrap: load sources and auto-open a synthetic demo source in browser preview.
   useEffect(() => {
@@ -161,6 +313,11 @@ export default function App() {
     let cancelled = false;
     setDatasets([]);
     setActiveDatasetId(null);
+    setFilterInput('');
+    setAppliedFilter(null);
+    setFilterValidation(null);
+    setFilterMenuOpen(false);
+    setTypeMismatchCount(0);
     setSchema(null);
     setRows([]);
     setNextCursor(null);
@@ -198,12 +355,19 @@ export default function App() {
     };
   }, [activeSourceId, reloadToken]);
 
-  // Load schema, first page, count and tree for the active dataset.
+  // Reset filter state whenever the active source or dataset changes.
+  useEffect(() => {
+    setFilterInput('');
+    setAppliedFilter(null);
+    setFilterValidation(null);
+    setFilterMenuOpen(false);
+    setTypeMismatchCount(0);
+  }, [activeSourceId, activeDatasetId]);
+
+  // Load schema and tree for the active dataset.
   useEffect(() => {
     if (!activeSourceId || !activeDatasetId) {
       setSchema(null);
-      setRows([]);
-      setCount(null);
       setTree(null);
       return;
     }
@@ -211,40 +375,18 @@ export default function App() {
     const datasetId = activeDatasetId;
     let cancelled = false;
     setSchema(null);
-    setRows([]);
-    setNextCursor(null);
-    setHasMore(false);
-    setCurrentCursor(null);
-    setCursorStack([]);
-    setCount(null);
-    setSelectedCell(null);
     setTree(null);
-    setHexTarget(null);
-    setHexOffset(0);
-    setLoading(true);
+    setSelectedCell(null);
 
     const load = async () => {
       try {
-        const [schemaResult, page, countResult] = await Promise.all([
-          api.getSchema(sourceId, datasetId),
-          api.queryPage(sourceId, datasetId, null, PAGE_ROWS),
-          api.countDataset(sourceId, datasetId),
-        ]);
-        if (cancelled) {
-          return;
+        const schemaResult = await api.getSchema(sourceId, datasetId);
+        if (!cancelled) {
+          setSchema(schemaResult);
         }
-        setSchema(schemaResult);
-        setRows(page.rows);
-        setNextCursor(page.next_cursor);
-        setHasMore(page.has_more);
-        setCount(countResult);
       } catch (loadError) {
         if (!cancelled) {
           setError(t('error.loadFailed', { message: errorMessage(loadError) }));
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
         }
       }
       try {
@@ -263,6 +405,111 @@ export default function App() {
       cancelled = true;
     };
   }, [activeSourceId, activeDatasetId, reloadToken]);
+
+  // Load the active page and row count for the current filter/timezone.
+  useEffect(() => {
+    if (!activeSourceId || !activeDatasetId) {
+      setRows([]);
+      setNextCursor(null);
+      setHasMore(false);
+      setCurrentCursor(null);
+      setCursorStack([]);
+      setCount(null);
+      setTypeMismatchCount(0);
+      setLoading(false);
+      return;
+    }
+    if (!schemaReady) {
+      setLoading(false);
+      return;
+    }
+    const sourceId = activeSourceId;
+    const datasetId = activeDatasetId;
+    let cancelled = false;
+    setRows([]);
+    setNextCursor(null);
+    setHasMore(false);
+    setCurrentCursor(null);
+    setCursorStack([]);
+    setCount(null);
+    setSelectedCell(null);
+    setTypeMismatchCount(0);
+    setLoading(true);
+
+    const load = async () => {
+      try {
+        const [page, countResult] = await Promise.all([
+          api.queryPage(sourceId, datasetId, null, PAGE_ROWS, appliedFilter, tzOffsetSecs),
+          api.countDataset(sourceId, datasetId, appliedFilter, tzOffsetSecs),
+        ]);
+        if (cancelled) {
+          return;
+        }
+        setRows(page.rows);
+        setNextCursor(page.next_cursor);
+        setHasMore(page.has_more);
+        setCount(countResult);
+        setTypeMismatchCount(page.type_mismatch_count ?? 0);
+      } catch (loadError) {
+        if (!cancelled) {
+          setError(t('error.loadFailed', { message: errorMessage(loadError) }));
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSourceId, activeDatasetId, reloadToken, appliedFilter, tzOffsetSecs, schemaReady]);
+
+  // Live debounced filter validation (250ms).
+  useEffect(() => {
+    if (
+      !activeSourceId ||
+      !activeDatasetId ||
+      !schema ||
+      filterInput.trim().length === 0
+    ) {
+      setFilterValidation(null);
+      return;
+    }
+    const sourceId = activeSourceId;
+    const datasetId = activeDatasetId;
+    const expr = filterInput;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      api
+        .validateFilter(expr, sourceId, datasetId)
+        .then((validation) => {
+          if (!cancelled) {
+            setFilterValidation(validation);
+          }
+        })
+        .catch((validationError) => {
+          if (!cancelled) {
+            setFilterValidation({
+              valid: false,
+              pushdown_supported: false,
+              diagnostics: [
+                {
+                  message: errorMessage(validationError),
+                  span_start: 0,
+                  span_end: expr.length,
+                },
+              ],
+            });
+          }
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [filterInput, activeSourceId, activeDatasetId, schema]);
 
   // Load raw hex bytes for the active target and offset.
   useEffect(() => {
@@ -384,6 +631,7 @@ export default function App() {
       setBusy(false);
     }
   };
+  openPathRef.current = openPath;
 
   const handleOpenSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -451,25 +699,129 @@ export default function App() {
     }
   };
 
-  const fetchPage = async (cursor: string | null, mode: 'replace' | 'append') => {
+  const fetchPage = async (
+    cursor: string | null,
+    mode: 'replace' | 'append',
+    filterOverride?: string | null,
+  ) => {
     if (!activeSourceId || !activeDatasetId) {
       return;
     }
+    const effectiveFilter = filterOverride !== undefined ? filterOverride : appliedFilter;
     setLoading(true);
     setError(null);
     try {
-      const page = await api.queryPage(activeSourceId, activeDatasetId, cursor, PAGE_ROWS);
+      const page = await api.queryPage(
+        activeSourceId,
+        activeDatasetId,
+        cursor,
+        PAGE_ROWS,
+        effectiveFilter,
+        tzOffsetSecs,
+      );
       setRows((previous) => (mode === 'append' ? [...previous, ...page.rows] : page.rows));
       if (mode === 'replace') {
         setSelectedCell(null);
       }
       setNextCursor(page.next_cursor);
       setHasMore(page.has_more);
+      const pageMismatch = page.type_mismatch_count ?? 0;
+      setTypeMismatchCount((previous) =>
+        mode === 'append' ? previous + pageMismatch : pageMismatch,
+      );
     } catch (pageError) {
       setError(t('error.loadFailed', { message: errorMessage(pageError) }));
     } finally {
       setLoading(false);
     }
+  };
+
+  const resetPaging = () => {
+    setCurrentCursor(null);
+    setCursorStack([]);
+    setSelectedCell(null);
+  };
+
+  const rememberFilter = (expr: string) => {
+    setFilterHistory((previous) => {
+      const next = [expr, ...previous.filter((item) => item !== expr)].slice(
+        0,
+        MAX_FILTER_HISTORY,
+      );
+      saveFilterHistory(next);
+      return next;
+    });
+  };
+
+  const applyFilter = (candidate?: string) => {
+    const expr = (candidate ?? filterInput).trim();
+    if (candidate !== undefined) {
+      setFilterInput(candidate);
+    }
+    setFilterMenuOpen(false);
+    if (!expr) {
+      resetPaging();
+      setFilterValidation(null);
+      setTypeMismatchCount(0);
+      setAppliedFilter(null);
+      setNotice(t('filter.cleared'));
+      return;
+    }
+    if (
+      candidate === undefined &&
+      filterValidation !== null &&
+      !filterValidation.valid
+    ) {
+      return;
+    }
+    rememberFilter(expr);
+    setTypeMismatchCount(0);
+    resetPaging();
+    if (expr === appliedFilter) {
+      void fetchPage(null, 'replace', expr);
+    } else {
+      setAppliedFilter(expr);
+    }
+  };
+
+  const clearFilter = () => {
+    setFilterInput('');
+    setFilterValidation(null);
+    setFilterMenuOpen(false);
+    setTypeMismatchCount(0);
+    resetPaging();
+    if (appliedFilter !== null) {
+      setAppliedFilter(null);
+    }
+    setNotice(t('filter.cleared'));
+  };
+
+  const handleFilterKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      applyFilter();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      setFilterMenuOpen(false);
+      event.currentTarget.blur();
+    }
+  };
+
+  const insertFieldSuggestion = (fieldName: string) => {
+    const match = /([A-Za-z_][A-Za-z0-9_]*)?$/.exec(filterInput);
+    const start = match ? filterInput.length - match[0].length : filterInput.length;
+    setFilterInput(`${filterInput.slice(0, start)}${fieldName} `);
+    setFilterValidation(null);
+    setFilterMenuOpen(false);
+    filterInputRef.current?.focus();
+  };
+
+  const handleTzOffsetChange = (offsetSecs: number) => {
+    if (offsetSecs === tzOffsetSecs) {
+      return;
+    }
+    setTzOffsetSecs(offsetSecs);
+    resetPaging();
   };
 
   const handlePrev = () => {
@@ -519,11 +871,63 @@ export default function App() {
       ? t('hex.targetBlob', { id: hexTarget.Blob })
       : t('hex.targetMain');
 
+  const filterInvalid =
+    filterInput.trim().length > 0 &&
+    filterValidation !== null &&
+    !filterValidation.valid;
+  const lastFilterTokenMatch = /([A-Za-z_][A-Za-z0-9_]*)?$/.exec(filterInput);
+  const lastFilterToken = lastFilterTokenMatch?.[0] ?? '';
+  const fieldSuggestions = schema
+    ? schema.fields
+        .filter((item) =>
+          lastFilterToken.length === 0
+            ? true
+            : item.name.toLowerCase().startsWith(lastFilterToken.toLowerCase()),
+        )
+        .slice(0, 12)
+    : [];
+
   return (
-    <div className="app">
-      <header className="topbar">
-        <span className="brand">{t('app.title')}</span>
-        <button type="button" onClick={() => void handlePickFile()} disabled={busy}>
+    <div
+      className="app"
+      onDragOver={(event) => {
+        if (!isTauriRuntime) {
+          event.preventDefault();
+          setDragOverFile(true);
+        }
+      }}
+      onDragLeave={(event) => {
+        if (!isTauriRuntime && event.currentTarget === event.target) {
+          setDragOverFile(false);
+        }
+      }}
+      onDrop={(event) => {
+        if (!isTauriRuntime) {
+          event.preventDefault();
+          setDragOverFile(false);
+          setNotice(t('drop.browserFallback'));
+        }
+      }}
+    >
+      <header className="topbar glass-panel">
+        <span className="brand">
+          <span className="brand-dot" aria-hidden="true" />
+          <span>{t('app.title')}</span>
+        </span>
+        <button
+          type="button"
+          className={`icon-toggle${!layout.sidebarCollapsed ? ' active' : ''}`}
+          title={t('top.toggleSidebar')}
+          onClick={() => updateLayout({ sidebarCollapsed: !layout.sidebarCollapsed })}
+        >
+          ◧
+        </button>
+        <button
+          type="button"
+          className="btn-accent"
+          onClick={() => void handlePickFile()}
+          disabled={busy}
+        >
           {t('top.openFile')}
         </button>
         <form className="open-form" onSubmit={handleOpenSubmit}>
@@ -534,7 +938,11 @@ export default function App() {
             onChange={(event) => setPathInput(event.target.value)}
             placeholder={t('top.pathPlaceholder')}
           />
-          <button type="submit" disabled={busy || pathInput.trim().length === 0}>
+          <button
+            type="submit"
+            className="btn-soft"
+            disabled={busy || pathInput.trim().length === 0}
+          >
             {t('top.open')}
           </button>
         </form>
@@ -546,6 +954,7 @@ export default function App() {
           />
           <span>{t('top.zeroCopy')}</span>
         </label>
+        <span className="topbar-divider" aria-hidden="true" />
         <label className="viewmode-label">
           <span>{t('top.viewModeLabel')}</span>
           <select
@@ -557,11 +966,27 @@ export default function App() {
             <option value="MainOnly">{t('top.mainOnly')}</option>
           </select>
         </label>
-        <button type="button" onClick={() => void handleVerify()} disabled={!activeSource}>
+        <button
+          type="button"
+          className="btn-soft"
+          onClick={() => void handleVerify()}
+          disabled={!activeSource}
+        >
           {t('top.verify')}
         </button>
-        <button type="button" onClick={() => setSessionOpen(true)}>
+        <button type="button" className="btn-soft" onClick={() => setSessionOpen(true)}>
           {t('top.sessionLog')}
+        </button>
+        <button type="button" className="btn-soft" onClick={() => setAppearanceOpen(true)}>
+          {t('top.appearance')}
+        </button>
+        <button
+          type="button"
+          className={`icon-toggle${!layout.inspectorCollapsed ? ' active' : ''}`}
+          title={t('top.toggleInspector')}
+          onClick={() => updateLayout({ inspectorCollapsed: !layout.inspectorCollapsed })}
+        >
+          ◨
         </button>
       </header>
 
@@ -590,11 +1015,23 @@ export default function App() {
             <div
               key={source.id}
               className={`source-tab${source.id === activeSourceId ? ' active' : ''}`}
-              onClick={() => setActiveSourceId(source.id)}
+              onClick={() => {
+                setFilterInput('');
+                setAppliedFilter(null);
+                setFilterValidation(null);
+                setFilterMenuOpen(false);
+                setTypeMismatchCount(0);
+                setActiveSourceId(source.id);
+              }}
               role="button"
               tabIndex={0}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
+                  setFilterInput('');
+                  setAppliedFilter(null);
+                  setFilterValidation(null);
+                  setFilterMenuOpen(false);
+                  setTypeMismatchCount(0);
                   setActiveSourceId(source.id);
                 }
               }}
@@ -618,47 +1055,183 @@ export default function App() {
       </div>
 
       <div className="workspace">
-        <aside className="sidebar">
-          <div className="panel-title">{t('sidebar.title')}</div>
-          {!activeSource ? (
-            <div className="empty-state">{t('sidebar.empty')}</div>
-          ) : datasets.length === 0 ? (
-            <div className="empty-state">{t('sidebar.noDatasets')}</div>
-          ) : (
-            <div className="dataset-list">
-              {datasets.map((dataset) => (
+        {!layout.sidebarCollapsed ? (
+          <>
+            <aside className="sidebar glass-panel" style={{ width: layout.sidebarWidth }}>
+              <div className="panel-header-row">
+                <div className="panel-title">{t('sidebar.title')}</div>
+              </div>
+              {!activeSource ? (
+                <div className="empty-state">{t('sidebar.empty')}</div>
+              ) : datasets.length === 0 ? (
+                <div className="empty-state">{t('sidebar.noDatasets')}</div>
+              ) : (
+                <div className="dataset-list">
+                  {datasets.map((dataset) => (
+                    <button
+                      key={dataset.id}
+                      type="button"
+                      className={`dataset-item${dataset.id === activeDatasetId ? ' active' : ''}`}
+                      onClick={() => {
+                        setFilterInput('');
+                        setAppliedFilter(null);
+                        setFilterValidation(null);
+                        setFilterMenuOpen(false);
+                        setTypeMismatchCount(0);
+                        setActiveDatasetId(dataset.id);
+                      }}
+                    >
+                      <span className="dataset-name mono">{dataset.name}</span>
+                      <span className="dataset-kind">
+                        {t(`sidebar.kind.${dataset.kind}`)}
+                        {dataset.row_count_estimate !== null
+                          ? ` · ${t('table.countEstimate', { count: dataset.row_count_estimate })}`
+                          : ''}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </aside>
+            <div
+              className={`splitter${draggingPane === 'sidebar' ? ' dragging' : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              onMouseDown={(event) => {
+                dragStartRef.current = { x: event.clientX, startWidth: layout.sidebarWidth };
+                setDraggingPane('sidebar');
+              }}
+            />
+          </>
+        ) : null}
+
+        <main className="center">
+          <div className="center-toolbar">
+            <div className="segmented" role="tablist">
+              {(['table', 'tree', 'hex'] as ViewKind[]).map((kind) => (
                 <button
-                  key={dataset.id}
+                  key={kind}
                   type="button"
-                  className={`dataset-item${dataset.id === activeDatasetId ? ' active' : ''}`}
-                  onClick={() => setActiveDatasetId(dataset.id)}
+                  role="tab"
+                  aria-selected={view === kind}
+                  className={view === kind ? 'active' : ''}
+                  onClick={() => setView(kind)}
+                  disabled={!activeSource}
                 >
-                  <span className="dataset-name mono">{dataset.name}</span>
-                  <span className="dataset-kind">
-                    {t(`sidebar.kind.${dataset.kind}`)}
-                    {dataset.row_count_estimate !== null
-                      ? ` · ${t('table.countEstimate', { count: dataset.row_count_estimate })}`
-                      : ''}
-                  </span>
+                  {t(`view.${kind}`)}
                 </button>
               ))}
             </div>
-          )}
-        </aside>
-
-        <main className="center">
-          <div className="view-switcher">
-            {(['table', 'tree', 'hex'] as ViewKind[]).map((kind) => (
-              <button
-                key={kind}
-                type="button"
-                className={view === kind ? 'active' : ''}
-                onClick={() => setView(kind)}
-                disabled={!activeSource}
-              >
-                {t(`view.${kind}`)}
-              </button>
-            ))}
+            <div className="filter-slot">
+              <div className="filter-box">
+                <div className="filter-row">
+                  <input
+                    ref={filterInputRef}
+                    type="text"
+                    className={`filter-input mono${filterInvalid ? ' filter-input-invalid' : ''}`}
+                    value={filterInput}
+                    onChange={(event) => {
+                      setFilterInput(event.target.value);
+                      setFilterValidation(null);
+                      setFilterMenuOpen(true);
+                    }}
+                    onFocus={() => setFilterMenuOpen(true)}
+                    onBlur={() => {
+                      window.setTimeout(() => setFilterMenuOpen(false), 150);
+                    }}
+                    onKeyDown={handleFilterKeyDown}
+                    placeholder={t('filter.placeholder')}
+                    disabled={!activeSource || !activeDatasetId}
+                  />
+                  <button
+                    type="button"
+                    className="btn-soft"
+                    onClick={() => applyFilter()}
+                    disabled={
+                      !activeSource ||
+                      !activeDatasetId ||
+                      !schema ||
+                      filterInput.trim().length === 0 ||
+                      filterInvalid
+                    }
+                  >
+                    {t('filter.apply')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-soft"
+                    onClick={clearFilter}
+                    disabled={filterInput.length === 0 && appliedFilter === null}
+                  >
+                    {t('filter.clear')}
+                  </button>
+                </div>
+                {filterInvalid && filterValidation ? (
+                  <div className="filter-diagnostics">
+                    {filterValidation.diagnostics.map((diagnostic, index) => (
+                      <div
+                        key={`${diagnostic.span_start}-${diagnostic.span_end}-${index}`}
+                        className="filter-diagnostic-item"
+                      >
+                        <span className="filter-diagnostic-message">
+                          {diagnostic.message}
+                        </span>
+                        <span className="filter-span mono">
+                          {t('filter.span', {
+                            start: diagnostic.span_start,
+                            end: diagnostic.span_end,
+                          })}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {filterMenuOpen &&
+                activeSource &&
+                activeDatasetId &&
+                (fieldSuggestions.length > 0 || filterHistory.length > 0) ? (
+                  <div
+                    className="filter-popover"
+                    onMouseDown={(event) => event.preventDefault()}
+                  >
+                    {fieldSuggestions.length > 0 ? (
+                      <div className="filter-popover-section">
+                        <div className="filter-section-label">{t('filter.fields')}</div>
+                        <div className="filter-chips">
+                          {fieldSuggestions.map((item) => (
+                            <button
+                              key={item.name}
+                              type="button"
+                              className="filter-chip mono"
+                              onClick={() => insertFieldSuggestion(item.name)}
+                            >
+                              {item.name}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                    {filterHistory.length > 0 ? (
+                      <div className="filter-popover-section">
+                        <div className="filter-section-label">{t('filter.history')}</div>
+                        <div className="filter-history">
+                          {filterHistory.map((item) => (
+                            <button
+                              key={item}
+                              type="button"
+                              className="filter-history-item mono"
+                              onClick={() => applyFilter(item)}
+                            >
+                              {item}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            </div>
           </div>
           <div className="view-body">
             {!activeSource ? (
@@ -678,6 +1251,7 @@ export default function App() {
                 onPrev={handlePrev}
                 onNext={handleNext}
                 onLoadMore={handleLoadMore}
+                tzOffsetSecs={tzOffsetSecs}
               />
             ) : view === 'tree' ? (
               <TreeView tree={tree} loading={loading} />
@@ -696,10 +1270,33 @@ export default function App() {
           </div>
         </main>
 
-        <InspectorPanel selection={inspectorSelection} onViewBlob={handleViewBlob} />
+        {!layout.inspectorCollapsed ? (
+          <>
+            <div
+              className={`splitter${draggingPane === 'inspector' ? ' dragging' : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              onMouseDown={(event) => {
+                dragStartRef.current = { x: event.clientX, startWidth: layout.inspectorWidth };
+                setDraggingPane('inspector');
+              }}
+            />
+            <InspectorPanel
+              selection={inspectorSelection}
+              onViewBlob={handleViewBlob}
+              width={layout.inspectorWidth}
+              tzOffsetSecs={tzOffsetSecs}
+            />
+          </>
+        ) : null}
       </div>
 
-      <StatusBar source={activeSource} />
+      <StatusBar
+        source={activeSource}
+        tzOffsetSecs={tzOffsetSecs}
+        onTzOffsetChange={handleTzOffsetChange}
+        typeMismatchCount={typeMismatchCount}
+      />
 
       {sessionOpen ? (
         <SessionLogModal
@@ -710,6 +1307,23 @@ export default function App() {
           onScopeChange={setSessionScope}
           onClose={() => setSessionOpen(false)}
         />
+      ) : null}
+
+      {appearanceOpen ? (
+        <AppearanceModal
+          theme={theme}
+          onChange={handleThemeChange}
+          onClose={() => setAppearanceOpen(false)}
+        />
+      ) : null}
+
+      {dragOverFile ? (
+        <div className="drop-overlay" aria-live="polite">
+          <div className="drop-card">
+            <div className="drop-title">{t('drop.title')}</div>
+            <div className="drop-subtitle">{t('drop.subtitle')}</div>
+          </div>
+        </div>
       ) : null}
     </div>
   );

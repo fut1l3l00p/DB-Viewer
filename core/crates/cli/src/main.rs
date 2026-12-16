@@ -11,8 +11,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use forensic_db_core::CoreService;
 use forensic_db_service::{
-    DatasetId, DatasetSchema, DatasetSummary, OpenMode, PageResult, QueryRequest, RawTarget,
-    RowData, Service, ServiceError, SourceInfo, TreeNode, ViewMode,
+    DatasetId, DatasetSchema, DatasetSummary, FilterValidation, OpenMode, PageResult,
+    QueryRequest, RawTarget, RowData, Service, ServiceError, SourceInfo, TreeNode, ViewMode,
 };
 
 #[derive(Parser, Debug)]
@@ -53,6 +53,18 @@ enum Command {
         cursor: Option<String>,
         #[arg(long, value_enum)]
         view: Option<ViewArg>,
+        /// Filter expression (DSL) applied to the dataset.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Display timezone offset in seconds for timestamp literals.
+        #[arg(long, default_value_t = 28_800)]
+        tz_offset: i32,
+    },
+    /// Validate a filter expression against a dataset schema.
+    ValidateFilter {
+        path: String,
+        dataset: String,
+        expr: String,
     },
     /// Show the tree view of a source.
     Tree { path: String },
@@ -88,6 +100,7 @@ enum Output {
     Datasets(Vec<DatasetSummary>),
     Schema(DatasetSchema),
     Rows(PageResult<RowData>),
+    Filter(FilterValidation),
     Tree(TreeNode),
     Hex {
         source_id: String,
@@ -104,6 +117,7 @@ fn command_path(command: &Command) -> &str {
         | Command::Datasets { path, .. }
         | Command::Schema { path, .. }
         | Command::Rows { path, .. }
+        | Command::ValidateFilter { path, .. }
         | Command::Tree { path }
         | Command::Hex { path, .. } => path,
     }
@@ -195,19 +209,25 @@ fn run_command(
             limit,
             cursor,
             view,
+            filter,
+            tz_offset,
             ..
         } => {
             apply_view(service, info, *view)?;
             let query_id = service.query(QueryRequest {
                 source_id: info.id.clone(),
                 dataset_id: DatasetId::new(dataset.clone()),
-                filter: None,
+                filter: filter.clone(),
                 sort: Vec::new(),
                 page_size: Some(*limit),
+                tz_offset_secs: Some(*tz_offset),
             })?;
             let page = service.fetch(&query_id, cursor.clone(), *limit)?;
             Ok(Output::Rows(page))
         }
+        Command::ValidateFilter { dataset, expr, .. } => Ok(Output::Filter(
+            service.validate_filter(expr, &info.id, &DatasetId::new(dataset.clone()))?,
+        )),
         Command::Tree { .. } => {
             let datasets = service.list_datasets(&info.id)?;
             let first = datasets
@@ -259,6 +279,7 @@ fn print_output(output: &Output, json: bool) -> Result<(), ServiceError> {
             Output::Datasets(value) => serde_json::to_string_pretty(value)?,
             Output::Schema(value) => serde_json::to_string_pretty(value)?,
             Output::Rows(value) => serde_json::to_string_pretty(value)?,
+            Output::Filter(value) => serde_json::to_string_pretty(value)?,
             Output::Tree(value) => serde_json::to_string_pretty(value)?,
             Output::Hex {
                 source_id,
@@ -317,6 +338,19 @@ fn print_output(output: &Output, json: bool) -> Result<(), ServiceError> {
             }
             if let Some(cursor) = &page.next_cursor {
                 println!("next_cursor: {cursor}");
+            }
+            if page.type_mismatch_count > 0 {
+                println!("type_mismatch_count: {}", page.type_mismatch_count);
+            }
+        }
+        Output::Filter(validation) => {
+            println!("valid: {}", validation.valid);
+            println!("pushdown_supported: {}", validation.pushdown_supported);
+            for diagnostic in &validation.diagnostics {
+                println!(
+                    "diagnostic: {} (span {}..{})",
+                    diagnostic.message, diagnostic.span_start, diagnostic.span_end
+                );
             }
         }
         Output::Tree(tree) => print_tree(tree, 0),

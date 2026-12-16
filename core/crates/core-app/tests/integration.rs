@@ -165,6 +165,7 @@ fn working_copy_read_only_proof_across_views() {
             filter: None,
             sort: Vec::new(),
             page_size: Some(100),
+            tz_offset_secs: None,
         })
         .expect("query main+wal");
     let count_wal = service.count(&query_wal).expect("count main+wal");
@@ -203,6 +204,7 @@ fn working_copy_read_only_proof_across_views() {
             filter: None,
             sort: Vec::new(),
             page_size: Some(100),
+            tz_offset_secs: None,
         })
         .expect("query main-only");
     let count_main = service.count(&query_main).expect("count main-only");
@@ -292,6 +294,7 @@ fn binary_plist_open_tree_and_rows() {
             filter: None,
             sort: Vec::new(),
             page_size: Some(2),
+            tz_offset_secs: None,
         })
         .expect("query plist");
     let count = service.count(&query_id).expect("count plist");
@@ -380,6 +383,7 @@ fn zero_copy_immutable_opens_wal_db_in_main_only_without_copy() {
             filter: None,
             sort: Vec::new(),
             page_size: Some(100),
+            tz_offset_secs: None,
         })
         .expect("query zero copy");
     let page = service
@@ -419,6 +423,191 @@ fn sqlite_extension_without_header_reports_unknown_or_encrypted() {
     let datasets = service.list_datasets(&info.id).expect("list datasets");
     assert_eq!(datasets.len(), 1);
     assert_eq!(datasets[0].kind, DatasetKind::RawHex);
+
+    service.close(&info.id).expect("close");
+    assert_unchanged(&path, &before);
+}
+
+#[test]
+fn filter_query_on_wal_sqlite_pushdown_and_validation() {
+    let temp = tempdir().expect("tempdir");
+    let (db_path, writer) = setup_wal_db(temp.path(), "wal_filter.db");
+    let wal_path = temp.path().join("wal_filter.db-wal");
+    let shm_path = temp.path().join("wal_filter.db-shm");
+    let db_before = stamp(&db_path);
+    let wal_before = stamp(&wal_path);
+    let shm_before = stamp(&shm_path);
+
+    let work_dir = temp.path().join("work");
+    let service = CoreService::new(Some(work_dir.clone())).expect("create service");
+    let info = open_working_copy(&service, &db_path, &work_dir);
+    let events_id = DatasetId::new("events");
+
+    let validation = service
+        .validate_filter("id >= 11", &info.id, &events_id)
+        .expect("validate filter");
+    assert!(validation.valid);
+    assert!(validation.pushdown_supported);
+    assert!(validation.diagnostics.is_empty());
+
+    let invalid_expr = "id = 11";
+    let invalid = service
+        .validate_filter(invalid_expr, &info.id, &events_id)
+        .expect("validate invalid filter");
+    assert!(!invalid.valid);
+    assert!(!invalid.pushdown_supported);
+    assert!(!invalid.diagnostics.is_empty());
+    let diagnostic = &invalid.diagnostics[0];
+    assert!(diagnostic.span_start <= diagnostic.span_end);
+    assert!(diagnostic.span_end <= invalid_expr.len());
+    assert!(diagnostic.span_start < invalid_expr.len());
+
+    let query_wal = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id: events_id.clone(),
+            filter: Some("id >= 11".to_string()),
+            sort: Vec::new(),
+            page_size: Some(20),
+            tz_offset_secs: Some(28_800),
+        })
+        .expect("query filtered main+wal");
+    let count_wal = service.count(&query_wal).expect("count filtered main+wal");
+    assert_eq!(count_wal.exact, Some(5));
+    let page_wal = service
+        .fetch(&query_wal, None, 20)
+        .expect("fetch filtered main+wal");
+    assert_eq!(page_wal.rows.len(), 5);
+    assert!(!page_wal.has_more);
+    assert_eq!(page_wal.type_mismatch_count, 0);
+    let ids: Vec<i64> = page_wal
+        .rows
+        .iter()
+        .map(|row| match row.values.first() {
+            Some(CellValue::Int(value)) => *value,
+            other => panic!("expected integer id, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, vec![11, 12, 13, 14, 15]);
+
+    let session = service.session_log(Some(&info.id)).expect("session log");
+    assert!(session
+        .iter()
+        .any(|event| event.kind == "filter"
+            && event.meta.get("expr").map(String::as_str) == Some("id >= 11")));
+
+    let invalid_query = service.query(QueryRequest {
+        source_id: info.id.clone(),
+        dataset_id: events_id.clone(),
+        filter: Some(invalid_expr.to_string()),
+        sort: Vec::new(),
+        page_size: Some(20),
+        tz_offset_secs: None,
+    });
+    assert!(matches!(
+        invalid_query,
+        Err(forensic_db_service::ServiceError::InvalidArgument(_))
+    ));
+
+    service
+        .set_view_mode(&info.id, ViewMode::MainOnly)
+        .expect("switch view mode");
+    let query_main = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id: events_id,
+            filter: Some("id >= 11".to_string()),
+            sort: Vec::new(),
+            page_size: Some(20),
+            tz_offset_secs: None,
+        })
+        .expect("query filtered main-only");
+    let count_main = service.count(&query_main).expect("count filtered main-only");
+    assert_eq!(count_main.exact, Some(0));
+    let page_main = service
+        .fetch(&query_main, None, 20)
+        .expect("fetch filtered main-only");
+    assert!(page_main.rows.is_empty());
+
+    service.close(&info.id).expect("close");
+    assert_unchanged(&db_path, &db_before);
+    assert_unchanged(&wal_path, &wal_before);
+    assert_unchanged(&shm_path, &shm_before);
+    drop(writer);
+}
+
+#[test]
+fn filter_query_on_plist_streams_and_counts_type_mismatches() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("filter_info.plist");
+    let mut dict = plist::Dictionary::new();
+    dict.insert(
+        "name".to_string(),
+        plist::Value::String("hello".to_string()),
+    );
+    dict.insert("count".to_string(), plist::Value::Integer(42.into()));
+    plist::Value::Dictionary(dict)
+        .to_file_binary(&path)
+        .expect("write binary plist");
+    let before = stamp(&path);
+
+    let work_dir = temp.path().join("work");
+    let service = CoreService::new(Some(work_dir.clone())).expect("create service");
+    let info = open_working_copy(&service, &path, &work_dir);
+    let dataset_id = DatasetId::new("root");
+
+    let validation = service
+        .validate_filter("value == \"hello\"", &info.id, &dataset_id)
+        .expect("validate plist filter");
+    assert!(validation.valid);
+    assert!(!validation.pushdown_supported);
+    assert!(validation.diagnostics.is_empty());
+
+    let unknown = service
+        .validate_filter("missing == 1", &info.id, &dataset_id)
+        .expect("validate unknown field");
+    assert!(!unknown.valid);
+    assert!(!unknown.diagnostics.is_empty());
+
+    let query_id = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id: dataset_id.clone(),
+            filter: Some("value == \"hello\"".to_string()),
+            sort: Vec::new(),
+            page_size: Some(10),
+            tz_offset_secs: None,
+        })
+        .expect("query plist filter");
+    let count = service.count(&query_id).expect("count plist filter");
+    assert_eq!(count.exact, Some(1));
+    let page = service
+        .fetch(&query_id, None, 10)
+        .expect("fetch plist filter");
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.total_estimate, Some(1));
+    assert!(!page.has_more);
+    assert_eq!(page.type_mismatch_count, 0);
+    assert!(matches!(
+        page.rows[0].values.first(),
+        Some(CellValue::Text(text)) if text == "/name"
+    ));
+
+    let mismatch_query = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id,
+            filter: Some("value == 42".to_string()),
+            sort: Vec::new(),
+            page_size: Some(10),
+            tz_offset_secs: None,
+        })
+        .expect("query plist mismatch filter");
+    let mismatch_page = service
+        .fetch(&mismatch_query, None, 10)
+        .expect("fetch plist mismatch filter");
+    assert!(mismatch_page.rows.is_empty());
+    assert_eq!(mismatch_page.type_mismatch_count, 3);
 
     service.close(&info.id).expect("close");
     assert_unchanged(&path, &before);

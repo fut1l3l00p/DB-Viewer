@@ -61,6 +61,7 @@ fn page_result_row_data_roundtrip() {
         next_cursor: Some("opaque-cursor".to_string()),
         has_more: true,
         total_estimate: Some(1_000_000),
+        type_mismatch_count: 0,
     };
     assert_json_roundtrip(&page, None);
 }
@@ -237,6 +238,7 @@ fn core_dtos_roundtrip() {
             dir: SortDir::Desc,
         }],
         page_size: Some(100),
+        tz_offset_secs: Some(28_800),
     };
     assert_json_roundtrip(&request, None);
 

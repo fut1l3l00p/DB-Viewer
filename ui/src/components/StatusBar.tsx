@@ -3,7 +3,17 @@ import type { HashState, SourceInfo } from '../types';
 
 interface StatusBarProps {
   source: SourceInfo | null;
+  tzOffsetSecs: number;
+  onTzOffsetChange: (offsetSecs: number) => void;
+  typeMismatchCount: number;
 }
+
+const TIMEZONE_OPTIONS: { value: number; key: string }[] = [
+  { value: 28800, key: 'status.tz.utc8' },
+  { value: 0, key: 'status.tz.utc' },
+  { value: 32400, key: 'status.tz.utc9' },
+  { value: -18000, key: 'status.tz.utc5' },
+];
 
 function hashLabel(state: HashState): string {
   if (state === 'Pending') {
@@ -20,13 +30,44 @@ function hashLabel(state: HashState): string {
   return `${t('status.hashFailed')}: ${state.Failed.error}`;
 }
 
-export function StatusBar({ source }: StatusBarProps) {
+export function StatusBar({
+  source,
+  tzOffsetSecs,
+  onTzOffsetChange,
+  typeMismatchCount,
+}: StatusBarProps) {
+  const timezoneSelect = (
+    <label className="status-tz-label">
+      <span className="status-label">{t('status.timezoneLabel')}</span>
+      <select
+        className="status-tz-select mono"
+        value={String(tzOffsetSecs)}
+        onChange={(event) => onTzOffsetChange(Number.parseInt(event.target.value, 10))}
+        aria-label={t('status.timezoneLabel')}
+      >
+        {TIMEZONE_OPTIONS.map((option) => (
+          <option key={option.value} value={String(option.value)}>
+            {t(option.key)}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+
+  const mismatchBadge =
+    typeMismatchCount > 0 ? (
+      <span className="status-badge warn" title={t('status.typeMismatchTitle')}>
+        {t('status.typeMismatch', { count: typeMismatchCount })}
+      </span>
+    ) : null;
+
   if (!source) {
     return (
-      <footer className="status-bar">
+      <footer className="status-bar glass-panel">
         <span className="status-item">{t('status.noSource')}</span>
         <span className="status-spacer" />
-        <span className="status-badge mono">{t('status.timezone')}</span>
+        {mismatchBadge}
+        {timezoneSelect}
         <span className="status-badge readonly">{t('status.readonly')}</span>
       </footer>
     );
@@ -39,7 +80,7 @@ export function StatusBar({ source }: StatusBarProps) {
       : null);
 
   return (
-    <footer className="status-bar">
+    <footer className="status-bar glass-panel">
       <span className="status-item status-path" title={source.path}>
         <span className="status-label">{t('status.path')}:</span>{' '}
         <span className="mono">{source.path}</span>
@@ -63,7 +104,8 @@ export function StatusBar({ source }: StatusBarProps) {
         {t(`status.view.${source.view_mode}`)}
       </span>
       <span className="status-spacer" />
-      <span className="status-badge mono">{t('status.timezone')}</span>
+      {mismatchBadge}
+      {timezoneSelect}
       <span className="status-badge readonly">{t('status.readonly')}</span>
     </footer>
   );
