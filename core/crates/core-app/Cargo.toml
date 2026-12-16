@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 forensic-db-model = { path = "../model" }
+forensic-db-timestamp = { path = "../timestamp" }
 forensic-db-format-detect = { path = "../format-detect" }
 forensic-db-format-text = { path = "../format-text" }
 forensic-db-service = { path = "../service" }

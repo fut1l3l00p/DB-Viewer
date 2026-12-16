@@ -2,6 +2,11 @@
 """Minimal ForensicDB Viewer out-of-process JSON-RPC 2.0 plugin template.
 
 Framing: `Content-Length: <bytes>\r\n\r\n<utf-8 json>` over stdin/stdout.
+Supports bidirectional host services via `plugins/_sdk/fdbv_host.py`:
+- `host.sqlite.query` (hardened read-only SQLite + automatic WAL working copy + optional SQLCipher)
+- `host.blob.decode`  (recursive BLOB decode chain)
+- `host.timestamp.decode` (11-epoch + UUIDv1/v7 timestamp engine)
+
 Copy this folder to build isolated plugins for:
 - Berkeley DB (AGPL)
 - ESE / Jet Blue via libesedb (LGPL)
@@ -10,45 +15,24 @@ Copy this folder to build isolated plugins for:
 - Per-App multi-DB correlation & timeline plugins
 """
 
-import json
+import os
 import sys
 
-
-def read_message():
-    headers = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        text = line.decode("ascii", errors="replace").strip()
-        if text == "":
-            break
-        if ":" in text:
-            k, v = text.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-    length = int(headers.get("content-length", "0"))
-    if length <= 0:
-        return None
-    body = sys.stdin.buffer.read(length)
-    return json.loads(body.decode("utf-8"))
-
-
-def write_message(payload: dict):
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    header = f"Content-Length: {len(data)}\r\n\r\n".encode("ascii")
-    sys.stdout.buffer.write(header)
-    sys.stdout.buffer.write(data)
-    sys.stdout.buffer.flush()
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "_sdk"))
+from fdbv_host import HostClient, read_message, write_message
 
 
 def handle_request(req: dict):
     method = req.get("method")
     params = req.get("params") or {}
+    host = HostClient(params)
+
     if method == "plugin.info":
         return {
             "id": "example-python-plugin",
-            "version": "0.1.0",
+            "version": "0.2.1",
             "capabilities": ["format.list_datasets", "format.read_rows", "timeline.extract"],
+            "uses_host_services": ["host.sqlite.query", "host.blob.decode", "host.timestamp.decode"],
         }
     if method == "format.list_datasets":
         return [{"id": "items", "name": "示例数据集", "row_count_estimate": 1}]
@@ -65,7 +49,8 @@ def handle_request(req: dict):
                     "deleted_flag": "Live",
                     "raw_offset": None,
                 }
-            ]
+            ],
+            "host_capabilities": sorted(host.capabilities),
         }
     raise ValueError(f"unsupported method: {method}")
 

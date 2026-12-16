@@ -6,6 +6,7 @@ import type { LocateResult, PageSummary, RawTarget } from '../types';
 interface PageExplorerModalProps {
   sourceId: string;
   sourceName: string;
+  initialOffset?: number | null;
   onJumpToHex: (target: RawTarget, offset: number) => void;
   onClose: () => void;
 }
@@ -13,6 +14,7 @@ interface PageExplorerModalProps {
 export function PageExplorerModal({
   sourceId,
   sourceName,
+  initialOffset = null,
   onJumpToHex,
   onClose,
 }: PageExplorerModalProps) {
@@ -21,7 +23,9 @@ export function PageExplorerModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [offsetInput, setOffsetInput] = useState('0x0');
+  const [offsetInput, setOffsetInput] = useState(
+    initialOffset !== null ? `0x${initialOffset.toString(16)}` : '0x0',
+  );
   const [locateResult, setLocateResult] = useState<LocateResult | null>(null);
   const [locateError, setLocateError] = useState<string | null>(null);
   const [recovered, setRecovered] = useState<
@@ -47,6 +51,32 @@ export function PageExplorerModal({
       setRecovering(false);
     }
   };
+
+  useEffect(() => {
+    if (initialOffset === null || initialOffset < 0) {
+      return;
+    }
+    let cancelled = false;
+    setOffsetInput(`0x${initialOffset.toString(16)}`);
+    setLocateError(null);
+    api
+      .locateOffset(sourceId, initialOffset)
+      .then((res) => {
+        if (!cancelled) {
+          setLocateResult(res);
+          setStartPage(Math.max(1, res.page));
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLocateResult(null);
+          setLocateError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceId, initialOffset]);
 
   useEffect(() => {
     let cancelled = false;

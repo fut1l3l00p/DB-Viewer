@@ -440,6 +440,23 @@ impl NativeViewerService {
     }
 
     #[napi]
+    pub async fn locate_row(
+        &self,
+        source_id: String,
+        dataset_id: String,
+        rowid: i64,
+    ) -> NapiResult<Value> {
+        let core = self.inner.clone();
+        run_blocking(move || {
+            let res = core
+                .locate_row(&SourceId::new(source_id), &dataset_id, rowid)
+                .map_err(map_err)?;
+            to_value(res)
+        })
+        .await
+    }
+
+    #[napi]
     pub async fn decode_blob(&self, target: Value, max_depth: u32) -> NapiResult<Value> {
         let core = self.inner.clone();
         let target: RawTarget = from_value(target)?;

@@ -34,7 +34,12 @@ use forensic_db_format_sqlite::{
 };
 use forensic_db_plugin_host::{
     builtin_profiles, discover_plugins, match_profiles, translate_offline, AppProfile,
-    JsonRpcPluginClient, PluginManifest, TranslateRequest, TranslateResponse,
+    JsonRpcPluginClient, PluginManifest, TranslateRequest, TranslateResponse, HOST_CAPABILITIES,
+};
+use forensic_db_timestamp::{
+    decode_f64 as ts_decode_f64, decode_i64 as ts_decode_i64, decode_uuid_timestamp,
+    interpret_f64 as ts_interpret_f64, interpret_i64 as ts_interpret_i64, TimestampEpoch,
+    DEFAULT_TZ_OFFSET_SECS as TS_DEFAULT_TZ_OFFSET_SECS,
 };
 use forensic_db_format_text::{
     flatten_json_rows, json_dataset_schema, json_dataset_summary, parse_json_tree,
@@ -264,6 +269,59 @@ impl CoreService {
         self.evidence.wait_hash(source_id)
     }
 
+    /// Locate the physical page and byte offset of a SQLite table row by `rowid`.
+    pub fn locate_row(
+        &self,
+        source_id: &SourceId,
+        dataset_id: &str,
+        rowid: i64,
+    ) -> Result<LocateResult, ServiceError> {
+        let source = self.get_source(source_id)?;
+        if source.format != "sqlite" {
+            return Err(ServiceError::Unsupported(
+                "row-to-offset lookup is only supported for SQLite sources".to_string(),
+            ));
+        }
+        let table_name = dataset_id
+            .strip_prefix("table:")
+            .or_else(|| dataset_id.strip_prefix("view:"))
+            .unwrap_or(dataset_id);
+        let root_page = {
+            let backend = read_lock(&source.backend, "backend")?;
+            match &*backend {
+                Backend::Sqlite(sqlite) => sqlite
+                    .rootpage_table_map()?
+                    .into_iter()
+                    .find_map(|(rp, name)| (name == table_name).then_some(rp)),
+                _ => None,
+            }
+        }
+        .ok_or_else(|| {
+            ServiceError::NotFound(format!(
+                "cannot resolve rootpage for SQLite table '{table_name}'"
+            ))
+        })?;
+
+        let reader = SqlitePageReader::open(&source.open_path).map_err(ServiceError::Io)?;
+        let Some((page_no, file_offset)) = reader
+            .locate_rowid(root_page, rowid)
+            .map_err(ServiceError::Io)?
+        else {
+            return Err(ServiceError::NotFound(format!(
+                "rowid {rowid} not found in main database B-Tree for '{table_name}' (row may reside only in -wal)"
+            )));
+        };
+
+        let mut located = self.locate_offset(source_id, file_offset)?;
+        located.table = Some(table_name.to_string());
+        located.rowid = Some(rowid);
+        located.description = Some(format!(
+            "表 {table_name} rowid={rowid} 位于第 {page_no} 页，文件偏移 0x{file_offset:x}（页内偏移 +0x{:x}）",
+            file_offset % u64::from(located.page_size)
+        ));
+        Ok(located)
+    }
+
     /// Scan SQLite unallocated gaps, freeblocks, and freelist pages for deleted text fragments.
     pub fn recover_deleted(
         &self,
@@ -303,7 +361,8 @@ impl CoreService {
     }
 
     /// Spawn a discovered plugin by `plugin_id`, invoke `method` with `params`
-    /// over JSON-RPC 2.0 stdio, and return its result.
+    /// over bidirectional JSON-RPC 2.0 stdio (servicing `host.sqlite.query`,
+    /// `host.blob.decode`, and `host.timestamp.decode` callbacks), and return its result.
     pub fn call_plugin(
         &self,
         plugins_dir: &Path,
@@ -317,7 +376,161 @@ impl CoreService {
             .find(|m| m.id == plugin_id)
             .ok_or_else(|| ServiceError::NotFound(format!("plugin not found: {plugin_id}")))?;
         let mut client = JsonRpcPluginClient::spawn(&manifest).map_err(ServiceError::Io)?;
-        client.call(method, params).map_err(ServiceError::Io)
+
+        let mut enriched_params = params;
+        if let Some(obj) = enriched_params.as_object_mut() {
+            obj.entry("_host_capabilities".to_string())
+                .or_insert_with(|| serde_json::json!(HOST_CAPABILITIES));
+        }
+
+        let mut opened_sources: HashMap<String, SourceId> = HashMap::new();
+        let rpc_result = client.call_with_host(method, enriched_params, |cb_method, cb_params| {
+            self.handle_plugin_host_call(cb_method, cb_params, &mut opened_sources)
+        });
+
+        for sid in opened_sources.values() {
+            let _ = self.close(sid);
+        }
+
+        rpc_result.map_err(ServiceError::Io)
+    }
+
+    fn handle_plugin_host_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        opened_sources: &mut HashMap<String, SourceId>,
+    ) -> Result<serde_json::Value, String> {
+        match method {
+            "host.sqlite.query" => self.host_sqlite_query(params, opened_sources),
+            "host.blob.decode" => Self::host_blob_decode(params),
+            "host.timestamp.decode" => Self::host_timestamp_decode(params),
+            other => Err(format!("unsupported host method: {other}")),
+        }
+    }
+
+    fn host_sqlite_query(
+        &self,
+        params: serde_json::Value,
+        opened_sources: &mut HashMap<String, SourceId>,
+    ) -> Result<serde_json::Value, String> {
+        let db_path = params
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "host.sqlite.query requires string 'path'".to_string())?;
+        let sql = params
+            .get("sql")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "host.sqlite.query requires string 'sql'".to_string())?;
+        let limit = params
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(5_000)
+            .clamp(1, 50_000) as u32;
+        let max_blob_bytes = params
+            .get("max_blob_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(65_536)
+            .min(1024 * 1024) as usize;
+        let sqlcipher_val = params.get("sqlcipher").filter(|v| !v.is_null()).cloned();
+        let cache_key = match &sqlcipher_val {
+            Some(sc) => format!("{db_path}::sc::{sc}"),
+            None => db_path.to_string(),
+        };
+
+        let source_id = if let Some(existing) = opened_sources.get(&cache_key) {
+            existing.clone()
+        } else {
+            let mode = OpenMode::WorkingCopy { copy_dir: None };
+            let info = if let Some(sc_val) = sqlcipher_val {
+                let sc_params: SqlCipherParams = serde_json::from_value(sc_val)
+                    .map_err(|e| format!("invalid sqlcipher params: {e}"))?;
+                self.open_sqlcipher(db_path, mode, sc_params)
+                    .map_err(|e| e.to_string())?
+            } else {
+                self.open(db_path, mode).map_err(|e| e.to_string())?
+            };
+            opened_sources.insert(cache_key, info.id.clone());
+            info.id
+        };
+
+        let source = self.get_source(&source_id).map_err(|e| e.to_string())?;
+        let backend = read_lock(&source.backend, "backend").map_err(|e| e.to_string())?;
+        let result = match &*backend {
+            Backend::Sqlite(sqlite) => sqlite
+                .execute_readonly_sql_with_blob_limit(sql, limit, max_blob_bytes)
+                .map_err(|e| e.to_string())?,
+            _ => {
+                return Err(format!(
+                    "target '{db_path}' was not opened as a SQLite database"
+                ))
+            }
+        };
+        serde_json::to_value(&result).map_err(|e| format!("serialize query result: {e}"))
+    }
+
+    fn host_blob_decode(params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let hex = params
+            .get("hex")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "host.blob.decode requires string 'hex'".to_string())?;
+        let max_depth = params
+            .get("max_depth")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(4)
+            .clamp(1, 8) as usize;
+        let bytes = decode_hex_str(hex)?;
+        let nodes = decode_blob_chain(&bytes, max_depth);
+        serde_json::to_value(&nodes).map_err(|e| format!("serialize decode nodes: {e}"))
+    }
+
+    fn host_timestamp_decode(params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let tz_offset = params
+            .get("tz_offset_secs")
+            .and_then(serde_json::Value::as_i64)
+            .map(|v| v as i32)
+            .unwrap_or(TS_DEFAULT_TZ_OFFSET_SECS);
+        let field_hint = params.get("field_hint").and_then(serde_json::Value::as_str);
+        let format_hint = params
+            .get("format_hint")
+            .and_then(serde_json::Value::as_str);
+        let epoch_str = params.get("epoch").and_then(serde_json::Value::as_str);
+        let val = params
+            .get("value")
+            .ok_or_else(|| "host.timestamp.decode requires 'value'".to_string())?;
+
+        if let Some(s) = val.as_str() {
+            if let Some(cand) = decode_uuid_timestamp(s, tz_offset) {
+                return serde_json::to_value(serde_json::json!({ "candidates": [cand] }))
+                    .map_err(|e| e.to_string());
+            }
+            return Err("string value is not a supported UUIDv1/v7 timestamp".to_string());
+        }
+
+        if let Some(ep_name) = epoch_str {
+            let epoch: TimestampEpoch = ep_name
+                .parse()
+                .map_err(|e: String| format!("invalid timestamp epoch '{ep_name}': {e}"))?;
+            let decoded = if let Some(i) = val.as_i64() {
+                ts_decode_i64(i, epoch, tz_offset)
+            } else if let Some(f) = val.as_f64() {
+                ts_decode_f64(f, epoch, tz_offset)
+            } else {
+                None
+            };
+            return serde_json::to_value(serde_json::json!({ "decoded": decoded }))
+                .map_err(|e| e.to_string());
+        }
+
+        let candidates = if let Some(i) = val.as_i64() {
+            ts_interpret_i64(i, field_hint, format_hint, tz_offset)
+        } else if let Some(f) = val.as_f64() {
+            ts_interpret_f64(f, field_hint, format_hint, tz_offset)
+        } else {
+            Vec::new()
+        };
+        serde_json::to_value(serde_json::json!({ "candidates": candidates }))
+            .map_err(|e| e.to_string())
     }
 
     fn get_source(&self, source_id: &SourceId) -> Result<Arc<SourceEntry>, ServiceError> {
@@ -1680,6 +1893,33 @@ impl Service for CoreService {
     }
 }
 
+fn decode_hex_str(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !cleaned.len().is_multiple_of(2) {
+        return Err("hex string must have even length".to_string());
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    let (pairs, _) = cleaned.as_chunks::<2>();
+    for pair in pairs {
+        let hi = hex_nibble(pair[0]).ok_or_else(|| "invalid hex character".to_string())?;
+        let lo = hex_nibble(pair[1]).ok_or_else(|| "invalid hex character".to_string())?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn companion_path(path: &Path, suffix: &str) -> PathBuf {
     let mut file_name = path
         .file_name()
@@ -1993,11 +2233,169 @@ fn read_file_slice(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Serv
 #[cfg(test)]
 mod tests {
     use super::CoreService;
+    use forensic_db_service::Service;
+    use std::path::PathBuf;
 
     fn assert_send_sync<T: Send + Sync>() {}
 
     #[test]
     fn core_service_is_send_and_sync() {
         assert_send_sync::<CoreService>();
+    }
+
+    #[test]
+    fn plugin_bidirectional_host_sqlite_reads_uncheckpointed_wal() {
+        let plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("plugins");
+        if !plugins_dir.join("wechat-ios").join("manifest.json").is_file() {
+            return;
+        }
+
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let contact_db = work.path().join("WCDB_Contact.sqlite");
+        let msg_db = work.path().join("message_1.sqlite");
+
+        // MD5("wxid_alice") = 148c19e09cf3f2a57ef729d8d157d167
+        // Use a deterministic table name matching wxid_alice MD5.
+        let alice_md5 = "148c19e09cf3f2a57ef729d8d157d167";
+        {
+            let conn = rusqlite::Connection::open(&contact_db).expect("open contact db");
+            conn.execute(
+                "CREATE TABLE Friend (userName TEXT, dbContactRemark BLOB)",
+                [],
+            )
+            .expect("create Friend");
+            // Protobuf wire: field 1 (string) = "AliceRemark"
+            let mut pb = vec![0x0a, 11];
+            pb.extend_from_slice(b"AliceRemark");
+            conn.execute(
+                "INSERT INTO Friend (userName, dbContactRemark) VALUES (?1, ?2)",
+                rusqlite::params!["wxid_alice", pb],
+            )
+            .expect("insert contact");
+        }
+
+        // Keep WAL writer open with autocheckpoint=0 so the second message lives ONLY in -wal.
+        let msg_conn = rusqlite::Connection::open(&msg_db).expect("open msg db");
+        msg_conn
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;",
+            )
+            .expect("enable wal");
+        let create_sql = format!(
+            "CREATE TABLE \"Chat_{alice_md5}\" (CreateTime INTEGER, Des INTEGER, Message TEXT, Type INTEGER)"
+        );
+        msg_conn.execute(&create_sql, []).expect("create chat table");
+        let insert_sql = format!(
+            "INSERT INTO \"Chat_{alice_md5}\" (CreateTime, Des, Message, Type) VALUES (?1, ?2, ?3, ?4)"
+        );
+        msg_conn
+            .execute(&insert_sql, rusqlite::params![1700000100_i64, 0, "base_msg", 1])
+            .expect("insert base msg");
+        msg_conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint base");
+        msg_conn
+            .execute(&insert_sql, rusqlite::params![1700000200_i64, 1, "wal_only_secret_msg", 1])
+            .expect("insert wal-only msg");
+
+        assert!(
+            work.path().join("message_1.sqlite-wal").exists(),
+            "expected -wal sidecar file to exist"
+        );
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let res = service
+            .call_plugin(
+                &plugins_dir,
+                "wechat-ios-timeline",
+                "timeline.extract",
+                serde_json::json!({
+                    "path": work.path().to_string_lossy(),
+                    "limit": 50
+                }),
+            )
+            .expect("call wechat-ios plugin");
+
+        assert_eq!(
+            res.get("used_host_sqlite").and_then(|v| v.as_bool()),
+            Some(true),
+            "plugin should use host.sqlite.query: {res}"
+        );
+        let events = res
+            .get("events")
+            .and_then(|v| v.as_array())
+            .expect("events array");
+        assert!(
+            events.iter().any(|e| {
+                e.get("summary")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s.contains("wal_only_secret_msg"))
+            }),
+            "WAL-only message must be recovered via host.sqlite.query: {res}"
+        );
+        assert!(
+            service.list_sources().expect("list_sources").is_empty(),
+            "temporary host sources opened during plugin call must be closed"
+        );
+        drop(msg_conn);
+    }
+
+    #[test]
+    fn locate_row_walks_multipage_sqlite_btree() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("btree.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute(
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+                [],
+            )
+            .expect("create notes");
+            // Insert enough rows with ~200B payload to force multi-page interior+leaf B-Tree.
+            let mut stmt = conn
+                .prepare("INSERT INTO notes (id, body) VALUES (?1, ?2)")
+                .expect("prepare");
+            for i in 1..=120_i64 {
+                let body = format!("ROW_MARKER_{i:04}_{}", "x".repeat(180));
+                stmt.execute(rusqlite::params![i, body]).expect("insert");
+            }
+        }
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open source");
+
+        let located = service
+            .locate_row(&info.id, "table:notes", 85)
+            .expect("locate row 85");
+        assert_eq!(located.rowid, Some(85));
+        assert_eq!(located.table.as_deref(), Some("notes"));
+        assert!(located.page >= 2, "expected leaf page >= 2, got {}", located.page);
+
+        // Verify the located offset actually points to the cell containing ROW_MARKER_0085.
+        let slice = service
+            .raw_read(
+                &forensic_db_service::RawTarget::SourceMain(info.id.clone()),
+                located.offset,
+                256,
+            )
+            .expect("raw_read");
+        let text = String::from_utf8_lossy(&slice);
+        assert!(
+            text.contains("ROW_MARKER_0085"),
+            "expected located cell bytes to contain ROW_MARKER_0085, got: {text:?}"
+        );
+        let _ = service.close(&info.id);
     }
 }

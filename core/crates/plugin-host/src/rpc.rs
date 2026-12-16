@@ -55,6 +55,15 @@ pub fn discover_plugins(plugins_dir: &Path) -> Vec<PluginManifest> {
     out
 }
 
+/// Host capabilities advertised to plugins when bidirectional RPC is enabled.
+pub const HOST_CAPABILITIES: [&str; 3] = [
+    "host.sqlite.query",
+    "host.blob.decode",
+    "host.timestamp.decode",
+];
+
+const MAX_HOST_CALLBACKS: usize = 4096;
+
 /// Active stdio JSON-RPC 2.0 client connected to a single plugin process.
 pub struct JsonRpcPluginClient {
     child: Child,
@@ -90,23 +99,17 @@ impl JsonRpcPluginClient {
         })
     }
 
-    /// Send a JSON-RPC 2.0 request using `Content-Length` framing and wait for the response.
-    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let body = serde_json::to_vec(&req).map_err(|e| format!("encode rpc request: {e}"))?;
+    fn write_frame(&mut self, msg: &Value) -> Result<(), String> {
+        let body = serde_json::to_vec(msg).map_err(|e| format!("encode rpc message: {e}"))?;
         let header = format!("Content-Length: {}\r\n\r\n", body.len());
         self.stdin
             .write_all(header.as_bytes())
             .and_then(|_| self.stdin.write_all(&body))
             .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("write rpc request: {e}"))?;
+            .map_err(|e| format!("write rpc message: {e}"))
+    }
 
+    fn read_frame(&mut self) -> Result<Value, String> {
         let mut content_length: Option<usize> = None;
         loop {
             let mut line = String::new();
@@ -127,17 +130,84 @@ impl JsonRpcPluginClient {
         }
 
         let len = content_length
-            .ok_or_else(|| "missing Content-Length header in plugin response".to_string())?;
+            .ok_or_else(|| "missing Content-Length header in plugin message".to_string())?;
         let mut resp_buf = vec![0u8; len];
         self.stdout
             .read_exact(&mut resp_buf)
             .map_err(|e| format!("read rpc body: {e}"))?;
-        let resp: Value =
-            serde_json::from_slice(&resp_buf).map_err(|e| format!("decode rpc response: {e}"))?;
-        if let Some(err) = resp.get("error") {
-            return Err(format!("plugin rpc error: {err}"));
+        serde_json::from_slice(&resp_buf).map_err(|e| format!("decode rpc message: {e}"))
+    }
+
+    /// Send a JSON-RPC 2.0 request using `Content-Length` framing and wait for the response.
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_with_host(method, params, |cb_method, _| {
+            Err(format!(
+                "host callback '{cb_method}' is not enabled for one-way RPC call"
+            ))
+        })
+    }
+
+    /// Send a JSON-RPC 2.0 request while servicing reverse `host.*` callbacks
+    /// initiated by the plugin over the same bidirectional stdio channel.
+    pub fn call_with_host<F>(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut on_host_call: F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(&str, Value) -> Result<Value, String>,
+    {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.write_frame(&req)?;
+
+        let mut callbacks = 0usize;
+        loop {
+            let msg = self.read_frame()?;
+            // Reverse request from plugin -> host (has a `method` field).
+            if let Some(cb_method) = msg.get("method").and_then(Value::as_str) {
+                callbacks += 1;
+                if callbacks > MAX_HOST_CALLBACKS {
+                    return Err(format!(
+                        "plugin exceeded maximum host callbacks ({MAX_HOST_CALLBACKS})"
+                    ));
+                }
+                let cb_id = msg.get("id").cloned();
+                let cb_params = msg.get("params").cloned().unwrap_or(Value::Null);
+                let result = on_host_call(cb_method, cb_params);
+                if let Some(reply_id) = cb_id {
+                    let reply = match result {
+                        Ok(val) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": reply_id,
+                            "result": val,
+                        }),
+                        Err(err_msg) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": reply_id,
+                            "error": {
+                                "code": -32000,
+                                "message": err_msg,
+                            },
+                        }),
+                    };
+                    self.write_frame(&reply)?;
+                }
+                continue;
+            }
+
+            // Response to our original request.
+            if let Some(err) = msg.get("error") {
+                return Err(format!("plugin rpc error: {err}"));
+            }
+            return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
         }
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
 }
 

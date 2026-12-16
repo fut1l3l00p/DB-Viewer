@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
-"""Instagram iOS read-only semantic & timeline plugin (JSON-RPC 2.0 over stdio)."""
+"""Instagram iOS read-only semantic & timeline plugin (bidirectional JSON-RPC 2.0)."""
 
 import datetime
-import json
 import os
 import plistlib
-import sqlite3
 import sys
-import urllib.parse
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_sdk"))
+from fdbv_host import HostClient, read_message, write_message
 
 COCOA_EPOCH = 978307200
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
-
-
-def open_ro(db_path: str) -> sqlite3.Connection:
-    uri = "file:" + urllib.parse.quote(os.path.abspath(db_path).replace("\\", "/")) + "?mode=ro&immutable=1"
-    return sqlite3.connect(uri, uri=True)
 
 
 def normalize_ts(val) -> tuple:
@@ -50,7 +45,6 @@ def parse_ig_plist(plist_path: str, events: list):
         return
     src = os.path.basename(plist_path)
 
-    # Account identity summary
     acct = pl.get("last-logged-in-account-dict")
     if isinstance(acct, dict):
         uname = acct.get("username", "")
@@ -69,7 +63,6 @@ def parse_ig_plist(plist_path: str, events: list):
             }
         )
 
-    # Extract key activity timestamps
     ts_keys = [
         ("com.facebook.sdk:FBSDKSettingsInstallTimestamp", "应用安装时间"),
         ("mc_freshinstall_time", "全新安装时间"),
@@ -115,17 +108,27 @@ def parse_ig_plist(plist_path: str, events: list):
                 )
 
 
-def parse_ig_db(db_path: str, events: list):
+def parse_ig_db(db_path: str, events: list, host: HostClient):
     try:
-        conn = open_ro(db_path)
+        tables = {
+            r[0]
+            for r in host.sqlite_query(
+                db_path,
+                "SELECT name FROM sqlite_master WHERE type='table'",
+                limit=1000,
+            )
+        }
     except Exception:
         return
-    try:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        src = os.path.basename(db_path)
 
+    src = os.path.basename(db_path)
+    try:
         if "_user_info" in tables:
-            for row_id, fb_id in conn.execute("SELECT id, facebook_user_id FROM _user_info LIMIT 20").fetchall():
+            for row_id, fb_id in host.sqlite_query(
+                db_path,
+                "SELECT id, facebook_user_id FROM _user_info LIMIT 20",
+                limit=20,
+            ):
                 events.append(
                     {
                         "timestamp": "",
@@ -139,9 +142,11 @@ def parse_ig_db(db_path: str, events: list):
                 )
 
         if "notifications_feed_local_item" in tables:
-            for nid, ts, ntype in conn.execute(
-                "SELECT notification_id, timestamp, notification_type FROM notifications_feed_local_item ORDER BY timestamp DESC LIMIT 300"
-            ).fetchall():
+            for nid, ts, ntype in host.sqlite_query(
+                db_path,
+                "SELECT notification_id, timestamp, notification_type FROM notifications_feed_local_item ORDER BY timestamp DESC LIMIT 300",
+                limit=300,
+            ):
                 iso, unix = normalize_ts(ts)
                 events.append(
                     {
@@ -156,9 +161,11 @@ def parse_ig_db(db_path: str, events: list):
                 )
 
         if "direct_security_alert" in tables:
-            for apk, ts, model, plat, loc in conn.execute(
-                "SELECT alert_pk, created_timestamp, COALESCE(model,''), COALESCE(platform,''), COALESCE(location,'') FROM direct_security_alert ORDER BY created_timestamp DESC LIMIT 200"
-            ).fetchall():
+            for apk, ts, model, plat, loc in host.sqlite_query(
+                db_path,
+                "SELECT alert_pk, created_timestamp, COALESCE(model,''), COALESCE(platform,''), COALESCE(location,'') FROM direct_security_alert ORDER BY created_timestamp DESC LIMIT 200",
+                limit=200,
+            ):
                 iso, unix = normalize_ts(ts)
                 events.append(
                     {
@@ -173,11 +180,9 @@ def parse_ig_db(db_path: str, events: list):
                 )
     except Exception:
         pass
-    finally:
-        conn.close()
 
 
-def extract_instagram(target_path: str, limit: int = 1000) -> dict:
+def extract_instagram(target_path: str, limit: int, host: HostClient) -> dict:
     events = []
     files = []
     if os.path.isfile(target_path):
@@ -195,57 +200,42 @@ def extract_instagram(target_path: str, limit: int = 1000) -> dict:
             except Exception:
                 pass
         elif low.endswith((".db", ".sqlite", ".sqlite3")):
-            parse_ig_db(fp, events)
+            parse_ig_db(fp, events, host)
 
     events.sort(key=lambda e: e.get("raw_ts") or 0, reverse=True)
     return {
         "plugin": "instagram-ios-timeline",
+        "used_host_sqlite": host.used_host_sqlite,
         "scanned_files": len(files),
         "total_events": len(events),
         "events": events[:limit],
     }
 
 
-def read_msg():
-    headers = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        text = line.decode("ascii", errors="replace").strip()
-        if text == "":
-            break
-        if ":" in text:
-            k, v = text.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-    n = int(headers.get("content-length", "0"))
-    return json.loads(sys.stdin.buffer.read(n).decode("utf-8")) if n > 0 else None
-
-
-def write_msg(obj):
-    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
-    sys.stdout.buffer.flush()
-
-
 def main():
     while True:
-        req = read_msg()
+        req = read_message()
         if req is None:
             break
         rid = req.get("id")
         try:
             method = req.get("method")
             params = req.get("params") or {}
+            host = HostClient(params)
             if method == "plugin.info":
-                res = {"id": "instagram-ios-timeline", "version": "0.1.0", "capabilities": ["timeline.extract"]}
+                res = {
+                    "id": "instagram-ios-timeline",
+                    "version": "0.2.1",
+                    "capabilities": ["timeline.extract"],
+                    "uses_host_services": ["host.sqlite.query"],
+                }
             elif method in ("timeline.extract", "format.read_rows"):
-                res = extract_instagram(params.get("path", ""), int(params.get("limit", 1000)))
+                res = extract_instagram(params.get("path", ""), int(params.get("limit", 1000)), host)
             else:
                 raise ValueError(f"unsupported method: {method}")
-            write_msg({"jsonrpc": "2.0", "id": rid, "result": res})
+            write_message({"jsonrpc": "2.0", "id": rid, "result": res})
         except Exception as exc:
-            write_msg({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": str(exc)}})
+            write_message({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": str(exc)}})
 
 
 if __name__ == "__main__":

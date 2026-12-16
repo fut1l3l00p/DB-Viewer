@@ -142,6 +142,16 @@ impl SqliteSource {
         sql: &str,
         limit: u32,
     ) -> Result<SqlQueryResult, ServiceError> {
+        self.execute_readonly_sql_with_blob_limit(sql, limit, BLOB_PREVIEW_BYTES)
+    }
+
+    /// Execute a single read-only SQL query with a configurable inline BLOB hex preview cap.
+    pub fn execute_readonly_sql_with_blob_limit(
+        &self,
+        sql: &str,
+        limit: u32,
+        max_blob_bytes: usize,
+    ) -> Result<SqlQueryResult, ServiceError> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if trimmed.is_empty() {
             return Err(ServiceError::InvalidArgument(
@@ -149,6 +159,7 @@ impl SqliteSource {
             ));
         }
         let max_rows = limit.clamp(1, 50_000) as usize;
+        let blob_cap = max_blob_bytes.min(1024 * 1024);
         let started = Instant::now();
         let connection = self.lock_connection()?;
         let mut stmt = connection
@@ -182,7 +193,7 @@ impl SqliteSource {
                         CellValue::Text(String::from_utf8_lossy(bytes).into_owned())
                     }
                     ValueRef::Blob(bytes) => {
-                        let preview_len = bytes.len().min(BLOB_PREVIEW_BYTES);
+                        let preview_len = bytes.len().min(blob_cap);
                         let mut hex = String::with_capacity(preview_len * 2);
                         for b in &bytes[..preview_len] {
                             use std::fmt::Write as _;

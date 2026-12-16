@@ -145,7 +145,11 @@ export default function App() {
   const [exportOpen, setExportOpen] = useState(false);
   const [sqlConsoleOpen, setSqlConsoleOpen] = useState(false);
   const [pageExplorerOpen, setPageExplorerOpen] = useState(false);
+  const [pageExplorerInitialOffset, setPageExplorerInitialOffset] = useState<number | null>(null);
   const [pluginOpen, setPluginOpen] = useState(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth <= 960,
+  );
 
   const [theme, setTheme] = useState<ThemeDefinition>(() => loadStoredTheme());
   const [appearanceOpen, setAppearanceOpen] = useState(false);
@@ -161,6 +165,17 @@ export default function App() {
     applyTheme(next);
     saveStoredTheme(next);
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia('(max-width: 960px)');
+    const onChange = (event: MediaQueryListEvent) => setIsNarrowViewport(event.matches);
+    setIsNarrowViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   const updateLayout = (patch: Partial<LayoutPreferences>) => {
     setLayout((prev) => {
@@ -885,6 +900,63 @@ export default function App() {
     setView('hex');
   };
 
+  const resolveRowOffset = async (
+    row: RowData,
+    rawOffset: number | null,
+  ): Promise<number | null> => {
+    if (!activeSource) {
+      return null;
+    }
+    if (rawOffset !== null) {
+      return rawOffset;
+    }
+    if (row.rowid !== null && activeDatasetId && activeSource.format === 'sqlite') {
+      const located = await api.locateRow(activeSource.id, activeDatasetId, row.rowid);
+      return located.offset;
+    }
+    return null;
+  };
+
+  const handleJumpRowToHex = (row: RowData, rawOffset: number | null) => {
+    if (!activeSource) {
+      return;
+    }
+    void resolveRowOffset(row, rawOffset)
+      .then((offset) => {
+        if (offset !== null) {
+          handleJumpToHex({ SourceMain: activeSource.id }, offset);
+        }
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : String(err));
+      });
+  };
+
+  const handleJumpRowToPage = (row: RowData, rawOffset: number | null) => {
+    if (!activeSource) {
+      return;
+    }
+    void resolveRowOffset(row, rawOffset)
+      .then((offset) => {
+        if (offset !== null) {
+          setPageExplorerInitialOffset(offset);
+          setPageExplorerOpen(true);
+        }
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : String(err));
+      });
+  };
+
+  const handleSelectDataset = (datasetId: string) => {
+    setFilterInput('');
+    setAppliedFilter(null);
+    setFilterValidation(null);
+    setFilterMenuOpen(false);
+    setTypeMismatchCount(0);
+    setActiveDatasetId(datasetId);
+  };
+
   const inspectorSelection: InspectorSelection | null =
     selectedCell && schema && schema.fields[selectedCell.colIndex]
       ? {
@@ -1131,7 +1203,7 @@ export default function App() {
       </div>
 
       <div className="workspace">
-        {!layout.sidebarCollapsed ? (
+        {!layout.sidebarCollapsed && !isNarrowViewport ? (
           <>
             <aside className="sidebar glass-panel" style={{ width: layout.sidebarWidth }}>
               <div className="panel-header-row">
@@ -1148,14 +1220,7 @@ export default function App() {
                       key={dataset.id}
                       type="button"
                       className={`dataset-item${dataset.id === activeDatasetId ? ' active' : ''}`}
-                      onClick={() => {
-                        setFilterInput('');
-                        setAppliedFilter(null);
-                        setFilterValidation(null);
-                        setFilterMenuOpen(false);
-                        setTypeMismatchCount(0);
-                        setActiveDatasetId(dataset.id);
-                      }}
+                      onClick={() => handleSelectDataset(dataset.id)}
                     >
                       <span className="dataset-name mono">{dataset.name}</span>
                       <span className="dataset-kind">
@@ -1198,6 +1263,23 @@ export default function App() {
                 </button>
               ))}
             </div>
+            {(isNarrowViewport || layout.sidebarCollapsed) && activeSource && datasets.length > 0 ? (
+              <select
+                className="compact-dataset-select mono"
+                aria-label={t('sidebar.title')}
+                value={activeDatasetId ?? ''}
+                onChange={(event) => handleSelectDataset(event.target.value)}
+              >
+                {datasets.map((dataset) => (
+                  <option key={dataset.id} value={dataset.id}>
+                    {dataset.name}
+                    {dataset.row_count_estimate !== null
+                      ? ` (${dataset.row_count_estimate})`
+                      : ''}
+                  </option>
+                ))}
+              </select>
+            ) : null}
             <div className="filter-slot">
               <div className="filter-box">
                 <div className="filter-row">
@@ -1328,6 +1410,8 @@ export default function App() {
                 onNext={handleNext}
                 onLoadMore={handleLoadMore}
                 tzOffsetSecs={tzOffsetSecs}
+                onJumpRowToHex={handleJumpRowToHex}
+                onJumpRowToPage={activeSource.format === 'sqlite' ? handleJumpRowToPage : undefined}
               />
             ) : view === 'tree' ? (
               <TreeView tree={tree} loading={loading} />
@@ -1413,8 +1497,12 @@ export default function App() {
         <PageExplorerModal
           sourceId={activeSource.id}
           sourceName={activeSource.name}
+          initialOffset={pageExplorerInitialOffset}
           onJumpToHex={handleJumpToHex}
-          onClose={() => setPageExplorerOpen(false)}
+          onClose={() => {
+            setPageExplorerOpen(false);
+            setPageExplorerInitialOffset(null);
+          }}
         />
       ) : null}
 

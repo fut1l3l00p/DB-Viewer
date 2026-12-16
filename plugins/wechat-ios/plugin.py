@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
-"""WeChat iOS read-only semantic & timeline plugin (JSON-RPC 2.0 over stdio)."""
+"""WeChat iOS read-only semantic & timeline plugin (bidirectional JSON-RPC 2.0)."""
 
 import datetime
 import glob
 import hashlib
-import json
 import os
-import sqlite3
 import sys
-import urllib.parse
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_sdk"))
+from fdbv_host import HostClient, read_message, write_message
 
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
-
-
-def open_ro(db_path: str) -> sqlite3.Connection:
-    uri = "file:" + urllib.parse.quote(os.path.abspath(db_path).replace("\\", "/")) + "?mode=ro&immutable=1"
-    return sqlite3.connect(uri, uri=True)
 
 
 def fmt_unix(ts) -> str:
@@ -30,10 +25,31 @@ def fmt_unix(ts) -> str:
         return ""
 
 
-def decode_remark_hint(blob: bytes) -> str:
+def _extract_str_from_decode_nodes(nodes) -> str:
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        summary = node.get("summary")
+        decoder = node.get("decoder", "")
+        if decoder == "utf8" and isinstance(summary, str) and summary.strip():
+            return summary.strip()
+        children = node.get("children") or []
+        found = _extract_str_from_decode_nodes(children)
+        if found:
+            return found
+    return ""
+
+
+def decode_remark_hint(blob: bytes, host: HostClient) -> str:
     if not blob:
         return ""
-    # Extract first readable UTF-8 length-delimited string from WCDB dbContactRemark protobuf
+    # Prefer Rust Core recursive BLOB/Protobuf decode chain when available.
+    if host.has("host.blob.decode"):
+        decoded_str = _extract_str_from_decode_nodes(host.decode_blob(blob, max_depth=3))
+        if decoded_str:
+            return decoded_str
+
+    # Lightweight fallback: extract first readable UTF-8 length-delimited string from protobuf wire.
     i = 0
     while i + 2 < len(blob):
         tag = blob[i]
@@ -61,14 +77,13 @@ def decode_remark_hint(blob: bytes) -> str:
     return ""
 
 
-def load_contacts(base_dir: str) -> dict:
+def load_contacts(base_dir: str, host: HostClient) -> dict:
     md5_map = {}
     contact_db = os.path.join(base_dir, "WCDB_Contact.sqlite")
     if not os.path.isfile(contact_db):
         return md5_map
-    conn = open_ro(contact_db)
     try:
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(Friend)").fetchall()]
+        cols = [r[1] for r in host.sqlite_query(contact_db, "PRAGMA table_info(Friend)", limit=200)]
         if "userName" in cols:
             ucol = "userName"
         elif "UsrName" in cols:
@@ -77,22 +92,20 @@ def load_contacts(base_dir: str) -> dict:
             return md5_map
         has_remark = "dbContactRemark" in cols
         sql = f"SELECT {ucol}, dbContactRemark FROM Friend" if has_remark else f"SELECT {ucol}, NULL FROM Friend"
-        for usr, remark_blob in conn.execute(sql).fetchall():
+        for usr, remark_blob in host.sqlite_query(contact_db, sql, limit=20000):
             if not usr:
                 continue
-            md5 = hashlib.md5(usr.encode("utf-8")).hexdigest()
-            nick = decode_remark_hint(remark_blob) if isinstance(remark_blob, (bytes, bytearray)) else ""
-            md5_map[md5] = f"{nick} ({usr})" if nick and nick != usr else usr
+            md5 = hashlib.md5(str(usr).encode("utf-8")).hexdigest()
+            nick = decode_remark_hint(remark_blob, host) if isinstance(remark_blob, (bytes, bytearray)) else ""
+            md5_map[md5] = f"{nick} ({usr})" if nick and nick != usr else str(usr)
     except Exception:
         pass
-    finally:
-        conn.close()
     return md5_map
 
 
-def extract_wechat(target_path: str, limit: int = 2000) -> dict:
+def extract_wechat(target_path: str, limit: int, host: HostClient) -> dict:
     base_dir = target_path if os.path.isdir(target_path) else os.path.dirname(os.path.abspath(target_path))
-    contacts = load_contacts(base_dir)
+    contacts = load_contacts(base_dir, host)
     events = []
 
     # 1. Message databases: message_*.sqlite
@@ -101,25 +114,29 @@ def extract_wechat(target_path: str, limit: int = 2000) -> dict:
         msg_dbs.insert(0, target_path)
 
     for db_path in msg_dbs:
-        conn = open_ro(db_path)
         try:
             tables = [
                 r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Chat_%'"
-                ).fetchall()
+                for r in host.sqlite_query(
+                    db_path,
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Chat_%'",
+                    limit=2000,
+                )
             ]
             for tbl in tables:
                 md5_hash = tbl.split("_", 1)[1] if "_" in tbl else tbl
                 peer = contacts.get(md5_hash, f"chat:{md5_hash[:10]}")
-                cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+                cols = [r[1] for r in host.sqlite_query(db_path, f'PRAGMA table_info("{tbl}")', limit=200)]
                 if "CreateTime" not in cols or "Message" not in cols:
                     continue
                 des_col = "Des" if "Des" in cols else "0"
                 type_col = "Type" if "Type" in cols else "0"
-                for ts, des, msg, mtype in conn.execute(
-                    f'SELECT CreateTime, {des_col}, Message, {type_col} FROM "{tbl}" ORDER BY CreateTime DESC LIMIT 500'
-                ).fetchall():
+                rows = host.sqlite_query(
+                    db_path,
+                    f'SELECT CreateTime, {des_col}, Message, {type_col} FROM "{tbl}" ORDER BY CreateTime DESC LIMIT 500',
+                    limit=500,
+                )
+                for ts, des, msg, mtype in rows:
                     direction = "发出" if des == 0 else "接收"
                     text = msg if isinstance(msg, str) else f"<blob {len(msg) if msg else 0}B>"
                     events.append(
@@ -133,20 +150,21 @@ def extract_wechat(target_path: str, limit: int = 2000) -> dict:
                             "meta": f"type={mtype} table={tbl}",
                         }
                     )
-        finally:
-            conn.close()
+        except Exception:
+            pass
 
     # 2. Session abstract
     sess_db = os.path.join(base_dir, "session.db")
     if os.path.isfile(sess_db):
-        conn = open_ro(sess_db)
         try:
-            cols = [r[1] for r in conn.execute("PRAGMA table_info(SessionAbstract)").fetchall()]
+            cols = [r[1] for r in host.sqlite_query(sess_db, "PRAGMA table_info(SessionAbstract)", limit=200)]
             if "CreateTime" in cols:
                 ucol = "UsrName" if "UsrName" in cols else ("username" if "username" in cols else "''")
-                for ts, usr, unread in conn.execute(
-                    f"SELECT CreateTime, {ucol}, unreadcount FROM SessionAbstract ORDER BY CreateTime DESC LIMIT 200"
-                ).fetchall():
+                for ts, usr, unread in host.sqlite_query(
+                    sess_db,
+                    f"SELECT CreateTime, {ucol}, unreadcount FROM SessionAbstract ORDER BY CreateTime DESC LIMIT 200",
+                    limit=200,
+                ):
                     events.append(
                         {
                             "timestamp": fmt_unix(ts),
@@ -160,17 +178,16 @@ def extract_wechat(target_path: str, limit: int = 2000) -> dict:
                     )
         except Exception:
             pass
-        finally:
-            conn.close()
 
     # 3. Moments (wc005_008.db)
     wc_db = os.path.join(base_dir, "wc005_008.db")
     if os.path.isfile(wc_db):
-        conn = open_ro(wc_db)
         try:
-            for tid, from_user, _buf in conn.execute(
-                "SELECT Id, FromUser, length(Buffer) FROM MyWC_Timeline01 LIMIT 200"
-            ).fetchall():
+            for tid, from_user, _buf in host.sqlite_query(
+                wc_db,
+                "SELECT Id, FromUser, length(Buffer) FROM MyWC_Timeline01 LIMIT 200",
+                limit=200,
+            ):
                 events.append(
                     {
                         "timestamp": "",
@@ -184,58 +201,41 @@ def extract_wechat(target_path: str, limit: int = 2000) -> dict:
                 )
         except Exception:
             pass
-        finally:
-            conn.close()
 
     events.sort(key=lambda e: e.get("raw_ts") or 0, reverse=True)
     return {
         "plugin": "wechat-ios-timeline",
+        "used_host_sqlite": host.used_host_sqlite,
         "contacts_loaded": len(contacts),
         "total_events": len(events),
         "events": events[:limit],
     }
 
 
-def read_msg():
-    headers = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        text = line.decode("ascii", errors="replace").strip()
-        if text == "":
-            break
-        if ":" in text:
-            k, v = text.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-    n = int(headers.get("content-length", "0"))
-    return json.loads(sys.stdin.buffer.read(n).decode("utf-8")) if n > 0 else None
-
-
-def write_msg(obj):
-    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
-    sys.stdout.buffer.flush()
-
-
 def main():
     while True:
-        req = read_msg()
+        req = read_message()
         if req is None:
             break
         rid = req.get("id")
         try:
             method = req.get("method")
             params = req.get("params") or {}
+            host = HostClient(params)
             if method == "plugin.info":
-                res = {"id": "wechat-ios-timeline", "version": "0.1.0", "capabilities": ["timeline.extract"]}
+                res = {
+                    "id": "wechat-ios-timeline",
+                    "version": "0.2.1",
+                    "capabilities": ["timeline.extract"],
+                    "uses_host_services": ["host.sqlite.query", "host.blob.decode"],
+                }
             elif method in ("timeline.extract", "format.read_rows"):
-                res = extract_wechat(params.get("path", ""), int(params.get("limit", 2000)))
+                res = extract_wechat(params.get("path", ""), int(params.get("limit", 2000)), host)
             else:
                 raise ValueError(f"unsupported method: {method}")
-            write_msg({"jsonrpc": "2.0", "id": rid, "result": res})
+            write_message({"jsonrpc": "2.0", "id": rid, "result": res})
         except Exception as exc:
-            write_msg({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": str(exc)}})
+            write_message({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": str(exc)}})
 
 
 if __name__ == "__main__":

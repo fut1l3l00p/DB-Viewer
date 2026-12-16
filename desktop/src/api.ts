@@ -126,6 +126,7 @@ export interface ViewerApi {
   ): Promise<SourceInfo>;
   executeSql(sourceId: SourceId, sql: string, limit?: number): Promise<SqlQueryResult>;
   locateOffset(sourceId: SourceId, offset: number): Promise<LocateResult>;
+  locateRow(sourceId: SourceId, datasetId: DatasetId, rowid: number): Promise<LocateResult>;
   decodeBlob(target: RawTarget, maxDepth?: number): Promise<DecodeNode[]>;
   recoverDeleted(
     sourceId: SourceId,
@@ -273,6 +274,8 @@ const electronApi: ViewerApi = {
   executeSql: (sourceId, sql, limit = 1000) =>
     call<SqlQueryResult>('execute_sql', { sourceId, sql, limit }),
   locateOffset: (sourceId, offset) => call<LocateResult>('locate_offset', { sourceId, offset }),
+  locateRow: (sourceId, datasetId, rowid) =>
+    call<LocateResult>('locate_row', { sourceId, datasetId, rowid }),
   decodeBlob: (target, maxDepth = 4) => call<DecodeNode[]>('decode_blob', { target, maxDepth }),
   recoverDeleted: (sourceId, maxPages = 512, maxResults = 500) =>
     call('recover_deleted', { sourceId, maxPages, maxResults }),
@@ -2120,6 +2123,16 @@ const demoApi: ViewerApi = {
     rowid: null,
     region: null,
     description: 'Demo mode',
+  }),
+  locateRow: async (_sourceId, datasetId, rowid) => ({
+    offset: 4096 + rowid * 32,
+    page: 2,
+    page_size: 4096,
+    kind: 'TableLeaf',
+    table: datasetId,
+    rowid,
+    region: null,
+    description: `Demo rowid=${rowid}`,
   }),
   decodeBlob: async () => [],
   recoverDeleted: async () => [],

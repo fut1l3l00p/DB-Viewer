@@ -99,6 +99,97 @@ impl SqlitePageReader {
         &self.header
     }
 
+    /// Walk a SQLite Table B-Tree starting from `root_page` to locate the exact
+    /// physical `(page_number, file_byte_offset)` of the cell for `target_rowid`.
+    pub fn locate_rowid(&self, root_page: u32, target_rowid: i64) -> Result<Option<(u32, u64)>, String> {
+        if root_page == 0 || u64::from(root_page) > self.header.page_count {
+            return Ok(None);
+        }
+        let mut current_page = root_page;
+        for _depth in 0..32 {
+            let page_data = self.read_page(current_page)?;
+            let buf = &page_data.raw_bytes;
+            let hdr_off = if current_page == 1 { 100usize } else { 0usize };
+            if buf.len() < hdr_off + 8 {
+                return Ok(None);
+            }
+            let page_type = buf[hdr_off];
+            let cell_count = u16::from_be_bytes([buf[hdr_off + 3], buf[hdr_off + 4]]) as usize;
+            let page_file_offset = u64::from(current_page - 1) * u64::from(self.header.page_size);
+
+            match page_type {
+                0x0d => {
+                    // Leaf table B-Tree page: cell pointer array starts at hdr_off + 8.
+                    let ptr_base = hdr_off + 8;
+                    for i in 0..cell_count {
+                        let ptr_pos = ptr_base + i * 2;
+                        if ptr_pos + 2 > buf.len() {
+                            break;
+                        }
+                        let cell_off = u16::from_be_bytes([buf[ptr_pos], buf[ptr_pos + 1]]) as usize;
+                        if cell_off >= buf.len() {
+                            continue;
+                        }
+                        let Some((_payload_len, n1)) = read_sqlite_varint(&buf[cell_off..]) else {
+                            continue;
+                        };
+                        let Some((rowid_u64, _n2)) = read_sqlite_varint(&buf[cell_off + n1..]) else {
+                            continue;
+                        };
+                        if (rowid_u64 as i64) == target_rowid {
+                            return Ok(Some((current_page, page_file_offset + cell_off as u64)));
+                        }
+                    }
+                    return Ok(None);
+                }
+                0x05 => {
+                    // Interior table B-Tree page: right-most pointer at hdr_off + 8..12,
+                    // cell pointer array starts at hdr_off + 12.
+                    if buf.len() < hdr_off + 12 {
+                        return Ok(None);
+                    }
+                    let right_child = u32::from_be_bytes([
+                        buf[hdr_off + 8],
+                        buf[hdr_off + 9],
+                        buf[hdr_off + 10],
+                        buf[hdr_off + 11],
+                    ]);
+                    let ptr_base = hdr_off + 12;
+                    let mut next_page = right_child;
+                    for i in 0..cell_count {
+                        let ptr_pos = ptr_base + i * 2;
+                        if ptr_pos + 2 > buf.len() {
+                            break;
+                        }
+                        let cell_off = u16::from_be_bytes([buf[ptr_pos], buf[ptr_pos + 1]]) as usize;
+                        if cell_off + 4 >= buf.len() {
+                            continue;
+                        }
+                        let left_child = u32::from_be_bytes([
+                            buf[cell_off],
+                            buf[cell_off + 1],
+                            buf[cell_off + 2],
+                            buf[cell_off + 3],
+                        ]);
+                        let Some((key_u64, _)) = read_sqlite_varint(&buf[cell_off + 4..]) else {
+                            continue;
+                        };
+                        if target_rowid <= (key_u64 as i64) {
+                            next_page = left_child;
+                            break;
+                        }
+                    }
+                    if next_page == 0 || next_page == current_page {
+                        return Ok(None);
+                    }
+                    current_page = next_page;
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
     /// Read WAL frame summaries from a companion `-wal` file if present.
     pub fn list_wal_frames(wal_path: &Path, limit: usize) -> Result<Vec<WalFrameSummary>, String> {
         let mut file =
@@ -270,5 +361,25 @@ impl PageAccess for SqlitePageReader {
             .map_err(|e| format!("read failed for page {page_number}: {e}"))?;
         let summary = self.summarize_page(page_number, &raw_bytes);
         Ok(PageData { summary, raw_bytes })
+    }
+}
+
+/// Decode a SQLite Huffman-style big-endian varint (1 to 9 bytes).
+fn read_sqlite_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    if buf.is_empty() {
+        return None;
+    }
+    let mut val: u64 = 0;
+    for (idx, &b) in buf.iter().take(8).enumerate() {
+        val = (val << 7) | u64::from(b & 0x7f);
+        if b & 0x80 == 0 {
+            return Some((val, idx + 1));
+        }
+    }
+    if buf.len() >= 9 {
+        val = (val << 8) | u64::from(buf[8]);
+        Some((val, 9))
+    } else {
+        None
     }
 }

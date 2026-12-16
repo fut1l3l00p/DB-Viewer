@@ -26,6 +26,8 @@ interface TableViewProps {
   onNext: () => void;
   onLoadMore: () => void;
   tzOffsetSecs: number;
+  onJumpRowToHex?: (row: RowData, rawOffset: number | null) => void;
+  onJumpRowToPage?: (row: RowData, rawOffset: number | null) => void;
 }
 
 const EPOCH_NAMES = [
@@ -113,12 +115,48 @@ export function TableView({
   onNext,
   onLoadMore,
   tzOffsetSecs,
+  onJumpRowToHex,
+  onJumpRowToPage,
 }: TableViewProps) {
   const fields = schema?.fields ?? [];
   const showRowid = schema?.rowid_column !== null && schema?.rowid_column !== undefined;
+  const rawOffsetColIndex = fields.findIndex((f) => f.name === 'raw_offset');
   const [epochOverrides, setEpochOverrides] = useState<Record<string, string>>({});
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    row: RowData;
+    rawOffset: number | null;
+  } | null>(null);
   const decodeCacheRef = useRef<Map<string, string | null>>(new Map());
   const [, forceTick] = useState(0);
+
+  useEffect(() => {
+    if (!contextMenu) {
+      return;
+    }
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
+
+  const extractRowRawOffset = (row: RowData): number | null => {
+    if (rawOffsetColIndex < 0) {
+      return null;
+    }
+    const cell = row.values[rawOffsetColIndex];
+    if (cell && cell.kind === 'Int' && cell.value >= 0) {
+      return cell.value;
+    }
+    return null;
+  };
 
   useEffect(() => {
     setEpochOverrides({});
@@ -214,8 +252,25 @@ export function TableView({
               </tr>
             </thead>
             <tbody>
-              {rows.map((row, rowIndex) => (
-                <tr key={row.rowid ?? `row-${rowIndex}`}>
+              {rows.map((row, rowIndex) => {
+                const rowRawOffset = extractRowRawOffset(row);
+                const canLocateRow = rowRawOffset !== null || row.rowid !== null;
+                return (
+                <tr
+                  key={row.rowid ?? `row-${rowIndex}`}
+                  onContextMenu={(event) => {
+                    if (!canLocateRow || (!onJumpRowToHex && !onJumpRowToPage)) {
+                      return;
+                    }
+                    event.preventDefault();
+                    setContextMenu({
+                      x: event.clientX,
+                      y: event.clientY,
+                      row,
+                      rawOffset: rowRawOffset,
+                    });
+                  }}
+                >
                   {showRowid ? (
                     <td className="rowid-col mono">{row.rowid ?? t('common.none')}</td>
                   ) : null}
@@ -257,12 +312,50 @@ export function TableView({
                     );
                   })}
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         )}
         {loading ? <div className="loading-overlay">{t('table.loading')}</div> : null}
       </div>
+      {contextMenu ? (
+        <div
+          className="row-context-menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {onJumpRowToHex ? (
+            <button
+              type="button"
+              onClick={() => {
+                const { row, rawOffset } = contextMenu;
+                setContextMenu(null);
+                onJumpRowToHex(row, rawOffset);
+              }}
+            >
+              在 Hex 视图中定位
+              {contextMenu.rawOffset !== null
+                ? ` (0x${contextMenu.rawOffset.toString(16)})`
+                : contextMenu.row.rowid !== null
+                  ? ` (rowid=${contextMenu.row.rowid})`
+                  : ''}
+            </button>
+          ) : null}
+          {onJumpRowToPage ? (
+            <button
+              type="button"
+              onClick={() => {
+                const { row, rawOffset } = contextMenu;
+                setContextMenu(null);
+                onJumpRowToPage(row, rawOffset);
+              }}
+            >
+              在页结构中查看
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <div className="pagination-bar">
         <div className="pagination-info">
           <span>{countLabel}</span>

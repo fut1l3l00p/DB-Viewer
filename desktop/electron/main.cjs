@@ -108,6 +108,9 @@ function registerIpcHandlers() {
   ipcMain.handle('fdbv:locate_offset', (_e, { sourceId, offset }) =>
     svc.locateOffset(sourceId, offset)
   );
+  ipcMain.handle('fdbv:locate_row', (_e, { sourceId, datasetId, rowid }) =>
+    svc.locateRow(sourceId, datasetId, rowid)
+  );
   ipcMain.handle('fdbv:decode_blob', (_e, { target, maxDepth }) =>
     svc.decodeBlob(target, maxDepth ?? 4)
   );
