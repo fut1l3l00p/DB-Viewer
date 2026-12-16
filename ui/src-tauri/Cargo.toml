@@ -22,3 +22,10 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+# Embed `ui/dist` into the standalone binary by default so release builds work
+# offline without a running Vite dev server. Pass `--no-default-features` when
+# pairing with `vite dev` on localhost:1420.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
