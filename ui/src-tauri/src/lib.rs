@@ -9,9 +9,10 @@ use forensic_db_core::CoreService;
 use forensic_db_filter::timestamp::{decode_timestamp, guess_candidate_epochs};
 use forensic_db_filter::TimestampEpoch;
 use forensic_db_service::{
-    CellValue, CountResult, DatasetId, DatasetSchema, DatasetSummary, FilterValidation, HashState,
-    OpenMode, PageResult, QueryId, QueryRequest, RawTarget, RowData, Service, SessionEvent,
-    SourceId, SourceInfo, TreeNode, VerifyReport, ViewMode,
+    ByteSearchHit, ByteSearchMode, CellValue, CountResult, DatasetId, DatasetSchema,
+    DatasetSummary, ExportFormat, ExportOptions, ExportResult, FilterValidation, HashState,
+    OpenMode, PageResult, QueryId, QueryRequest, RawTarget, RowData, SearchId, Service,
+    SessionEvent, SourceId, SourceInfo, TreeNode, VerifyReport, ViewMode,
 };
 use serde::Serialize;
 use tauri::ipc::Response;
@@ -233,6 +234,62 @@ fn get_session_log(
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command(rename_all = "snake_case")]
+fn byte_search(
+    state: SharedService<'_>,
+    target: RawTarget,
+    mode: ByteSearchMode,
+) -> Result<String, String> {
+    state
+        .byte_search(&target, mode)
+        .map(|search_id| search_id.to_string())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn search_hits(
+    state: SharedService<'_>,
+    search_id: String,
+    page: u32,
+    page_size: u32,
+) -> Result<PageResult<ByteSearchHit>, String> {
+    state
+        .search_hits(&SearchId::new(search_id), page, page_size)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn cancel_search(state: SharedService<'_>, search_id: String) -> Result<(), String> {
+    state
+        .cancel_search(&SearchId::new(search_id))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn export_dataset(
+    state: SharedService<'_>,
+    source_id: String,
+    dataset_id: String,
+    filter: Option<String>,
+    tz_offset_secs: Option<i32>,
+    format: ExportFormat,
+    options: ExportOptions,
+) -> Result<ExportResult, String> {
+    let query_id = state
+        .query(QueryRequest {
+            source_id: SourceId::new(source_id),
+            dataset_id: DatasetId::new(dataset_id),
+            filter,
+            sort: Vec::new(),
+            page_size: None,
+            tz_offset_secs,
+        })
+        .map_err(|error| error.to_string())?;
+    state
+        .export(&query_id, format, options)
+        .map_err(|error| error.to_string())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -260,7 +317,11 @@ pub fn run() {
             decode_timestamp_value,
             raw_size,
             raw_read_binary,
-            get_session_log
+            get_session_log,
+            byte_search,
+            search_hits,
+            cancel_search,
+            export_dataset
         ])
         .run(tauri::generate_context!())
         .expect("error while running ForensicDB Viewer");

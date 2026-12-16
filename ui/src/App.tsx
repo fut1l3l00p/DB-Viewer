@@ -8,6 +8,8 @@ import {
 
 import { api, isTauriRuntime } from './api';
 import { AppearanceModal } from './components/AppearanceModal';
+import { ByteSearchModal } from './components/ByteSearchModal';
+import { ExportModal } from './components/ExportModal';
 import { HexView, HEX_PAGE_SIZE } from './components/HexView';
 import { InspectorPanel, type InspectorSelection } from './components/InspectorPanel';
 import { SessionLogModal } from './components/SessionLogModal';
@@ -136,6 +138,9 @@ export default function App() {
   const [sessionEvents, setSessionEvents] = useState<SessionEvent[]>([]);
   const [sessionLoading, setSessionLoading] = useState(false);
 
+  const [byteSearchOpen, setByteSearchOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+
   const [theme, setTheme] = useState<ThemeDefinition>(() => loadStoredTheme());
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [layout, setLayout] = useState<LayoutPreferences>(() => loadLayoutPrefs());
@@ -143,6 +148,7 @@ export default function App() {
   const [dragOverFile, setDragOverFile] = useState(false);
   const dragStartRef = useRef<{ x: number; startWidth: number } | null>(null);
   const openPathRef = useRef<(rawPath: string) => Promise<void>>(async () => {});
+  const pickFileRef = useRef<() => Promise<void>>(async () => {});
 
   const handleThemeChange = (next: ThemeDefinition) => {
     setTheme(next);
@@ -231,6 +237,7 @@ export default function App() {
   }, []);
 
   const activeSource = sources.find((source) => source.id === activeSourceId) ?? null;
+  const activeDataset = datasets.find((dataset) => dataset.id === activeDatasetId) ?? null;
   const schemaReady =
     schema !== null &&
     schema.source_id === activeSourceId &&
@@ -649,6 +656,52 @@ export default function App() {
       setError(t('error.operationFailed', { message: errorMessage(pickError) }));
     }
   };
+  pickFileRef.current = handlePickFile;
+
+  // Global keyboard shortcuts: Ctrl+O / Ctrl+F / Ctrl+Shift+F / Ctrl+E / Escape.
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      const ctrl = event.ctrlKey || event.metaKey;
+      if (ctrl && !event.shiftKey && key === 'o') {
+        event.preventDefault();
+        void pickFileRef.current();
+        return;
+      }
+      if (ctrl && !event.shiftKey && key === 'f') {
+        event.preventDefault();
+        filterInputRef.current?.focus();
+        return;
+      }
+      if (ctrl && event.shiftKey && key === 'f') {
+        if (activeSource) {
+          event.preventDefault();
+          setByteSearchOpen(true);
+        }
+        return;
+      }
+      if (ctrl && !event.shiftKey && key === 'e') {
+        if (activeSource && activeDatasetId) {
+          event.preventDefault();
+          setExportOpen(true);
+        }
+        return;
+      }
+      if (key === 'escape') {
+        if (byteSearchOpen || exportOpen || sessionOpen || appearanceOpen) {
+          event.preventDefault();
+          setByteSearchOpen(false);
+          setExportOpen(false);
+          setSessionOpen(false);
+          setAppearanceOpen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [activeSource, activeDatasetId, byteSearchOpen, exportOpen, sessionOpen, appearanceOpen]);
 
   const handleCloseSource = async (sourceId: string) => {
     setError(null);
@@ -657,6 +710,8 @@ export default function App() {
       const list = await api.listSources();
       setSources(list);
       if (activeSourceId === sourceId) {
+        setByteSearchOpen(false);
+        setExportOpen(false);
         setActiveSourceId(list.length > 0 ? list[0].id : null);
         if (list.length === 0) {
           setPathInput('');
@@ -857,6 +912,13 @@ export default function App() {
     setView('hex');
   };
 
+  const handleJumpToHex = (target: RawTarget, offset: number) => {
+    setByteSearchOpen(false);
+    setHexTarget(target);
+    setHexOffset(offset);
+    setView('hex');
+  };
+
   const inspectorSelection: InspectorSelection | null =
     selectedCell && schema && schema.fields[selectedCell.colIndex]
       ? {
@@ -869,7 +931,9 @@ export default function App() {
   const hexTargetLabel =
     hexTarget && 'Blob' in hexTarget
       ? t('hex.targetBlob', { id: hexTarget.Blob })
-      : t('hex.targetMain');
+      : hexTarget && 'SourceWal' in hexTarget
+        ? t('hex.targetWal')
+        : t('hex.targetMain');
 
   const filterInvalid =
     filterInput.trim().length > 0 &&
@@ -973,6 +1037,22 @@ export default function App() {
           disabled={!activeSource}
         >
           {t('top.verify')}
+        </button>
+        <button
+          type="button"
+          className="btn-soft"
+          onClick={() => setByteSearchOpen(true)}
+          disabled={!activeSource}
+        >
+          {t('top.byteSearch')}
+        </button>
+        <button
+          type="button"
+          className="btn-soft"
+          onClick={() => setExportOpen(true)}
+          disabled={!activeSource || !activeDatasetId}
+        >
+          {t('top.export')}
         </button>
         <button type="button" className="btn-soft" onClick={() => setSessionOpen(true)}>
           {t('top.sessionLog')}
@@ -1314,6 +1394,25 @@ export default function App() {
           theme={theme}
           onChange={handleThemeChange}
           onClose={() => setAppearanceOpen(false)}
+        />
+      ) : null}
+
+      {byteSearchOpen && activeSource ? (
+        <ByteSearchModal
+          sourceId={activeSource.id}
+          onClose={() => setByteSearchOpen(false)}
+          onJumpToHex={handleJumpToHex}
+        />
+      ) : null}
+
+      {exportOpen && activeSource && activeDatasetId ? (
+        <ExportModal
+          sourceId={activeSource.id}
+          datasetId={activeDatasetId}
+          datasetName={activeDataset?.name ?? activeDatasetId}
+          filter={appliedFilter}
+          tzOffsetSecs={tzOffsetSecs}
+          onClose={() => setExportOpen(false)}
         />
       ) : null}
 

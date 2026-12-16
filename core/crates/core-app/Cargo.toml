@@ -10,6 +10,9 @@ forensic-db-filter = { path = "../filter" }
 forensic-db-evidence = { path = "../evidence" }
 forensic-db-format-sqlite = { path = "../format-sqlite" }
 forensic-db-format-plist = { path = "../format-plist" }
+forensic-db-byte-search = { path = "../byte-search" }
+forensic-db-export = { path = "../export" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

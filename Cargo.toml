@@ -4,6 +4,8 @@ exclude = ["spikes/spike2-sqlcipher", "spikes/spike3-tauri-ipc", "spikes/spike5-
 members = [
     "core/crates/service",
     "core/crates/filter",
+    "core/crates/byte-search",
+    "core/crates/export",
     "core/crates/evidence",
     "core/crates/format-plist",
     "core/crates/format-sqlite",

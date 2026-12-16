@@ -156,6 +156,47 @@ export type RawTarget =
   | { SourceWal: SourceId }
   | { Blob: BlobRefId };
 
+export type ByteSearchMode =
+  | {
+      Text: {
+        pattern: string;
+        encodings: string[];
+        ascii_case_insensitive: boolean;
+      };
+    }
+  | { HexPattern: { pattern: string } }
+  | { ByteRegex: { pattern: string; max_match_len: number } };
+
+export interface ByteSearchHit {
+  offset: number;
+  len: number;
+  encoding: string | null;
+  preview_hex: string;
+  region: string | null;
+}
+
+export type ExportFormat = 'Csv' | 'JsonLines';
+
+export type BlobExportMode = 'Hex' | 'Base64' | 'Skip';
+
+export interface ExportOptions {
+  output_path: string | null;
+  include_metadata_header: boolean;
+  include_decoded_timestamps: boolean;
+  timezone: string;
+  blob_mode: BlobExportMode;
+  limit: number | null;
+}
+
+export interface ExportResult {
+  path: string;
+  format: ExportFormat;
+  row_count: number;
+  bytes_written: number;
+  sha256: string | null;
+  meta_path: string | null;
+}
+
 export interface SessionEvent {
   ts_utc: string;
   source_id: SourceId | null;

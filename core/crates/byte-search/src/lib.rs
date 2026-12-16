@@ -1,0 +1,665 @@
+//! Chunked byte-level search over evidence byte streams.
+//!
+//! Supports encoded text search (with optional ASCII-range case folding),
+//! hexadecimal byte patterns with `??` wildcards, and byte regular
+//! expressions. Searches stream through the input in fixed-size chunks with
+//! an overlap so cross-boundary matches are found exactly once.
+
+use std::collections::HashSet;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use forensic_db_service::{ByteSearchHit, ByteSearchMode, ServiceError};
+use memchr::memmem::Finder;
+use regex::bytes::Regex;
+use serde::{Deserialize, Serialize};
+
+/// Options controlling chunked scanning and hit limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchOptions {
+    /// Number of new bytes read from the input per iteration.
+    pub chunk_size: usize,
+    /// Maximum number of hits returned across the whole search.
+    pub max_hits: usize,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            chunk_size: 4 * 1024 * 1024,
+            max_hits: 100_000,
+        }
+    }
+}
+
+const DEFAULT_REGEX_MAX_LEN: usize = 4096;
+const HARD_REGEX_MAX_LEN: usize = 65_536;
+const PREVIEW_CONTEXT: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncKind {
+    Utf8,
+    Ascii,
+    Utf16Le,
+    Utf16Be,
+    Latin1,
+}
+
+impl EncKind {
+    fn parse(name: &str) -> Option<(String, Self)> {
+        let normalized = name.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "utf-8" | "utf8" => Some(("utf-8".to_string(), Self::Utf8)),
+            "ascii" | "us-ascii" => Some(("ascii".to_string(), Self::Ascii)),
+            "utf-16le" | "utf16le" => Some(("utf-16le".to_string(), Self::Utf16Le)),
+            "utf-16be" | "utf16be" => Some(("utf-16be".to_string(), Self::Utf16Be)),
+            "latin-1" | "latin1" | "iso-8859-1" => Some(("latin-1".to_string(), Self::Latin1)),
+            _ => None,
+        }
+    }
+
+    fn encode_pattern(self, pattern: &str) -> Result<Vec<u8>, ServiceError> {
+        match self {
+            Self::Utf8 => Ok(pattern.as_bytes().to_vec()),
+            Self::Ascii => {
+                if !pattern.is_ascii() {
+                    return Err(ServiceError::InvalidArgument(
+                        "ascii encoding requires an ASCII-only pattern".to_string(),
+                    ));
+                }
+                Ok(pattern.as_bytes().to_vec())
+            }
+            Self::Latin1 => {
+                let mut out = Vec::with_capacity(pattern.len());
+                for ch in pattern.chars() {
+                    let code = ch as u32;
+                    if code > 0xFF {
+                        return Err(ServiceError::InvalidArgument(format!(
+                            "latin-1 encoding cannot represent character U+{code:04X}"
+                        )));
+                    }
+                    out.push(code as u8);
+                }
+                Ok(out)
+            }
+            Self::Utf16Le => {
+                let mut out = Vec::with_capacity(pattern.len() * 2);
+                for unit in pattern.encode_utf16() {
+                    out.extend_from_slice(&unit.to_le_bytes());
+                }
+                Ok(out)
+            }
+            Self::Utf16Be => {
+                let mut out = Vec::with_capacity(pattern.len() * 2);
+                for unit in pattern.encode_utf16() {
+                    out.extend_from_slice(&unit.to_be_bytes());
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Fold ASCII letters to lowercase while preserving the encoding's code-unit
+/// layout. Non-ASCII bytes are left untouched.
+fn fold_ascii(input: &[u8], kind: EncKind) -> Vec<u8> {
+    match kind {
+        EncKind::Utf8 | EncKind::Ascii | EncKind::Latin1 => input
+            .iter()
+            .map(|&b| if b.is_ascii_uppercase() { b + 32 } else { b })
+            .collect(),
+        EncKind::Utf16Le => {
+            let mut out = input.to_vec();
+            if out.len() < 2 {
+                return out;
+            }
+            // Fold ASCII-range code units at any byte alignment.
+            for i in 0..out.len() - 1 {
+                if (0x41..=0x5A).contains(&out[i]) && out[i + 1] == 0x00 {
+                    out[i] += 0x20;
+                }
+            }
+            out
+        }
+        EncKind::Utf16Be => {
+            let mut out = input.to_vec();
+            if out.len() < 2 {
+                return out;
+            }
+            // Fold ASCII-range code units at any byte alignment.
+            for i in 0..out.len() - 1 {
+                if out[i] == 0x00 && (0x41..=0x5A).contains(&out[i + 1]) {
+                    out[i + 1] += 0x20;
+                }
+            }
+            out
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TextNeedle {
+    encoding: String,
+    kind: EncKind,
+    needle: Vec<u8>,
+    finder: Finder<'static>,
+    fold: bool,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledMode {
+    Text {
+        needles: Vec<TextNeedle>,
+        overlap: usize,
+    },
+    Hex {
+        pattern: Vec<Option<u8>>,
+        overlap: usize,
+    },
+    Regex {
+        regex: Regex,
+        max_match_len: usize,
+        overlap: usize,
+    },
+}
+
+impl CompiledMode {
+    fn compile(mode: &ByteSearchMode) -> Result<Self, ServiceError> {
+        match mode {
+            ByteSearchMode::Text {
+                pattern,
+                encodings,
+                ascii_case_insensitive,
+            } => {
+                if pattern.is_empty() {
+                    return Err(ServiceError::InvalidArgument(
+                        "text search pattern must not be empty".to_string(),
+                    ));
+                }
+                let requested: Vec<String> = if encodings.is_empty() {
+                    vec!["utf-8".to_string()]
+                } else {
+                    encodings.clone()
+                };
+                let mut needles = Vec::with_capacity(requested.len());
+                let mut max_len = 0usize;
+                for name in &requested {
+                    let (canonical, kind) = EncKind::parse(name).ok_or_else(|| {
+                        ServiceError::InvalidArgument(format!(
+                            "unsupported text encoding: {name}"
+                        ))
+                    })?;
+                    let encoded = kind.encode_pattern(pattern)?;
+                    let needle = if *ascii_case_insensitive {
+                        fold_ascii(&encoded, kind)
+                    } else {
+                        encoded
+                    };
+                    max_len = max_len.max(needle.len());
+                    let finder = Finder::new(&needle).into_owned();
+                    needles.push(TextNeedle {
+                        encoding: canonical,
+                        kind,
+                        needle,
+                        finder,
+                        fold: *ascii_case_insensitive,
+                    });
+                }
+                Ok(Self::Text {
+                    needles,
+                    overlap: max_len.saturating_sub(1),
+                })
+            }
+            ByteSearchMode::HexPattern { pattern } => {
+                let parsed = parse_hex_pattern(pattern)?;
+                let overlap = parsed.len().saturating_sub(1);
+                Ok(Self::Hex {
+                    pattern: parsed,
+                    overlap,
+                })
+            }
+            ByteSearchMode::ByteRegex {
+                pattern,
+                max_match_len,
+            } => {
+                if pattern.is_empty() {
+                    return Err(ServiceError::InvalidArgument(
+                        "byte regex pattern must not be empty".to_string(),
+                    ));
+                }
+                let limit = if *max_match_len == 0 {
+                    DEFAULT_REGEX_MAX_LEN
+                } else {
+                    (*max_match_len).min(HARD_REGEX_MAX_LEN)
+                };
+                let regex = regex::bytes::RegexBuilder::new(pattern)
+                    .size_limit(64 * 1024 * 1024)
+                    .build()
+                    .map_err(|err| {
+                        ServiceError::InvalidArgument(format!("invalid byte regex: {err}"))
+                    })?;
+                Ok(Self::Regex {
+                    regex,
+                    max_match_len: limit,
+                    overlap: limit.saturating_sub(1),
+                })
+            }
+        }
+    }
+
+    fn overlap(&self) -> usize {
+        match self {
+            Self::Text { overlap, .. } => *overlap,
+            Self::Hex { overlap, .. } => *overlap,
+            Self::Regex { overlap, .. } => *overlap,
+        }
+    }
+}
+
+fn parse_hex_pattern(pattern: &str) -> Result<Vec<Option<u8>>, ServiceError> {
+    let compact: Vec<char> = pattern.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return Err(ServiceError::InvalidArgument(
+            "hex pattern must not be empty".to_string(),
+        ));
+    }
+    if !compact.len().is_multiple_of(2) {
+        return Err(ServiceError::InvalidArgument(
+            "hex pattern must contain an even number of digits".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(compact.len() / 2);
+    for pair in compact.chunks(2) {
+        let token: String = pair.iter().collect();
+        if token == "??" {
+            out.push(None);
+        } else if token.contains('?') {
+            return Err(ServiceError::InvalidArgument(format!(
+                "invalid hex wildcard token: {token}"
+            )));
+        } else {
+            let byte = u8::from_str_radix(&token, 16).map_err(|_| {
+                ServiceError::InvalidArgument(format!("invalid hex byte: {token}"))
+            })?;
+            out.push(Some(byte));
+        }
+    }
+    Ok(out)
+}
+
+fn preview_hex(window: &[u8], start: usize, len: usize) -> String {
+    let end = start.saturating_add(len).min(window.len());
+    let from = start.saturating_sub(PREVIEW_CONTEXT);
+    let to = end.saturating_add(PREVIEW_CONTEXT).min(window.len());
+    let mut out = String::with_capacity((to - from) * 2);
+    for byte in &window[from..to] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn matches_wildcard(window: &[u8], start: usize, pattern: &[Option<u8>]) -> bool {
+    pattern
+        .iter()
+        .enumerate()
+        .all(|(idx, expected)| match expected {
+            Some(byte) => window[start + idx] == *byte,
+            None => true,
+        })
+}
+
+fn search_window(
+    compiled: &CompiledMode,
+    window: &[u8],
+    window_start: u64,
+) -> Result<Vec<(u64, usize, Option<String>)>, ServiceError> {
+    let mut found = Vec::new();
+    match compiled {
+        CompiledMode::Text { needles, .. } => {
+            for needle in needles {
+                if needle.fold {
+                    let folded_window = fold_ascii(window, needle.kind);
+                    for start in needle.finder.find_iter(&folded_window) {
+                        found.push((
+                            window_start + start as u64,
+                            needle.needle.len(),
+                            Some(needle.encoding.clone()),
+                        ));
+                    }
+                } else {
+                    for start in needle.finder.find_iter(window) {
+                        found.push((
+                            window_start + start as u64,
+                            needle.needle.len(),
+                            Some(needle.encoding.clone()),
+                        ));
+                    }
+                }
+            }
+        }
+        CompiledMode::Hex { pattern, .. } => {
+            let plen = pattern.len();
+            if plen == 0 || window.len() < plen {
+                return Ok(found);
+            }
+            let candidate_count = window.len() - plen + 1;
+            if let Some((anchor_idx, anchor_byte)) = pattern
+                .iter()
+                .enumerate()
+                .find_map(|(idx, byte)| byte.map(|b| (idx, b)))
+            {
+                let mut next_start = 0usize;
+                while next_start < candidate_count {
+                    let search_from = next_start + anchor_idx;
+                    let search_to = candidate_count - 1 + anchor_idx + 1;
+                    if search_from >= search_to || search_to > window.len() {
+                        break;
+                    }
+                    let Some(rel) =
+                        memchr::memchr(anchor_byte, &window[search_from..search_to])
+                    else {
+                        break;
+                    };
+                    let candidate = next_start + rel;
+                    if candidate < candidate_count
+                        && matches_wildcard(window, candidate, pattern)
+                    {
+                        found.push((
+                            window_start + candidate as u64,
+                            plen,
+                            None,
+                        ));
+                    }
+                    next_start = candidate + 1;
+                }
+            } else {
+                for candidate in 0..candidate_count {
+                    found.push((window_start + candidate as u64, plen, None));
+                }
+            }
+        }
+        CompiledMode::Regex {
+            regex,
+            max_match_len,
+            ..
+        } => {
+            for matched in regex.find_iter(window) {
+                if matched.len() > *max_match_len {
+                    return Err(ServiceError::InvalidArgument(format!(
+                        "regex match of length {} exceeds max_match_len {}",
+                        matched.len(),
+                        max_match_len
+                    )));
+                }
+                found.push((
+                    window_start + matched.start() as u64,
+                    matched.len(),
+                    None,
+                ));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    Ok(found)
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn ensure_options(options: &SearchOptions) -> Result<(), ServiceError> {
+    if options.chunk_size == 0 {
+        return Err(ServiceError::InvalidArgument(
+            "chunk_size must be greater than zero".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn search_compiled<R: Read + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    compiled: &CompiledMode,
+    options: &SearchOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<ByteSearchHit>, ServiceError> {
+    ensure_options(options)?;
+    reader.seek(SeekFrom::Start(0))?;
+
+    let overlap = compiled.overlap();
+    let mut tail: Vec<u8> = Vec::new();
+    let mut hits: Vec<ByteSearchHit> = Vec::new();
+    let mut seen: HashSet<(u64, Option<String>)> = HashSet::new();
+    let mut buffer = vec![0u8; options.chunk_size];
+    let mut read_pos = 0u64;
+
+    while read_pos < total_size {
+        if is_cancelled(cancel) {
+            return Err(ServiceError::Cancelled("byte search cancelled".to_string()));
+        }
+        let to_read = (total_size - read_pos).min(options.chunk_size as u64) as usize;
+        let mut filled = 0usize;
+        while filled < to_read {
+            match reader.read(&mut buffer[filled..to_read]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+
+        let mut window = Vec::with_capacity(tail.len() + filled);
+        window.extend_from_slice(&tail);
+        window.extend_from_slice(&buffer[..filled]);
+        let window_start = read_pos - tail.len() as u64;
+
+        let found = search_window(compiled, &window, window_start)?;
+        for (offset, len, encoding) in found {
+            let key = (offset, encoding.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            if hits.len() >= options.max_hits {
+                return Ok(hits);
+            }
+            let local_start = (offset - window_start) as usize;
+            hits.push(ByteSearchHit {
+                offset,
+                len,
+                encoding,
+                preview_hex: preview_hex(&window, local_start, len),
+                region: None,
+            });
+        }
+
+        let keep = overlap.min(window.len());
+        if keep == 0 {
+            tail.clear();
+        } else {
+            tail = window[window.len() - keep..].to_vec();
+        }
+        read_pos += filled as u64;
+    }
+
+    Ok(hits)
+}
+
+/// Search a seekable reader of `total_size` bytes using chunked overlap
+/// scanning.
+pub fn search_reader<R: Read + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    mode: &ByteSearchMode,
+    options: &SearchOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<ByteSearchHit>, ServiceError> {
+    let compiled = CompiledMode::compile(mode)?;
+    search_compiled(reader, total_size, &compiled, options, cancel)
+}
+
+/// Convenience wrapper that searches an in-memory byte slice.
+pub fn search_bytes(
+    data: &[u8],
+    mode: &ByteSearchMode,
+    options: &SearchOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<ByteSearchHit>, ServiceError> {
+    let mut cursor = Cursor::new(data);
+    search_reader(&mut cursor, data.len() as u64, mode, options, cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(chunk_size: usize, max_hits: usize) -> SearchOptions {
+        SearchOptions {
+            chunk_size,
+            max_hits,
+        }
+    }
+
+    #[test]
+    fn text_multi_encoding_and_ascii_case_folding() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"xxAbxx");
+        let le: Vec<u8> = "aB".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let be: Vec<u8> = "AB".encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+        data.extend_from_slice(&le);
+        data.push(0xFF);
+        data.extend_from_slice(&be);
+
+        let mode = ByteSearchMode::Text {
+            pattern: "ab".to_string(),
+            encodings: vec![
+                "utf-8".to_string(),
+                "utf-16le".to_string(),
+                "utf-16be".to_string(),
+            ],
+            ascii_case_insensitive: true,
+        };
+        let hits = search_bytes(&data, &mode, &SearchOptions::default(), None).unwrap();
+        assert_eq!(hits.len(), 3);
+        let encs: Vec<&str> = hits
+            .iter()
+            .map(|h| h.encoding.as_deref().unwrap())
+            .collect();
+        assert!(encs.contains(&"utf-8"));
+        assert!(encs.contains(&"utf-16le"));
+        assert!(encs.contains(&"utf-16be"));
+        assert_eq!(hits[0].offset, 2);
+        assert_eq!(hits[0].len, 2);
+
+        // Default encoding is UTF-8, and matching is case-sensitive by default.
+        let sensitive = ByteSearchMode::Text {
+            pattern: "Ab".to_string(),
+            encodings: vec![],
+            ascii_case_insensitive: false,
+        };
+        let hits = search_bytes(b"xxAbxxab", &sensitive, &SearchOptions::default(), None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, 2);
+        assert_eq!(hits[0].encoding.as_deref(), Some("utf-8"));
+    }
+
+    #[test]
+    fn latin1_encoding_finds_non_ascii_text() {
+        let data = [0x00, b'c', b'a', b'f', 0xE9, 0x00];
+        let mode = ByteSearchMode::Text {
+            pattern: "café".to_string(),
+            encodings: vec!["latin-1".to_string()],
+            ascii_case_insensitive: false,
+        };
+        let hits = search_bytes(&data, &mode, &SearchOptions::default(), None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, 1);
+        assert_eq!(hits[0].len, 4);
+        assert_eq!(hits[0].encoding.as_deref(), Some("latin-1"));
+    }
+
+    #[test]
+    fn hex_wildcard_pattern() {
+        let data = b"xxSQLite format 3\0yy";
+        for (pattern, expected_len) in [("53 51 ?? 69 74 65", 6), ("5351??69", 4)] {
+            let mode = ByteSearchMode::HexPattern {
+                pattern: pattern.to_string(),
+            };
+            let hits = search_bytes(data, &mode, &SearchOptions::default(), None).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].offset, 2);
+            assert_eq!(hits[0].len, expected_len);
+            assert_eq!(hits[0].encoding, None);
+        }
+    }
+
+    #[test]
+    fn byte_regex_and_max_match_len() {
+        let mode = ByteSearchMode::ByteRegex {
+            pattern: "[0-9]+".to_string(),
+            max_match_len: 16,
+        };
+        let hits = search_bytes(b"abc-12345-xyz", &mode, &SearchOptions::default(), None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, 4);
+        assert_eq!(hits[0].len, 5);
+        assert_eq!(hits[0].encoding, None);
+
+        let too_long = ByteSearchMode::ByteRegex {
+            pattern: "a+".to_string(),
+            max_match_len: 4,
+        };
+        let data = vec![b'a'; 16];
+        let err = search_bytes(&data, &too_long, &SearchOptions::default(), None).unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn cross_chunk_boundary_is_found_once() {
+        let mut data = vec![b'.'; 40];
+        data[14..20].copy_from_slice(b"NEEDLE");
+        let mode = ByteSearchMode::Text {
+            pattern: "NEEDLE".to_string(),
+            encodings: vec!["utf-8".to_string()],
+            ascii_case_insensitive: false,
+        };
+        let options = opts(16, 100);
+        let mut cursor = Cursor::new(&data);
+        let hits = search_reader(&mut cursor, data.len() as u64, &mode, &options, None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, 14);
+        assert_eq!(hits[0].len, 6);
+    }
+
+    #[test]
+    fn invalid_hex_is_rejected() {
+        for pattern in ["5", "zz", "5g", "?? ?", ""] {
+            let mode = ByteSearchMode::HexPattern {
+                pattern: pattern.to_string(),
+            };
+            let err = search_bytes(b"data", &mode, &SearchOptions::default(), None).unwrap_err();
+            assert!(matches!(err, ServiceError::InvalidArgument(_)));
+        }
+    }
+
+    #[test]
+    fn cancellation_returns_cancelled() {
+        let cancel = AtomicBool::new(true);
+        let mode = ByteSearchMode::Text {
+            pattern: "abc".to_string(),
+            encodings: vec![],
+            ascii_case_insensitive: false,
+        };
+        let err = search_bytes(
+            b"some abc bytes",
+            &mode,
+            &SearchOptions::default(),
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ServiceError::Cancelled(_)));
+    }
+}

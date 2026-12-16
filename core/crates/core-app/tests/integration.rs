@@ -612,3 +612,268 @@ fn filter_query_on_plist_streams_and_counts_type_mismatches() {
     service.close(&info.id).expect("close");
     assert_unchanged(&path, &before);
 }
+
+
+mod m3_wiring_tests {
+    use std::fs;
+    use std::path::Path;
+    use std::time::SystemTime;
+
+    use forensic_db_core::CoreService;
+    use forensic_db_service::{
+        BlobExportMode, ByteSearchMode, DatasetId, ExportFormat, ExportOptions, OpenMode,
+        QueryRequest, RawTarget, Service, SortDir, SortSpec,
+    };
+    use rusqlite::Connection;
+    use sha2::{Digest, Sha256};
+    use tempfile::tempdir;
+
+    fn work_copy_mode(dir: &Path) -> OpenMode {
+        OpenMode::WorkingCopy {
+            copy_dir: Some(dir.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn sha256_file(path: &Path) -> String {
+        let bytes = fs::read(path).unwrap();
+        let digest = Sha256::digest(&bytes);
+        let mut out = String::new();
+        for byte in digest {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+
+    fn mtime(path: &Path) -> SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn byte_search_finds_wal_db_header_and_encoded_payloads_without_touching_original() {
+        let dir = tempdir().unwrap();
+        let evidence = dir.path().join("wal_evidence.db");
+        let conn = Connection::open(&evidence).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE events (
+                id INTEGER PRIMARY KEY,
+                note TEXT,
+                payload BLOB
+             );
+             INSERT INTO events (id, note, payload)
+                VALUES (1, 'synthetic_utf8_payload', X'0001FF41');",
+        )
+        .unwrap();
+        let utf16: Vec<u8> = "synthetic_utf16le_payload"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        conn.execute(
+            "INSERT INTO events (id, note, payload) VALUES (?1, ?2, ?3)",
+            rusqlite::params![2, "second", utf16],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO events (id, note, payload) VALUES (?1, ?2, ?3)",
+            rusqlite::params![3, "wal_only_row", Vec::<u8>::new()],
+        )
+        .unwrap();
+        let wal_path = evidence.with_file_name("wal_evidence.db-wal");
+        assert!(wal_path.exists(), "fixture must have a -wal companion");
+
+        let before_hash = sha256_file(&evidence);
+        let before_mtime = mtime(&evidence);
+        let wal_before_hash = sha256_file(&wal_path);
+
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let service = CoreService::new(Some(work.clone())).unwrap();
+        let info = service
+            .open(&evidence.to_string_lossy(), work_copy_mode(&work))
+            .unwrap();
+
+        let search_id = service
+            .byte_search(
+                &RawTarget::SourceMain(info.id.clone()),
+                ByteSearchMode::HexPattern {
+                    pattern: "53 51 ?? 69 74 65".to_string(),
+                },
+            )
+            .unwrap();
+        let page = service.search_hits(&search_id, 0, 50).unwrap();
+        assert!(
+            page.rows.iter().any(|hit| hit.offset == 0),
+            "expected hex wildcard hit at offset 0, got {:?}",
+            page.rows
+        );
+
+        let search_id = service
+            .byte_search(
+                &RawTarget::SourceMain(info.id.clone()),
+                ByteSearchMode::Text {
+                    pattern: "synthetic_utf8_payload".to_string(),
+                    encodings: vec!["utf-8".to_string()],
+                    ascii_case_insensitive: false,
+                },
+            )
+            .unwrap();
+        let page = service.search_hits(&search_id, 0, 50).unwrap();
+        assert!(
+            page.rows.iter().any(|hit| hit.offset > 0 && hit.len > 0),
+            "expected UTF-8 synthetic payload hit, got {:?}",
+            page.rows
+        );
+
+        let search_id = service
+            .byte_search(
+                &RawTarget::SourceMain(info.id.clone()),
+                ByteSearchMode::Text {
+                    pattern: "synthetic_utf16le_payload".to_string(),
+                    encodings: vec!["utf-16le".to_string()],
+                    ascii_case_insensitive: false,
+                },
+            )
+            .unwrap();
+        let page = service.search_hits(&search_id, 0, 50).unwrap();
+        assert!(
+            page.rows.iter().any(|hit| hit.offset > 0 && hit.len > 0),
+            "expected UTF-16LE synthetic payload hit, got {:?}",
+            page.rows
+        );
+
+        service.close(&info.id).unwrap();
+        assert_eq!(sha256_file(&evidence), before_hash);
+        assert_eq!(mtime(&evidence), before_mtime);
+        assert_eq!(sha256_file(&wal_path), wal_before_hash);
+        drop(conn);
+    }
+
+    #[test]
+    fn export_filtered_query_writes_csv_and_jsonl_with_provenance_and_log() {
+        let dir = tempdir().unwrap();
+        let evidence = dir.path().join("export_evidence.db");
+        {
+            let conn = Connection::open(&evidence).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE events (
+                    id INTEGER PRIMARY KEY,
+                    label TEXT,
+                    payload BLOB
+                );",
+            )
+            .unwrap();
+            for id in 10..=15 {
+                conn.execute(
+                    "INSERT INTO events (id, label, payload) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![id, format!("row-{id}"), vec![id as u8, 0xFF]],
+                )
+                .unwrap();
+            }
+        }
+        let before_hash = sha256_file(&evidence);
+        let before_mtime = mtime(&evidence);
+
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let service = CoreService::new(Some(work.clone())).unwrap();
+        let info = service
+            .open(&evidence.to_string_lossy(), work_copy_mode(&work))
+            .unwrap();
+        service.wait_hash(&info.id).unwrap();
+
+        let query_id = service
+            .query(QueryRequest {
+                source_id: info.id.clone(),
+                dataset_id: DatasetId::new("events"),
+                filter: Some("id >= 11".to_string()),
+                sort: vec![SortSpec {
+                    field: "id".to_string(),
+                    dir: SortDir::Asc,
+                }],
+                page_size: Some(20),
+                tz_offset_secs: Some(28_800),
+            })
+            .unwrap();
+
+        let csv_path = dir.path().join("out.csv");
+        let csv_options = ExportOptions {
+            output_path: Some(csv_path.to_string_lossy().into_owned()),
+            include_metadata_header: false,
+            include_decoded_timestamps: false,
+            timezone: "UTC+8".to_string(),
+            blob_mode: BlobExportMode::Hex,
+            limit: None,
+        };
+        let csv_result = service
+            .export(&query_id, ExportFormat::Csv, csv_options)
+            .unwrap();
+        assert_eq!(csv_result.format, ExportFormat::Csv);
+        assert_eq!(csv_result.row_count, 5);
+        let raw = fs::read(&csv_path).unwrap();
+        assert!(raw.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let text = String::from_utf8(raw[3..].to_vec()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0], "id,label,payload");
+        let ids: Vec<i64> = lines[1..]
+            .iter()
+            .map(|line| line.split(',').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(ids, vec![11, 12, 13, 14, 15]);
+        let meta_path = csv_result.meta_path.clone().unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_eq!(meta["original_path"].as_str(), Some(info.path.as_str()));
+        assert_eq!(meta["dataset"].as_str(), Some("events"));
+        assert_eq!(meta["filter"].as_str(), Some("id >= 11"));
+        assert_eq!(meta["tz_offset_secs"].as_i64(), Some(28_800));
+        assert_eq!(meta["row_count"].as_u64(), Some(5));
+        assert!(meta["sha256"].as_str().is_some());
+        assert!(!meta["exported_at_utc"].as_str().unwrap().is_empty());
+        assert!(!meta["tool_version"].as_str().unwrap().is_empty());
+
+        let jsonl_path = dir.path().join("out.jsonl");
+        let jsonl_options = ExportOptions {
+            output_path: Some(jsonl_path.to_string_lossy().into_owned()),
+            include_metadata_header: false,
+            include_decoded_timestamps: false,
+            timezone: "UTC+8".to_string(),
+            blob_mode: BlobExportMode::Base64,
+            limit: None,
+        };
+        let jsonl_result = service
+            .export(&query_id, ExportFormat::JsonLines, jsonl_options)
+            .unwrap();
+        assert_eq!(jsonl_result.format, ExportFormat::JsonLines);
+        assert_eq!(jsonl_result.row_count, 5);
+        assert!(jsonl_result.meta_path.is_none());
+        let jsonl_text = fs::read_to_string(&jsonl_path).unwrap();
+        let json_lines: Vec<&str> = jsonl_text.lines().collect();
+        assert_eq!(json_lines.len(), 6);
+        let first: serde_json::Value = serde_json::from_str(json_lines[0]).unwrap();
+        assert_eq!(first["_meta"]["dataset"].as_str(), Some("events"));
+        assert_eq!(first["_meta"]["filter"].as_str(), Some("id >= 11"));
+        assert_eq!(first["_meta"]["row_count"].as_u64(), Some(5));
+        let mut json_ids = Vec::new();
+        for line in &json_lines[1..] {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            json_ids.push(row["id"].as_i64().unwrap());
+            assert!(row["payload"].is_string());
+        }
+        assert_eq!(json_ids, vec![11, 12, 13, 14, 15]);
+
+        let events = service.session_log(Some(&info.id)).unwrap();
+        let log_json = serde_json::to_string(&events).unwrap();
+        assert!(
+            log_json.matches("\"export\"").count() >= 2,
+            "expected export session log events in {log_json}"
+        );
+
+        service.close(&info.id).unwrap();
+        assert_eq!(sha256_file(&evidence), before_hash);
+        assert_eq!(mtime(&evidence), before_mtime);
+    }
+}

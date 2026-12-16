@@ -1302,3 +1302,120 @@ input[type='range'] {
   color: var(--status-danger);
   font-size: 12px;
 }
+
+/* M3 Step 4: Byte search & export modals */
+.form-modal {
+  width: min(780px, 94vw);
+}
+
+.export-modal {
+  width: min(560px, 94vw);
+}
+
+.form-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 16px;
+  overflow: auto;
+}
+
+.form-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 160px;
+}
+
+.form-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.form-field-label {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.form-field input[type='text'],
+.form-field input[type='number'],
+.form-field select {
+  width: 100%;
+  border: none;
+  background: var(--surface-input);
+  color: var(--text-primary);
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+}
+
+.form-field input[type='number']:focus {
+  background: var(--surface-glass-strong);
+  box-shadow: var(--ring-focus);
+}
+
+.form-inline-checks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+
+.form-hint {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.modal-result-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  font-size: 12px;
+}
+
+.modal-result-banner.ok {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+}
+
+.modal-result-banner.err {
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+}
+
+.search-summary {
+  min-height: 16px;
+}
+
+.search-results {
+  max-height: 300px;
+  overflow: auto;
+  border-radius: var(--radius-control);
+  background: var(--surface-table);
+}
+
+.search-hit-row {
+  cursor: pointer;
+}
+
+.search-preview-cell {
+  max-width: 300px;
+}

@@ -5,11 +5,17 @@ import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 
 import type {
+  BlobExportMode,
+  ByteSearchHit,
+  ByteSearchMode,
   CellValue,
   CountResult,
   DatasetId,
   DatasetSchema,
   DatasetSummary,
+  ExportFormat,
+  ExportOptions,
+  ExportResult,
   FieldSchema,
   FilterDiagnostic,
   FilterValidation,
@@ -93,6 +99,17 @@ export interface ViewerApi {
   rawSize(target: RawTarget): Promise<number>;
   rawReadBinary(target: RawTarget, offset: number, len: number): Promise<Uint8Array>;
   getSessionLog(sourceId: SourceId | null): Promise<SessionEvent[]>;
+  byteSearch(target: RawTarget, mode: ByteSearchMode): Promise<string>;
+  searchHits(searchId: string, page: number, pageSize: number): Promise<PageResult<ByteSearchHit>>;
+  cancelSearch(searchId: string): Promise<void>;
+  exportDataset(
+    sourceId: SourceId,
+    datasetId: DatasetId,
+    filter: string | null,
+    tzOffsetSecs: number | null,
+    format: ExportFormat,
+    options: ExportOptions,
+  ): Promise<ExportResult>;
   pickFile(): Promise<string | null>;
 }
 
@@ -192,6 +209,25 @@ const tauriApi: ViewerApi = {
     call<SessionEvent[]>('get_session_log', {
       source_id: sourceId,
     }),
+  byteSearch: (target, mode) => call<string>('byte_search', { target, mode }),
+  searchHits: (searchId, page, pageSize) =>
+    call<PageResult<ByteSearchHit>>('search_hits', {
+      search_id: searchId,
+      page,
+      page_size: pageSize,
+    }),
+  cancelSearch: async (searchId) => {
+    await call<void>('cancel_search', { search_id: searchId });
+  },
+  exportDataset: (sourceId, datasetId, filter, tzOffsetSecs, format, options) =>
+    call<ExportResult>('export_dataset', {
+      source_id: sourceId,
+      dataset_id: datasetId,
+      filter,
+      tz_offset_secs: tzOffsetSecs,
+      format,
+      options,
+    }),
   pickFile: async () => {
     try {
       const selected = await openDialog({ multiple: false, directory: false });
@@ -222,9 +258,16 @@ interface DemoSource {
   blobs: Map<string, Uint8Array>;
 }
 
+interface DemoSearchSession {
+  hits: ByteSearchHit[];
+  cancelled: boolean;
+}
+
 const demoState = {
   counter: 0,
+  searchCounter: 0,
   sources: new Map<string, DemoSource>(),
+  searches: new Map<string, DemoSearchSession>(),
   events: [
     {
       ts_utc: '2026-01-01T00:00:00.000Z',
@@ -748,6 +791,329 @@ function demoBytesForTarget(target: RawTarget): Uint8Array {
     throw new Error(`blob reference not found: ${target.Blob}`);
   }
   return blob;
+}
+
+// ---------------------------------------------------------------------------
+// Browser preview demo byte search & export
+// ---------------------------------------------------------------------------
+
+type DemoEncKind = 'utf-8' | 'ascii' | 'utf-16le' | 'utf-16be' | 'latin-1';
+
+const DEMO_SEARCH_PREVIEW_CONTEXT = 16;
+const DEMO_SEARCH_MAX_HITS = 100_000;
+
+function parseDemoEncoding(name: string): DemoEncKind | null {
+  switch (name.trim().toLowerCase()) {
+    case 'utf-8':
+    case 'utf8':
+      return 'utf-8';
+    case 'ascii':
+    case 'us-ascii':
+      return 'ascii';
+    case 'utf-16le':
+    case 'utf16le':
+      return 'utf-16le';
+    case 'utf-16be':
+    case 'utf16be':
+      return 'utf-16be';
+    case 'latin-1':
+    case 'latin1':
+    case 'iso-8859-1':
+      return 'latin-1';
+    default:
+      return null;
+  }
+}
+
+function demoEncodePattern(pattern: string, encoding: DemoEncKind): Uint8Array {
+  if (encoding === 'utf-8') {
+    return new TextEncoder().encode(pattern);
+  }
+  if (encoding === 'ascii') {
+    if (!/^[\x00-\x7f]*$/.test(pattern)) {
+      throw new Error('ascii encoding requires an ASCII-only pattern');
+    }
+    return Uint8Array.from(pattern, (ch) => ch.charCodeAt(0));
+  }
+  if (encoding === 'latin-1') {
+    const out = new Uint8Array(pattern.length);
+    for (let index = 0; index < pattern.length; index += 1) {
+      const code = pattern.charCodeAt(index);
+      if (code > 0xff) {
+        throw new Error(
+          `latin-1 encoding cannot represent character U+${code.toString(16).toUpperCase().padStart(4, '0')}`,
+        );
+      }
+      out[index] = code;
+    }
+    return out;
+  }
+  const out: number[] = [];
+  for (let index = 0; index < pattern.length; index += 1) {
+    const unit = pattern.charCodeAt(index);
+    if (encoding === 'utf-16le') {
+      out.push(unit & 0xff, (unit >>> 8) & 0xff);
+    } else {
+      out.push((unit >>> 8) & 0xff, unit & 0xff);
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+function demoFoldAscii(bytes: Uint8Array, encoding: DemoEncKind): Uint8Array {
+  const out = bytes.slice();
+  if (encoding === 'utf-16le') {
+    for (let index = 0; index + 1 < out.length; index += 1) {
+      if (out[index] >= 0x41 && out[index] <= 0x5a && out[index + 1] === 0x00) {
+        out[index] += 0x20;
+      }
+    }
+    return out;
+  }
+  if (encoding === 'utf-16be') {
+    for (let index = 0; index + 1 < out.length; index += 1) {
+      if (out[index] === 0x00 && out[index + 1] >= 0x41 && out[index + 1] <= 0x5a) {
+        out[index + 1] += 0x20;
+      }
+    }
+    return out;
+  }
+  for (let index = 0; index < out.length; index += 1) {
+    if (out[index] >= 0x41 && out[index] <= 0x5a) {
+      out[index] += 0x20;
+    }
+  }
+  return out;
+}
+
+function demoParseHexPattern(pattern: string): (number | null)[] {
+  const compact = pattern.replace(/\s+/g, '');
+  if (compact.length === 0) {
+    throw new Error('hex pattern must not be empty');
+  }
+  if (compact.length % 2 !== 0) {
+    throw new Error('hex pattern must contain an even number of digits');
+  }
+  const out: (number | null)[] = [];
+  for (let index = 0; index < compact.length; index += 2) {
+    const token = compact.slice(index, index + 2);
+    if (token === '??') {
+      out.push(null);
+    } else if (token.includes('?')) {
+      throw new Error(`invalid hex wildcard token: ${token}`);
+    } else if (!/^[0-9a-fA-F]{2}$/.test(token)) {
+      throw new Error(`invalid hex byte: ${token}`);
+    } else {
+      out.push(Number.parseInt(token, 16));
+    }
+  }
+  return out;
+}
+
+function demoPreviewHex(bytes: Uint8Array, offset: number, len: number): string {
+  const from = Math.max(0, offset - DEMO_SEARCH_PREVIEW_CONTEXT);
+  const to = Math.min(bytes.length, offset + len + DEMO_SEARCH_PREVIEW_CONTEXT);
+  return toHex(bytes.slice(from, to));
+}
+
+function demoFindHits(bytes: Uint8Array, mode: ByteSearchMode): ByteSearchHit[] {
+  const found: { offset: number; len: number; encoding: string | null }[] = [];
+  if ('Text' in mode) {
+    const { pattern, encodings, ascii_case_insensitive } = mode.Text;
+    if (pattern.length === 0) {
+      throw new Error('text search pattern must not be empty');
+    }
+    const requested = encodings.length === 0 ? ['utf-8'] : encodings;
+    const seen = new Set<string>();
+    for (const name of requested) {
+      const kind = parseDemoEncoding(name);
+      if (!kind) {
+        throw new Error(`unsupported text encoding: ${name}`);
+      }
+      let needle = demoEncodePattern(pattern, kind);
+      if (ascii_case_insensitive) {
+        needle = demoFoldAscii(needle, kind);
+      }
+      if (needle.length === 0) {
+        continue;
+      }
+      const haystack = ascii_case_insensitive ? demoFoldAscii(bytes, kind) : bytes;
+      let cursor = 0;
+      while (cursor + needle.length <= haystack.length) {
+        let matched = true;
+        for (let idx = 0; idx < needle.length; idx += 1) {
+          if (haystack[cursor + idx] !== needle[idx]) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          const key = `${cursor}|${kind}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            found.push({ offset: cursor, len: needle.length, encoding: kind });
+            if (found.length >= DEMO_SEARCH_MAX_HITS) {
+              break;
+            }
+          }
+          cursor += needle.length;
+        } else {
+          cursor += 1;
+        }
+      }
+      if (found.length >= DEMO_SEARCH_MAX_HITS) {
+        break;
+      }
+    }
+  } else if ('HexPattern' in mode) {
+    const pattern = demoParseHexPattern(mode.HexPattern.pattern);
+    const plen = pattern.length;
+    for (let start = 0; start + plen <= bytes.length; start += 1) {
+      let matched = true;
+      for (let idx = 0; idx < plen; idx += 1) {
+        const expected = pattern[idx];
+        if (expected !== null && bytes[start + idx] !== expected) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        found.push({ offset: start, len: plen, encoding: null });
+        if (found.length >= DEMO_SEARCH_MAX_HITS) {
+          break;
+        }
+      }
+    }
+  } else {
+    const { pattern, max_match_len } = mode.ByteRegex;
+    if (pattern.length === 0) {
+      throw new Error('byte regex pattern must not be empty');
+    }
+    const limit = max_match_len === 0 ? 4096 : Math.min(max_match_len, 65_536);
+    let regex: RegExp;
+    try {
+      regex = new RegExp(pattern, 'g');
+    } catch (error) {
+      throw new Error(
+        `invalid byte regex: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    let latin1 = '';
+    for (let index = 0; index < bytes.length; index += 0x8000) {
+      latin1 += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+    }
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(latin1)) !== null) {
+      if (match[0].length === 0) {
+        regex.lastIndex += 1;
+        continue;
+      }
+      if (match[0].length > limit) {
+        throw new Error(
+          `regex match of length ${match[0].length} exceeds max_match_len ${limit}`,
+        );
+      }
+      found.push({ offset: match.index, len: match[0].length, encoding: null });
+      if (found.length >= DEMO_SEARCH_MAX_HITS) {
+        break;
+      }
+    }
+  }
+  found.sort(
+    (left, right) =>
+      left.offset - right.offset ||
+      (left.encoding ?? '').localeCompare(right.encoding ?? ''),
+  );
+  return found.map((item) => ({
+    offset: item.offset,
+    len: item.len,
+    encoding: item.encoding,
+    preview_hex: demoPreviewHex(bytes, item.offset, item.len),
+    region: null,
+  }));
+}
+
+function demoCsvEscape(value: string): string {
+  return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+function demoBlobText(
+  bytes: Uint8Array | null,
+  previewHex: string,
+  mode: BlobExportMode,
+): string {
+  if (mode === 'Skip') {
+    return '';
+  }
+  if (mode === 'Hex') {
+    return bytes ? toHex(bytes) : previewHex;
+  }
+  if (!bytes) {
+    return '';
+  }
+  let binary = '';
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary);
+}
+
+function demoSerializeExport(
+  source: DemoSource,
+  schema: DatasetSchema,
+  rows: RowData[],
+  format: ExportFormat,
+  options: ExportOptions,
+): Uint8Array {
+  const cellText = (cell: CellValue): string | number | null => {
+    switch (cell.kind) {
+      case 'Null':
+        return null;
+      case 'Int':
+      case 'Float':
+        return cell.value;
+      case 'Text':
+        return cell.value;
+      case 'BlobRef': {
+        const bytes = source.blobs.get(cell.value.id) ?? findDemoBlob(cell.value.id);
+        return demoBlobText(bytes, cell.value.preview_hex, options.blob_mode);
+      }
+    }
+  };
+  if (format === 'Csv') {
+    const lines: string[] = [];
+    if (options.include_metadata_header) {
+      lines.push(`# dataset=${schema.dataset_id} timezone=${options.timezone}`);
+    }
+    lines.push(schema.fields.map((item) => demoCsvEscape(item.name)).join(','));
+    for (const row of rows) {
+      lines.push(
+        row.values
+          .map((cell) => {
+            const value = cellText(cell);
+            return value === null ? '' : demoCsvEscape(String(value));
+          })
+          .join(','),
+      );
+    }
+    return new TextEncoder().encode(`${lines.join('\n')}\n`);
+  }
+  const lines: string[] = [];
+  if (options.include_metadata_header) {
+    lines.push(
+      JSON.stringify({
+        provenance: { dataset: schema.dataset_id, timezone: options.timezone },
+      }),
+    );
+  }
+  for (const row of rows) {
+    const object: Record<string, string | number | null> = {};
+    schema.fields.forEach((item, index) => {
+      object[item.name] = cellText(row.values[index] ?? { kind: 'Null' });
+    });
+    lines.push(JSON.stringify(object));
+  }
+  return new TextEncoder().encode(`${lines.join('\n')}\n`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1587,6 +1953,96 @@ const demoApi: ViewerApi = {
     demoState.events
       .filter((event) => sourceId === null || event.source_id === sourceId)
       .map((event) => ({ ...event, meta: { ...event.meta } })),
+  byteSearch: async (target, mode) => {
+    const bytes = demoBytesForTarget(target);
+    const hits = demoFindHits(bytes, mode);
+    demoState.searchCounter += 1;
+    const searchId = `demo-search-${demoState.searchCounter}`;
+    demoState.searches.set(searchId, { hits, cancelled: false });
+    const sourceId =
+      'SourceMain' in target
+        ? target.SourceMain
+        : 'SourceWal' in target
+          ? target.SourceWal
+          : null;
+    pushEvent(sourceId, 'byte_search', {
+      search_id: searchId,
+      hits: String(hits.length),
+    });
+    return searchId;
+  },
+  searchHits: async (searchId, page, pageSize) => {
+    if (pageSize === 0) {
+      throw new Error('page_size must be greater than zero');
+    }
+    const session = demoState.searches.get(searchId);
+    if (!session) {
+      throw new Error(`search not found: ${searchId}`);
+    }
+    const total = session.hits.length;
+    const start = Math.min(total, page * pageSize);
+    const end = Math.min(total, start + pageSize);
+    const hasMore = end < total;
+    return {
+      rows: session.hits.slice(start, end),
+      next_cursor: hasMore ? String(page + 1) : null,
+      has_more: hasMore,
+      total_estimate: total,
+      type_mismatch_count: 0,
+    };
+  },
+  cancelSearch: async (searchId) => {
+    const session = demoState.searches.get(searchId);
+    if (!session) {
+      throw new Error(`search not found: ${searchId}`);
+    }
+    session.cancelled = true;
+  },
+  exportDataset: async (sourceId, datasetId, filter, _tzOffsetSecs, format, options) => {
+    const source = requireDemoSource(sourceId);
+    const allRows = source.rows.get(datasetId);
+    if (!allRows) {
+      throw new Error(`dataset not found: ${datasetId}`);
+    }
+    const schema = source.schemas.get(datasetId);
+    if (!schema) {
+      throw new Error(`dataset not found: ${datasetId}`);
+    }
+    let rows = allRows;
+    if (filter && filter.trim().length > 0) {
+      const parsed = parseDemoFilter(filter, schema);
+      if (!parsed.expr) {
+        throw new Error(
+          `invalid filter: ${parsed.validation.diagnostics.map((item) => item.message).join('; ')}`,
+        );
+      }
+      rows = filterDemoRows(allRows, schema, parsed.expr).rows;
+    }
+    const outputPath = (options.output_path ?? '').trim();
+    if (!outputPath) {
+      throw new Error('export output path must not be empty');
+    }
+    const limitedRows =
+      options.limit === null
+        ? rows
+        : rows.slice(0, Math.max(0, Math.trunc(options.limit)));
+    const bytes = demoSerializeExport(source, schema, limitedRows, format, options);
+    const metaPath = format === 'Csv' ? `${outputPath}.meta.json` : null;
+    pushEvent(sourceId, 'export', {
+      format: format === 'Csv' ? 'csv' : 'jsonl',
+      path: outputPath,
+      row_count: String(limitedRows.length),
+      bytes_written: String(bytes.length),
+    });
+    return {
+      path: outputPath,
+      format,
+      row_count: limitedRows.length,
+      bytes_written: bytes.length,
+      sha256: source.info.sha256,
+      meta_path: metaPath,
+    };
+  },
   pickFile: async () => {
     const selected = DEMO_PATHS[demoState.pickIndex % DEMO_PATHS.length];
     demoState.pickIndex += 1;

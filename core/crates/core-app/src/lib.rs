@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{SecondsFormat, Utc};
+use forensic_db_byte_search::{search_bytes, search_reader, SearchOptions};
 use forensic_db_evidence::EvidenceManager;
+use forensic_db_export::{export_rows, ExportProvenance};
 use forensic_db_filter::ast::Expr;
 use forensic_db_filter::{compile_sqlite_where, eval_row, CompiledWhere, DEFAULT_TZ_OFFSET_SECS};
 use forensic_db_format_plist::{flatten_plist_rows, is_plist_header, parse_plist_file};
@@ -28,6 +31,8 @@ use forensic_db_service::{
 const SNIFF_BYTES: usize = 64;
 const MAX_RAW_READ_BYTES: usize = 16 * 1024 * 1024;
 const QUERY_CACHE_CAPACITY: usize = 64;
+const SEARCH_CACHE_CAPACITY: usize = 32;
+const MAX_EXPORT_ROWS: usize = 1_000_000;
 const PLIST_DATASET_ID: &str = "root";
 const RAW_DATASET_ID: &str = "raw";
 const STREAMING_SCAN_PAGE_SIZE: usize = 1024;
@@ -41,6 +46,15 @@ fn generate_query_id() -> QueryId {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     QueryId::new(format!("q-{}-{nanos}-{counter}", std::process::id()))
+}
+
+fn generate_search_id() -> SearchId {
+    let counter = NEXT_QUERY_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    SearchId::new(format!("s-{}-{nanos}-{counter}", std::process::id()))
 }
 
 fn read_lock<'a, T>(
@@ -94,6 +108,7 @@ struct QueryEntry {
 }
 
 struct QueryFilter {
+    raw: String,
     expr: Expr,
     schema: DatasetSchema,
     tz_offset_secs: i32,
@@ -146,11 +161,59 @@ impl QueryStore {
     }
 }
 
+struct SearchSession {
+    source_id: SourceId,
+    cancel: Arc<AtomicBool>,
+    hits: Vec<ByteSearchHit>,
+}
+
+struct SearchStore {
+    entries: HashMap<SearchId, SearchSession>,
+    order: VecDeque<SearchId>,
+    capacity: usize,
+}
+
+impl SearchStore {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn insert(&mut self, id: SearchId, session: SearchSession) {
+        while self.entries.len() >= self.capacity {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.entries.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(id.clone());
+        self.entries.insert(id, session);
+    }
+
+    fn remove(&mut self, id: &SearchId) {
+        self.entries.remove(id);
+        self.order.retain(|existing| existing != id);
+    }
+
+    fn remove_source(&mut self, source_id: &SourceId) {
+        self.entries
+            .retain(|_, session| &session.source_id != source_id);
+        let entries = &self.entries;
+        self.order.retain(|id| entries.contains_key(id));
+    }
+}
+
 /// M1 implementation of the stable [`Service`] contract.
 pub struct CoreService {
     evidence: EvidenceManager,
     sources: RwLock<HashMap<SourceId, Arc<SourceEntry>>>,
     queries: Mutex<QueryStore>,
+    searches: Mutex<SearchStore>,
     blobs: Mutex<HashMap<BlobRefId, SourceId>>,
 }
 
@@ -162,6 +225,7 @@ impl CoreService {
             evidence: EvidenceManager::new(sidecar_root),
             sources: RwLock::new(HashMap::new()),
             queries: Mutex::new(QueryStore::new(QUERY_CACHE_CAPACITY)),
+            searches: Mutex::new(SearchStore::new(SEARCH_CACHE_CAPACITY)),
             blobs: Mutex::new(HashMap::new()),
         })
     }
@@ -238,6 +302,41 @@ impl CoreService {
         }
         .ok_or_else(|| ServiceError::NotFound(format!("blob reference not found: {blob_id}")))?;
         self.get_source(&source_id)
+    }
+
+    fn target_source_id(&self, target: &RawTarget) -> Result<SourceId, ServiceError> {
+        match target {
+            RawTarget::SourceMain(source_id) | RawTarget::SourceWal(source_id) => {
+                Ok(source_id.clone())
+            }
+            RawTarget::Blob(blob_id) => Ok(self.find_blob_source(blob_id)?.source_id.clone()),
+        }
+    }
+
+    fn read_blob_bytes(&self, blob_id: &BlobRefId) -> Result<Vec<u8>, ServiceError> {
+        let source = self.find_blob_source(blob_id)?;
+        let backend = read_lock(&source.backend, "backend")?;
+        match &*backend {
+            Backend::Sqlite(sqlite) => {
+                let size = sqlite.blob_size(blob_id)?;
+                let mut out = Vec::new();
+                let mut offset = 0u64;
+                while offset < size {
+                    let remaining = usize::try_from(size - offset).unwrap_or(usize::MAX);
+                    let want = remaining.min(MAX_RAW_READ_BYTES);
+                    let chunk = sqlite.read_blob(blob_id, offset, want)?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    offset = offset.saturating_add(chunk.len() as u64);
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(out)
+            }
+            _ => Err(ServiceError::NotFound(format!(
+                "blob reference not found: {blob_id}"
+            ))),
+        }
     }
 }
 
@@ -355,6 +454,10 @@ impl Service for CoreService {
         let report = self.evidence.close_evidence(source_id)?;
         {
             let mut store = mutex_lock(&self.queries, "queries")?;
+            store.remove_source(source_id);
+        }
+        {
+            let mut store = mutex_lock(&self.searches, "searches")?;
             store.remove_source(source_id);
         }
         {
@@ -568,6 +671,7 @@ impl Service for CoreService {
                     .logger()
                     .log(Some(request.source_id.clone()), "filter", meta)?;
                 Some(QueryFilter {
+                    raw: raw_filter.to_string(),
                     expr,
                     schema,
                     tz_offset_secs,
@@ -820,40 +924,247 @@ impl Service for CoreService {
 
     fn byte_search(
         &self,
-        _target: &RawTarget,
-        _mode: ByteSearchMode,
+        target: &RawTarget,
+        mode: ByteSearchMode,
     ) -> Result<SearchId, ServiceError> {
-        Err(ServiceError::Unsupported(
-            "byte search is scheduled for M3".to_string(),
-        ))
+        let source_id = self.target_source_id(target)?;
+        let search_id = generate_search_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut store = mutex_lock(&self.searches, "searches")?;
+            store.insert(
+                search_id.clone(),
+                SearchSession {
+                    source_id: source_id.clone(),
+                    cancel: cancel.clone(),
+                    hits: Vec::new(),
+                },
+            );
+        }
+        let options = SearchOptions::default();
+        let search_result = match target {
+            RawTarget::SourceMain(id) => {
+                let source = self.get_source(id)?;
+                let mut file = File::open(&source.open_path).map_err(|error| {
+                    ServiceError::Io(format!(
+                        "failed to open working copy {}: {error}",
+                        source.open_path.display()
+                    ))
+                })?;
+                let len = file
+                    .metadata()
+                    .map_err(|error| {
+                        ServiceError::Io(format!(
+                            "failed to stat working copy {}: {error}",
+                            source.open_path.display()
+                        ))
+                    })?
+                    .len();
+                search_reader(
+                    &mut file,
+                    len,
+                    &mode,
+                    &options,
+                    Some(cancel.as_ref()),
+                )
+            }
+            RawTarget::SourceWal(id) => {
+                let source = self.get_source(id)?;
+                if source.wal_path.exists() {
+                    let mut file = File::open(&source.wal_path).map_err(|error| {
+                        ServiceError::Io(format!(
+                            "failed to open working copy WAL {}: {error}",
+                            source.wal_path.display()
+                        ))
+                    })?;
+                    let len = file
+                        .metadata()
+                        .map_err(|error| {
+                            ServiceError::Io(format!(
+                                "failed to stat working copy WAL {}: {error}",
+                                source.wal_path.display()
+                            ))
+                        })?
+                        .len();
+                    search_reader(
+                        &mut file,
+                        len,
+                        &mode,
+                        &options,
+                        Some(cancel.as_ref()),
+                    )
+                } else {
+                    let mut empty = io::Cursor::new(Vec::<u8>::new());
+                    search_reader(
+                        &mut empty,
+                        0,
+                        &mode,
+                        &options,
+                        Some(cancel.as_ref()),
+                    )
+                }
+            }
+            RawTarget::Blob(blob_id) => {
+                let bytes = self.read_blob_bytes(blob_id)?;
+                search_bytes(&bytes, &mode, &options, Some(cancel.as_ref()))
+            }
+        };
+        let hits = match search_result {
+            Ok(hits) => hits,
+            Err(error) => {
+                let mut store = mutex_lock(&self.searches, "searches")?;
+                store.remove(&search_id);
+                return Err(error);
+            }
+        };
+        let hit_count = hits.len();
+        {
+            let mut store = mutex_lock(&self.searches, "searches")?;
+            if let Some(session) = store.entries.get_mut(&search_id) {
+                session.hits = hits;
+            }
+        }
+        let mut meta = BTreeMap::new();
+        meta.insert("search_id".to_string(), search_id.to_string());
+        meta.insert("target".to_string(), target_label(target).to_string());
+        meta.insert(
+            "mode".to_string(),
+            byte_search_mode_label(&mode).to_string(),
+        );
+        meta.insert("hits".to_string(), hit_count.to_string());
+        self.evidence
+            .logger()
+            .log(Some(source_id), "byte_search", meta)?;
+        Ok(search_id)
     }
 
     fn search_hits(
         &self,
-        _search_id: &SearchId,
-        _page: u32,
-        _page_size: u32,
+        search_id: &SearchId,
+        page: u32,
+        page_size: u32,
     ) -> Result<PageResult<ByteSearchHit>, ServiceError> {
-        Err(ServiceError::Unsupported(
-            "byte search is scheduled for M3".to_string(),
-        ))
+        if page_size == 0 {
+            return Err(ServiceError::InvalidArgument(
+                "page_size must be greater than zero".to_string(),
+            ));
+        }
+        let mut store = mutex_lock(&self.searches, "searches")?;
+        let session = store
+            .entries
+            .get(search_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("search not found: {search_id}")))?;
+        let total = session.hits.len();
+        let start_u64 = u64::from(page) * u64::from(page_size);
+        let start = usize::try_from(start_u64).unwrap_or(usize::MAX).min(total);
+        let end = start.saturating_add(page_size as usize).min(total);
+        let rows = session.hits[start..end].to_vec();
+        let has_more = end < total;
+        let next_cursor = has_more.then(|| (page + 1).to_string());
+        if let Some(position) = store.order.iter().position(|id| id == search_id) {
+            if let Some(found) = store.order.remove(position) {
+                store.order.push_back(found);
+            }
+        }
+        Ok(PageResult {
+            rows,
+            next_cursor,
+            has_more,
+            total_estimate: Some(total as u64),
+            type_mismatch_count: 0,
+        })
     }
 
-    fn cancel_search(&self, _search_id: &SearchId) -> Result<(), ServiceError> {
-        Err(ServiceError::Unsupported(
-            "byte search is scheduled for M3".to_string(),
-        ))
+    fn cancel_search(&self, search_id: &SearchId) -> Result<(), ServiceError> {
+        let store = mutex_lock(&self.searches, "searches")?;
+        let session = store
+            .entries
+            .get(search_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("search not found: {search_id}")))?;
+        session.cancel.store(true, AtomicOrdering::Relaxed);
+        Ok(())
     }
 
     fn export(
         &self,
-        _query_id: &QueryId,
-        _format: ExportFormat,
-        _options: ExportOptions,
+        query_id: &QueryId,
+        format: ExportFormat,
+        options: ExportOptions,
     ) -> Result<ExportResult, ServiceError> {
-        Err(ServiceError::Unsupported(
-            "export is scheduled for M3".to_string(),
-        ))
+        let query = self.get_query(query_id)?;
+        let output_path = options
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| {
+                ServiceError::InvalidArgument("export output path must not be empty".to_string())
+            })?
+            .to_string();
+        let source = self.get_source(&query.source_id)?;
+        let schema = self.schema(&query.source_id, &query.dataset_id)?;
+        let mut rows = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self.fetch(query_id, cursor, STREAMING_SCAN_PAGE_SIZE as u32)?;
+            rows.extend(page.rows);
+            if rows.len() > MAX_EXPORT_ROWS {
+                return Err(ServiceError::InvalidArgument(format!(
+                    "export exceeds the maximum of {MAX_EXPORT_ROWS} rows"
+                )));
+            }
+            if !page.has_more {
+                break;
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let sha256 = match self.evidence.hash_status(&query.source_id)? {
+            HashState::Ready { sha256 } => Some(sha256),
+            _ => None,
+        };
+        let view_mode = read_lock(&source.view_mode, "view_mode")?.clone();
+        let tz_offset_secs = query
+            .filter
+            .as_ref()
+            .map(|filter| filter.tz_offset_secs)
+            .unwrap_or(DEFAULT_TZ_OFFSET_SECS);
+        let exported_count = options
+            .limit
+            .map(|limit| rows.len().min(usize::try_from(limit).unwrap_or(usize::MAX)))
+            .unwrap_or(rows.len()) as u64;
+        let provenance = ExportProvenance {
+            original_path: source.original_path.display().to_string(),
+            sha256,
+            view_mode,
+            dataset: query.dataset_id.to_string(),
+            filter: query.filter.as_ref().map(|filter| filter.raw.clone()),
+            sort: query.sort.clone(),
+            tz_offset_secs,
+            exported_at_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            row_count: exported_count,
+        };
+        let result = export_rows(
+            Path::new(&output_path),
+            format,
+            &schema,
+            &rows,
+            &options,
+            &provenance,
+            |blob_id| self.read_blob_bytes(blob_id),
+        )?;
+        let mut meta = BTreeMap::new();
+        meta.insert("format".to_string(), export_format_label(&result.format).to_string());
+        meta.insert("path".to_string(), result.path.clone());
+        meta.insert("row_count".to_string(), result.row_count.to_string());
+        meta.insert("bytes_written".to_string(), result.bytes_written.to_string());
+        self.evidence
+            .logger()
+            .log(Some(query.source_id.clone()), "export", meta)?;
+        Ok(result)
     }
 
     fn session_log(&self, source_id: Option<&SourceId>) -> Result<Vec<SessionEvent>, ServiceError> {
@@ -875,6 +1186,29 @@ fn view_mode_label(mode: &ViewMode) -> &'static str {
         ViewMode::MainWithWal => "main-with-wal",
         ViewMode::MainOnly => "main-only",
         ViewMode::WalFrames => "wal-frames",
+    }
+}
+
+fn target_label(target: &RawTarget) -> &'static str {
+    match target {
+        RawTarget::SourceMain(_) => "main",
+        RawTarget::SourceWal(_) => "wal",
+        RawTarget::Blob(_) => "blob",
+    }
+}
+
+fn byte_search_mode_label(mode: &ByteSearchMode) -> &'static str {
+    match mode {
+        ByteSearchMode::Text { .. } => "text",
+        ByteSearchMode::HexPattern { .. } => "hex",
+        ByteSearchMode::ByteRegex { .. } => "regex",
+    }
+}
+
+fn export_format_label(format: &ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Csv => "csv",
+        ExportFormat::JsonLines => "jsonl",
     }
 }
 

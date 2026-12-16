@@ -11,8 +11,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use forensic_db_core::CoreService;
 use forensic_db_service::{
-    DatasetId, DatasetSchema, DatasetSummary, FilterValidation, OpenMode, PageResult,
-    QueryRequest, RawTarget, RowData, Service, ServiceError, SourceInfo, TreeNode, ViewMode,
+    BlobExportMode, ByteSearchHit, ByteSearchMode, DatasetId, DatasetSchema, DatasetSummary,
+    ExportFormat, ExportOptions, ExportResult, FilterValidation, OpenMode, PageResult, QueryRequest,
+    RawTarget, RowData, SearchId, Service, ServiceError, SourceInfo, TreeNode, ViewMode,
 };
 
 #[derive(Parser, Debug)]
@@ -76,6 +77,78 @@ enum Command {
         #[arg(long, default_value_t = 256)]
         len: usize,
     },
+    /// Search bytes in the working copy main file, WAL, or a BLOB.
+    Search {
+        path: String,
+        #[arg(long, num_args = 1.., conflicts_with_all = ["hex", "regex"])]
+        text: Option<Vec<String>>,
+        #[arg(long, num_args = 1.., conflicts_with_all = ["text", "regex"])]
+        hex: Option<Vec<String>>,
+        #[arg(long, num_args = 1.., conflicts_with_all = ["text", "hex"])]
+        regex: Option<Vec<String>>,
+        /// Comma-separated encodings for text search (e.g. utf-8,utf-16le).
+        #[arg(long)]
+        encodings: Option<String>,
+        #[arg(long)]
+        ignore_case: bool,
+        #[arg(long, value_enum, default_value_t = TargetArg::Main)]
+        target: TargetArg,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Export all rows of a filtered dataset query to CSV or JSON Lines.
+    Export {
+        path: String,
+        dataset: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, value_enum, default_value_t = FormatArg::Csv)]
+        format: FormatArg,
+        #[arg(long, value_enum, default_value_t = BlobModeArg::Hex)]
+        blob_mode: BlobModeArg,
+        #[arg(long, num_args = 1..)]
+        filter: Option<Vec<String>>,
+        #[arg(long, default_value_t = 28_800)]
+        tz_offset: i32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum TargetArg {
+    Main,
+    Wal,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum FormatArg {
+    Csv,
+    Jsonl,
+}
+
+impl FormatArg {
+    fn into_format(self) -> ExportFormat {
+        match self {
+            Self::Csv => ExportFormat::Csv,
+            Self::Jsonl => ExportFormat::JsonLines,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BlobModeArg {
+    Hex,
+    Base64,
+    Skip,
+}
+
+impl BlobModeArg {
+    fn into_blob_mode(self) -> BlobExportMode {
+        match self {
+            Self::Hex => BlobExportMode::Hex,
+            Self::Base64 => BlobExportMode::Base64,
+            Self::Skip => BlobExportMode::Skip,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -109,6 +182,11 @@ enum Output {
         size: u64,
         hex: String,
     },
+    Search {
+        search_id: SearchId,
+        page: PageResult<ByteSearchHit>,
+    },
+    Export(ExportResult),
 }
 
 fn command_path(command: &Command) -> &str {
@@ -119,7 +197,9 @@ fn command_path(command: &Command) -> &str {
         | Command::Rows { path, .. }
         | Command::ValidateFilter { path, .. }
         | Command::Tree { path }
-        | Command::Hex { path, .. } => path,
+        | Command::Hex { path, .. }
+        | Command::Search { path, .. }
+        | Command::Export { path, .. } => path,
     }
 }
 
@@ -247,7 +327,97 @@ fn run_command(
                 hex: encode_hex(&bytes),
             })
         }
+        Command::Search {
+            text,
+            hex,
+            regex,
+            encodings,
+            ignore_case,
+            target,
+            limit,
+            ..
+        } => {
+            let mode = match (text, hex, regex) {
+                (Some(parts), None, None) => {
+                    let pattern = parts.join(" ");
+                    let encodings = match encodings {
+                        Some(raw) => raw
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|item| !item.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>(),
+                        None => vec!["utf-8".to_string()],
+                    };
+                    ByteSearchMode::Text {
+                        pattern,
+                        encodings,
+                        ascii_case_insensitive: *ignore_case,
+                    }
+                }
+                (None, Some(parts), None) => ByteSearchMode::HexPattern {
+                    pattern: parts.join(" "),
+                },
+                (None, None, Some(parts)) => {
+                    let mut pattern = parts.join(" ");
+                    if *ignore_case && !pattern.starts_with("(?") {
+                        pattern = format!("(?i){pattern}");
+                    }
+                    ByteSearchMode::ByteRegex {
+                        pattern,
+                        max_match_len: 4096,
+                    }
+                }
+                _ => {
+                    return Err(ServiceError::InvalidArgument(
+                        "exactly one of --text, --hex, or --regex is required".to_string(),
+                    ))
+                }
+            };
+            let raw_target = match target {
+                TargetArg::Main => RawTarget::SourceMain(info.id.clone()),
+                TargetArg::Wal => RawTarget::SourceWal(info.id.clone()),
+            };
+            let search_id = service.byte_search(&raw_target, mode)?;
+            let page = service.search_hits(&search_id, 0, *limit)?;
+            Ok(Output::Search { search_id, page })
+        }
+        Command::Export {
+            dataset,
+            out,
+            format,
+            blob_mode,
+            filter,
+            tz_offset,
+            ..
+        } => {
+            let filter_text = filter.as_ref().map(|parts| parts.join(" "));
+            let query_id = service.query(QueryRequest {
+                source_id: info.id.clone(),
+                dataset_id: DatasetId::new(dataset.clone()),
+                filter: filter_text,
+                sort: Vec::new(),
+                page_size: None,
+                tz_offset_secs: Some(*tz_offset),
+            })?;
+            let options = ExportOptions {
+                output_path: Some(out.to_string_lossy().into_owned()),
+                include_metadata_header: false,
+                include_decoded_timestamps: true,
+                timezone: format!("UTC{}", offset_label(*tz_offset)),
+                blob_mode: blob_mode.into_blob_mode(),
+                limit: None,
+            };
+            let result = service.export(&query_id, format.into_format(), options)?;
+            Ok(Output::Export(result))
+        }
     }
+}
+
+fn offset_label(offset_secs: i32) -> String {
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let abs = offset_secs.unsigned_abs();
+    format!("{sign}{}:{:02}", abs / 3600, (abs % 3600) / 60)
 }
 
 fn apply_view(
@@ -295,6 +465,17 @@ fn print_output(output: &Output, json: bool) -> Result<(), ServiceError> {
                 "size": size,
                 "hex": hex,
             }))?,
+            Output::Search { search_id, page } => {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "search_id": search_id,
+                    "rows": page.rows,
+                    "next_cursor": page.next_cursor,
+                    "has_more": page.has_more,
+                    "total_estimate": page.total_estimate,
+                    "type_mismatch_count": page.type_mismatch_count,
+                }))?
+            }
+            Output::Export(result) => serde_json::to_string_pretty(result)?,
         };
         println!("{text}");
         return Ok(());
@@ -366,6 +547,27 @@ fn print_output(output: &Output, json: bool) -> Result<(), ServiceError> {
             for (index, chunk) in hex.as_bytes().chunks(32).enumerate() {
                 let line_offset = offset + (index as u64) * 16;
                 println!("{line_offset:08x}: {}", String::from_utf8_lossy(chunk));
+            }
+        }
+        Output::Search { search_id, page } => {
+            println!("search_id: {search_id}");
+            println!(
+                "hits: {} total_estimate: {:?} has_more: {}",
+                page.rows.len(),
+                page.total_estimate,
+                page.has_more
+            );
+            for hit in &page.rows {
+                println!("{hit:?}");
+            }
+        }
+        Output::Export(result) => {
+            println!("path: {}", result.path);
+            println!("format: {:?}", result.format);
+            println!("row_count: {}", result.row_count);
+            println!("bytes_written: {}", result.bytes_written);
+            if let Some(meta_path) = &result.meta_path {
+                println!("meta_path: {meta_path}");
             }
         }
     }
