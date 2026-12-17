@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use forensic_db_service::{ByteSearchHit, ByteSearchMode, ServiceError};
 use memchr::memmem::Finder;
@@ -35,7 +35,24 @@ impl Default for SearchOptions {
 const DEFAULT_REGEX_MAX_LEN: usize = 4096;
 const HARD_REGEX_MAX_LEN: usize = 16_384;
 const PREVIEW_CONTEXT: usize = 16;
-const MAX_TOTAL_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_TOTAL_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+
+/// Structured outcome returned by progress-aware byte searches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchOutcome {
+    pub hits: Vec<ByteSearchHit>,
+    pub truncated: bool,
+    pub truncated_reason: Option<String>,
+    pub scanned_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Optional atomic progress counters updated during chunked scanning.
+#[derive(Default)]
+pub struct SearchProgressCounters<'a> {
+    pub scanned_bytes: Option<&'a AtomicU64>,
+    pub hit_count: Option<&'a AtomicUsize>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EncKind {
@@ -478,7 +495,9 @@ fn search_compiled<R: Read + Seek>(
     compiled: &CompiledMode,
     options: &SearchOptions,
     cancel: Option<&AtomicBool>,
-) -> Result<Vec<ByteSearchHit>, ServiceError> {
+    counters: Option<&SearchProgressCounters<'_>>,
+    max_total_preview_bytes: usize,
+) -> Result<SearchOutcome, ServiceError> {
     ensure_options(options)?;
     reader.seek(SeekFrom::Start(0))?;
 
@@ -520,11 +539,46 @@ fn search_compiled<R: Read + Seek>(
             if !seen.insert(key) {
                 continue;
             }
-            if hits.len() >= options.max_hits || total_preview_bytes >= MAX_TOTAL_PREVIEW_BYTES {
-                return Ok(hits);
+            if hits.len() >= options.max_hits {
+                let scanned = read_pos.saturating_add(filled as u64).min(total_size);
+                if let Some(c) = counters {
+                    if let Some(sb) = c.scanned_bytes {
+                        sb.store(scanned, Ordering::Relaxed);
+                    }
+                    if let Some(hc) = c.hit_count {
+                        hc.store(hits.len(), Ordering::Relaxed);
+                    }
+                }
+                return Ok(SearchOutcome {
+                    hits,
+                    truncated: true,
+                    truncated_reason: Some("max_hits".to_string()),
+                    scanned_bytes: scanned,
+                    total_bytes: total_size,
+                });
             }
             let local_start = (offset - window_start) as usize;
             let preview = preview_hex(&window, local_start, len);
+            if total_preview_bytes.saturating_add(preview.len()) > max_total_preview_bytes
+                && !hits.is_empty()
+            {
+                let scanned = read_pos.saturating_add(filled as u64).min(total_size);
+                if let Some(c) = counters {
+                    if let Some(sb) = c.scanned_bytes {
+                        sb.store(scanned, Ordering::Relaxed);
+                    }
+                    if let Some(hc) = c.hit_count {
+                        hc.store(hits.len(), Ordering::Relaxed);
+                    }
+                }
+                return Ok(SearchOutcome {
+                    hits,
+                    truncated: true,
+                    truncated_reason: Some("preview_budget".to_string()),
+                    scanned_bytes: scanned,
+                    total_bytes: total_size,
+                });
+            }
             total_preview_bytes = total_preview_bytes.saturating_add(preview.len());
             hits.push(ByteSearchHit {
                 offset,
@@ -533,6 +587,11 @@ fn search_compiled<R: Read + Seek>(
                 preview_hex: preview,
                 region: None,
             });
+            if let Some(c) = counters {
+                if let Some(hc) = c.hit_count {
+                    hc.store(hits.len(), Ordering::Relaxed);
+                }
+            }
         }
 
         let keep = overlap.min(window.len());
@@ -542,9 +601,54 @@ fn search_compiled<R: Read + Seek>(
             tail = window[window.len() - keep..].to_vec();
         }
         read_pos += filled as u64;
+        if let Some(c) = counters {
+            if let Some(sb) = c.scanned_bytes {
+                sb.store(read_pos, Ordering::Relaxed);
+            }
+        }
     }
 
-    Ok(hits)
+    Ok(SearchOutcome {
+        hits,
+        truncated: false,
+        truncated_reason: None,
+        scanned_bytes: read_pos,
+        total_bytes: total_size,
+    })
+}
+
+/// Search a seekable reader of `total_size` bytes using chunked overlap
+/// scanning, returning full truncation metadata and updating live counters.
+pub fn search_reader_with_progress<R: Read + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    mode: &ByteSearchMode,
+    options: &SearchOptions,
+    cancel: Option<&AtomicBool>,
+    counters: Option<&SearchProgressCounters<'_>>,
+) -> Result<SearchOutcome, ServiceError> {
+    let compiled = CompiledMode::compile(mode)?;
+    search_compiled(
+        reader,
+        total_size,
+        &compiled,
+        options,
+        cancel,
+        counters,
+        MAX_TOTAL_PREVIEW_BYTES,
+    )
+}
+
+/// Convenience wrapper that searches an in-memory byte slice with progress and truncation metadata.
+pub fn search_bytes_with_progress(
+    data: &[u8],
+    mode: &ByteSearchMode,
+    options: &SearchOptions,
+    cancel: Option<&AtomicBool>,
+    counters: Option<&SearchProgressCounters<'_>>,
+) -> Result<SearchOutcome, ServiceError> {
+    let mut cursor = Cursor::new(data);
+    search_reader_with_progress(&mut cursor, data.len() as u64, mode, options, cancel, counters)
 }
 
 /// Search a seekable reader of `total_size` bytes using chunked overlap
@@ -556,8 +660,8 @@ pub fn search_reader<R: Read + Seek>(
     options: &SearchOptions,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<ByteSearchHit>, ServiceError> {
-    let compiled = CompiledMode::compile(mode)?;
-    search_compiled(reader, total_size, &compiled, options, cancel)
+    search_reader_with_progress(reader, total_size, mode, options, cancel, None)
+        .map(|outcome| outcome.hits)
 }
 
 /// Convenience wrapper that searches an in-memory byte slice.
@@ -732,5 +836,63 @@ mod tests {
             folded, non_ascii,
             "UTF-16LE case folding must not corrupt odd-aligned non-ASCII code units"
         );
+    }
+
+    #[test]
+    fn v2_02_reports_preview_budget_truncation_and_progress() {
+        let data = b"AAABBBAAABBBAAABBBAAABBBAAABBB";
+        let mode = ByteSearchMode::Text {
+            pattern: "AAA".to_string(),
+            encodings: vec!["utf-8".to_string()],
+            ascii_case_insensitive: false,
+        };
+        let compiled = CompiledMode::compile(&mode).unwrap();
+        let scanned = AtomicU64::new(0);
+        let hit_count = AtomicUsize::new(0);
+        let counters = SearchProgressCounters {
+            scanned_bytes: Some(&scanned),
+            hit_count: Some(&hit_count),
+        };
+        let mut cursor = Cursor::new(data.as_slice());
+        // Preview budget smaller than 2 hits, while max_hits is 100.
+        let outcome = search_compiled(
+            &mut cursor,
+            data.len() as u64,
+            &compiled,
+            &opts(16, 100),
+            None,
+            Some(&counters),
+            64,
+        )
+        .unwrap();
+        assert!(outcome.truncated, "preview budget should mark truncated=true");
+        assert_eq!(outcome.truncated_reason.as_deref(), Some("preview_budget"));
+        assert!(outcome.hits.len() < 100);
+        assert_eq!(hit_count.load(Ordering::Relaxed), outcome.hits.len());
+        assert!(scanned.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn v2_02_progress_reaches_total_bytes_on_complete_scan() {
+        let data = vec![b'x'; 100];
+        let mode = ByteSearchMode::Text {
+            pattern: "zzz".to_string(),
+            encodings: vec!["utf-8".to_string()],
+            ascii_case_insensitive: false,
+        };
+        let scanned = AtomicU64::new(0);
+        let hit_count = AtomicUsize::new(0);
+        let counters = SearchProgressCounters {
+            scanned_bytes: Some(&scanned),
+            hit_count: Some(&hit_count),
+        };
+        let outcome =
+            search_bytes_with_progress(&data, &mode, &opts(32, 100), None, Some(&counters))
+                .unwrap();
+        assert!(!outcome.truncated);
+        assert_eq!(outcome.truncated_reason, None);
+        assert_eq!(outcome.scanned_bytes, 100);
+        assert_eq!(outcome.total_bytes, 100);
+        assert_eq!(scanned.load(Ordering::Relaxed), 100);
     }
 }

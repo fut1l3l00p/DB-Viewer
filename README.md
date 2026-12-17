@@ -6,7 +6,7 @@
 
 ---
 
-## 当前状态（v0.3.2 — 复审安全加固、真异步搜索、流式导出与 SQLCipher 闭环）
+## 当前状态（v0.3.3 — 跨实例副本租约、异步搜索进度、查询取消、WAL 提交校验与导出/解码预算闭环）
 
 - **分层只读与异步 SHA-256 导出门禁**：默认只读句柄 / `memmap2` 流式读取，SQLite「主库 + WAL」视图使用受控工作副本保护原件零写入；后台异步计算 SHA-256 并在校验完成前门禁导出；关键操作记录至 `sessions.jsonl`。
 - **3 阶段格式探测管线（不依赖扩展名）**：魔数匹配 → 头部校验 → 启发式与高熵加密检测（疑似 SQLCipher / 加密 MMKV / 加密 Realm 明确提示），附带中文格式元信息。
@@ -73,9 +73,12 @@ npm.cmd run pack:dir
 打包产物位于 `desktop/release/win-unpacked/ForensicDB Viewer.exe`，可直接双击运行。
 
 - **已知边界说明**：
-  - 删除恢复（`recover_deleted_report`）扫描主库 B-Tree 未分配间隙、freeblock、freelist trunk/leaf 以及**已被后续帧覆盖的历史 WAL 旧帧**（live 最新 WAL 帧不会被误标为删除），输出页数/帧数与截断元数据。
-  - 完整桌面翻译 UI、侧车缓存与 OpenAI/Strata 兼容 provider 规划在后续版本；当前仅提供加固的本地 `argos-translate` CLI 后端（stdin 传参 + 超时 kill）。
-  - Windows 本地源码编译启用 `sqlcipher` feature 需先安装 Perl 与 NASM（GitHub Actions Release 流水线已自动配置）。
+  - **工作副本生命周期与多实例隔离**：每个工作副本目录在打开期间持续持有 OS 级独占锁（`.owner.lock`）并记录 `.owner.json` 租约；启动孤儿清理仅在确认锁已释放且归属进程已退出（支持 Linux/Windows/macOS）并超过安全时限时才回收，存活外部进程或持锁目录绝不因时间阈值被误删；关闭数据源时先触发源级取消并等待在途查询/SQL 控制台/搜索释放句柄后再删除工作副本：若等待超时仍有活动句柄则返回 `ServiceError::Busy`，恢复 `closing_cancel`、活动 `QueryId` 与源注册状态以便继续使用或重试关闭（排空期间已被取消的在途字节搜索保持 `cancelled` 状态，可随时发起新搜索）；若删除副本失败则保留激活状态与锁，先校验工作副本主文件及 `-wal` 等伴随文件完整性后再按原参数重建后端（含 SQLCipher；若副本已部分删除或无法重开则剥离入延迟清理队列并报错，不降级为 `Raw` 也不重开缺失 WAL 的残缺视图）；若副本已删而仅后置原件校验/审计日志失败，则直接注销源而不产生僵尸条目；插件临时源（ephemeral）关闭超时或失败时隔离至内部待清理队列（不暴露于 `list_sources`）并记录审计日志等待重试；桌面端额外启用 `app.requestSingleInstanceLock()`。
+  - **删除恢复（`recover_deleted_report`）与 CLI 兼容**：扫描主库 B-Tree 未分配间隙、freeblock、freelist trunk/leaf 以及通过 salt/checksum 与提交事务边界（`db_size_after_commit > 0`）校验的**已提交且被后续已提交帧覆盖的历史 WAL 旧帧**（未提交尾帧与 live 最新已提交帧不会被误标为删除）；前端 `PageExplorerModal` 已完整接入 `RecoveryReport`（含 `pages_scanned`/`total_pages`/`wal_frames_total`/`wal_frames_scanned`/`wal_truncated`/`truncated_pages`/`truncated_results`）。CLI `fdbv recover-deleted --json` 保留 `RecoveryReport` 结构并同时附带 `source_id`/`max_pages_budget`/`truncated` 向后兼容字段。
+  - **查询与异步字节搜索**：前台分页使用主只读连接，后台 `COUNT(*)`（含非 pushdown 流式过滤与 SQLCipher）使用独立只读计数连接；前端首屏、翻页与后台计数均通过 `start_query`/`fetch_query_page`/`count_query`/`cancel_query` 与代数守卫管理，切换数据源/表/过滤或卸载时自动取消旧查询并丢弃过期响应；异步字节搜索支持实时字节进度、截断原因（`max_hits` / `preview_budget`）、模态关闭/卸载自动取消与单 BLOB 64 MiB 上限。
+  - **翻译功能边界**：完整桌面翻译 UI、侧车缓存与 OpenAI/Strata 兼容 provider 规划在后续版本；当前仅提供加固的本地 `argos-translate` CLI 后端（stdin 传参 + 语言码校验 + 64 KiB 上限 + 超时 kill）。
+  - **SQLCipher 平台说明**：Windows 本地源码编译启用 `sqlcipher` feature 需先安装 Perl 与 NASM（GitHub Actions Release 流水线已固定版本并执行 Windows SQLCipher feature 测试与 CLI smoke 验证）。插件路径打开 SQLCipher 时将 `kdf_iter` 限制在 `1..=512000` 并在解密前后检查 deadline，但底层 `SqliteSource::open_sqlcipher` 执行 KDF 推导期间不可中途打断，仅在返回后判定超时。
+  - **文档仓库策略**：`.gitignore` 仅保留公开规范文档 `docs/dsl-spec.md`，其余规划草稿为本地工作文档不随仓库发布。
 
 ---
 

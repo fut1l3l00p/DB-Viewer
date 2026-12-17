@@ -314,3 +314,31 @@ export interface DecodeNode {
   value: string | null;
   children: DecodeNode[];
 }
+
+export interface RecoveredFragment {
+  page_number: number;
+  file_offset: number;
+  len: number;
+  status: string;
+  region_kind: string;
+  text_preview: string;
+  raw_hex: string;
+}
+
+export interface RecoveryReport {
+  pages_scanned: number;
+  total_pages: number;
+  freelist_trunks_scanned: number;
+  freelist_leaves_scanned: number;
+  wal_frames_total: number;
+  wal_frames_scanned: number;
+  wal_old_frames_scanned: number;
+  wal_truncated: boolean;
+  truncated_pages: boolean;
+  truncated_results: boolean;
+  fragments: RecoveredFragment[];
+}
+
+export interface BuildCapabilities {
+  supports_sqlcipher: boolean;
+}

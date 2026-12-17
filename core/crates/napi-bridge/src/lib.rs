@@ -177,6 +177,59 @@ impl NativeViewerService {
     }
 
     #[napi]
+    pub async fn start_query(
+        &self,
+        source_id: String,
+        dataset_id: String,
+        filter: Option<String>,
+        tz_offset_secs: Option<i32>,
+        page_size: Option<u32>,
+    ) -> NapiResult<String> {
+        let core = self.inner.clone();
+        run_blocking(move || {
+            let qid = core
+                .query(QueryRequest {
+                    source_id: SourceId::new(source_id),
+                    dataset_id: DatasetId::new(dataset_id),
+                    filter,
+                    sort: Vec::new(),
+                    page_size,
+                    tz_offset_secs,
+                })
+                .map_err(map_err)?;
+            Ok(qid.0)
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn fetch_query_page(
+        &self,
+        query_id: String,
+        cursor: Option<String>,
+        limit: u32,
+    ) -> NapiResult<Value> {
+        let core = self.inner.clone();
+        run_blocking(move || {
+            let page = core
+                .fetch(&QueryId::new(query_id), cursor, limit)
+                .map_err(map_err)?;
+            to_value(page)
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn count_query(&self, query_id: String) -> NapiResult<Value> {
+        let core = self.inner.clone();
+        run_blocking(move || {
+            let count = core.count(&QueryId::new(query_id)).map_err(map_err)?;
+            to_value(count)
+        })
+        .await
+    }
+
+    #[napi]
     pub async fn query_page(
         &self,
         source_id: String,
@@ -467,6 +520,13 @@ impl NativeViewerService {
     }
 
     #[napi]
+    pub fn capabilities(&self) -> NapiResult<Value> {
+        to_value(serde_json::json!({
+            "supports_sqlcipher": self.inner.supports_sqlcipher(),
+        }))
+    }
+
+    #[napi]
     pub async fn recover_deleted(
         &self,
         source_id: String,
@@ -483,6 +543,27 @@ impl NativeViewerService {
                 )
                 .map_err(map_err)?;
             to_value(frags)
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn recover_deleted_report(
+        &self,
+        source_id: String,
+        max_pages: u32,
+        max_results: u32,
+    ) -> NapiResult<Value> {
+        let core = self.inner.clone();
+        run_blocking(move || {
+            let report = core
+                .recover_deleted_report(
+                    &SourceId::new(source_id),
+                    max_pages,
+                    max_results as usize,
+                )
+                .map_err(map_err)?;
+            to_value(report)
         })
         .await
     }

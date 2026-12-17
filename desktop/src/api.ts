@@ -4,6 +4,7 @@
 
 import type {
   BlobExportMode,
+  BuildCapabilities,
   ByteSearchHit,
   ByteSearchMode,
   CellValue,
@@ -24,6 +25,8 @@ import type {
   PageResult,
   PageSummary,
   RawTarget,
+  RecoveredFragment,
+  RecoveryReport,
   RowData,
   SessionEvent,
   SourceId,
@@ -87,6 +90,19 @@ export interface ViewerApi {
   getSchema(sourceId: SourceId, datasetId: DatasetId): Promise<DatasetSchema>;
   getTree(sourceId: SourceId, datasetId: DatasetId): Promise<TreeNode>;
   setViewMode(sourceId: SourceId, mode: ViewMode): Promise<SourceInfo>;
+  startQuery(
+    sourceId: SourceId,
+    datasetId: DatasetId,
+    filter?: string | null,
+    tzOffsetSecs?: number | null,
+    pageSize?: number | null,
+  ): Promise<string>;
+  fetchQueryPage(
+    queryId: string,
+    cursor: string | null,
+    limit: number,
+  ): Promise<PageResult<RowData>>;
+  countQuery(queryId: string): Promise<CountResult>;
   queryPage(
     sourceId: SourceId,
     datasetId: DatasetId,
@@ -128,21 +144,17 @@ export interface ViewerApi {
   locateOffset(sourceId: SourceId, offset: number): Promise<LocateResult>;
   locateRow(sourceId: SourceId, datasetId: DatasetId, rowid: number): Promise<LocateResult>;
   decodeBlob(target: RawTarget, maxDepth?: number): Promise<DecodeNode[]>;
+  capabilities(): Promise<BuildCapabilities>;
   recoverDeleted(
     sourceId: SourceId,
     maxPages?: number,
     maxResults?: number,
-  ): Promise<
-    Array<{
-      page_number: number;
-      file_offset: number;
-      len: number;
-      status: string;
-      region_kind: string;
-      text_preview: string;
-      raw_hex: string;
-    }>
-  >;
+  ): Promise<RecoveredFragment[]>;
+  recoverDeletedReport(
+    sourceId: SourceId,
+    maxPages?: number,
+    maxResults?: number,
+  ): Promise<RecoveryReport>;
   matchAppProfiles(sourceId: SourceId): Promise<
     Array<{
       id: string;
@@ -177,6 +189,9 @@ export interface ViewerApi {
     state: 'running' | 'completed' | 'cancelled' | 'failed';
     hit_count: number;
     truncated: boolean;
+    truncated_reason: string | null;
+    scanned_bytes: number;
+    total_bytes: number;
     error: string | null;
   }>;
   searchHits(searchId: string, page: number, pageSize: number): Promise<PageResult<ByteSearchHit>>;
@@ -233,6 +248,21 @@ const electronApi: ViewerApi = {
   getSchema: (sourceId, datasetId) => call<DatasetSchema>('get_schema', { sourceId, datasetId }),
   getTree: (sourceId, datasetId) => call<TreeNode>('get_tree', { sourceId, datasetId }),
   setViewMode: (sourceId, mode) => call<SourceInfo>('set_view_mode', { sourceId, mode }),
+  startQuery: (sourceId, datasetId, filter = null, tzOffsetSecs = null, pageSize = null) =>
+    call<string>('start_query', {
+      sourceId,
+      datasetId,
+      filter,
+      tzOffsetSecs,
+      pageSize,
+    }),
+  fetchQueryPage: (queryId, cursor, limit) =>
+    call<PageResult<RowData>>('fetch_query_page', {
+      queryId,
+      cursor,
+      limit,
+    }),
+  countQuery: (queryId) => call<CountResult>('count_query', { queryId }),
   queryPage: (sourceId, datasetId, cursor, limit, filter = null, tzOffsetSecs = null) =>
     call<PageResult<RowData>>('query_page', {
       sourceId,
@@ -285,8 +315,11 @@ const electronApi: ViewerApi = {
   locateRow: (sourceId, datasetId, rowid) =>
     call<LocateResult>('locate_row', { sourceId, datasetId, rowid }),
   decodeBlob: (target, maxDepth = 4) => call<DecodeNode[]>('decode_blob', { target, maxDepth }),
+  capabilities: () => call<BuildCapabilities>('capabilities', {}),
   recoverDeleted: (sourceId, maxPages = 512, maxResults = 500) =>
     call('recover_deleted', { sourceId, maxPages, maxResults }),
+  recoverDeletedReport: (sourceId, maxPages = 512, maxResults = 500) =>
+    call<RecoveryReport>('recover_deleted_report', { sourceId, maxPages, maxResults }),
   matchAppProfiles: (sourceId) => call('match_app_profiles', { sourceId }),
   listPlugins: () => call('list_plugins'),
   callPlugin: (pluginId, method, params) => call('call_plugin', { pluginId, method, params }),
@@ -1865,6 +1898,18 @@ function demoGuessTimestampCandidates(
   return candidates;
 }
 
+let demoQueryCounter = 0;
+const demoQueries = new Map<
+  string,
+  {
+    sourceId: SourceId;
+    datasetId: DatasetId;
+    filter: string | null;
+    tzOffsetSecs: number | null;
+    cancelled: boolean;
+  }
+>();
+
 const demoApi: ViewerApi = {
   openSource: async (path, zeroCopy, copyDir) => demoOpenSource(path, zeroCopy, copyDir),
   closeSource: async (sourceId) => {
@@ -1921,6 +1966,37 @@ const demoApi: ViewerApi = {
     source.info = { ...source.info, view_mode: mode };
     pushEvent(sourceId, 'view_mode', { from: previous, to: mode });
     return source.info;
+  },
+  startQuery: async (sourceId, datasetId, filter = null, tzOffsetSecs = null) => {
+    const id = `demo-q-${++demoQueryCounter}`;
+    demoQueries.set(id, {
+      sourceId,
+      datasetId,
+      filter: filter ?? null,
+      tzOffsetSecs: tzOffsetSecs ?? null,
+      cancelled: false,
+    });
+    return id;
+  },
+  fetchQueryPage: async (queryId, cursor, limit) => {
+    const q = demoQueries.get(queryId);
+    if (!q) {
+      throw new Error(`query not found: ${queryId}`);
+    }
+    if (q.cancelled) {
+      throw new Error('query cancelled');
+    }
+    return demoApi.queryPage(q.sourceId, q.datasetId, cursor, limit, q.filter, q.tzOffsetSecs);
+  },
+  countQuery: async (queryId) => {
+    const q = demoQueries.get(queryId);
+    if (!q) {
+      throw new Error(`query not found: ${queryId}`);
+    }
+    if (q.cancelled) {
+      throw new Error('query cancelled');
+    }
+    return demoApi.countDataset(q.sourceId, q.datasetId, q.filter, q.tzOffsetSecs);
   },
   queryPage: async (sourceId, datasetId, cursor, limit, filter, _tzOffsetSecs) => {
     const source = requireDemoSource(sourceId);
@@ -2000,7 +2076,12 @@ const demoApi: ViewerApi = {
     }
     return parseDemoFilter(expr, schema).validation;
   },
-  cancelQuery: async () => {},
+  cancelQuery: async (queryId) => {
+    const q = demoQueries.get(queryId);
+    if (q) {
+      q.cancelled = true;
+    }
+  },
   decodeTimestampCandidates: async (value, tzOffsetSecs) =>
     demoGuessTimestampCandidates(value, tzOffsetSecs),
   decodeTimestampValue: async (value, epoch, tzOffsetSecs) => {
@@ -2030,6 +2111,9 @@ const demoApi: ViewerApi = {
       state: entry?.cancelled ? 'cancelled' : 'completed',
       hit_count: entry?.hits.length ?? 0,
       truncated: false,
+      truncated_reason: null,
+      scanned_bytes: 0,
+      total_bytes: 0,
       error: null,
     };
   },
@@ -2156,7 +2240,21 @@ const demoApi: ViewerApi = {
     description: `Demo rowid=${rowid}`,
   }),
   decodeBlob: async () => [],
+  capabilities: async () => ({ supports_sqlcipher: false }),
   recoverDeleted: async () => [],
+  recoverDeletedReport: async () => ({
+    pages_scanned: 0,
+    total_pages: 0,
+    freelist_trunks_scanned: 0,
+    freelist_leaves_scanned: 0,
+    wal_frames_total: 0,
+    wal_frames_scanned: 0,
+    wal_old_frames_scanned: 0,
+    wal_truncated: false,
+    truncated_pages: false,
+    truncated_results: false,
+    fragments: [],
+  }),
   matchAppProfiles: async () => [],
   listPlugins: async () => [],
   callPlugin: async () => ({ events: [] }),

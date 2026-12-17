@@ -8,12 +8,15 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{SecondsFormat, Utc};
-use forensic_db_byte_search::{search_bytes, search_reader, SearchOptions};
+use forensic_db_byte_search::{
+    search_bytes_with_progress, search_reader_with_progress, SearchOptions, SearchOutcome,
+    SearchProgressCounters,
+};
 use forensic_db_evidence::{AuditChainReport, EvidenceManager};
 use forensic_db_export::{export_rows_streaming, ExportProvenance};
 use forensic_db_filter::ast::Expr;
@@ -59,6 +62,9 @@ use forensic_db_service::{
 };
 
 const MAX_RAW_READ_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BLOB_SEARCH_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EXPORT_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PLUGIN_KDF_ITER: u32 = 512_000;
 const QUERY_CACHE_CAPACITY: usize = 64;
 const SEARCH_CACHE_CAPACITY: usize = 8;
 const MAX_NON_PUSHDOWN_SCAN_ROWS: usize = 200_000;
@@ -132,6 +138,8 @@ struct SourceEntry {
     parser_capabilities: ParserCapabilities,
     mode: OpenMode,
     working_copy_dir: Option<PathBuf>,
+    closing_cancel: Arc<AtomicBool>,
+    sqlcipher_params: Option<SqlCipherParams>,
     view_mode: RwLock<ViewMode>,
     backend: RwLock<Backend>,
 }
@@ -191,10 +199,30 @@ impl QueryStore {
     }
 
     fn remove_source(&mut self, source_id: &SourceId) {
+        for entry in self.entries.values() {
+            if &entry.source_id == source_id {
+                entry.cancel.store(true, AtomicOrdering::Relaxed);
+            }
+        }
         self.entries
             .retain(|_, entry| &entry.source_id != source_id);
         let entries = &self.entries;
         self.order.retain(|id| entries.contains_key(id));
+    }
+
+    /// Cancel all queries belonging to `source_id` without deleting any entry.
+    /// Returns the cancel flags that were previously `false` so a failed close
+    /// can roll back only the flags it actually changed.
+    fn cancel_source(&mut self, source_id: &SourceId) -> Vec<Arc<AtomicBool>> {
+        let mut cancelled = Vec::new();
+        for entry in self.entries.values() {
+            if &entry.source_id == source_id
+                && !entry.cancel.swap(true, AtomicOrdering::Relaxed)
+            {
+                cancelled.push(entry.cancel.clone());
+            }
+        }
+        cancelled
     }
 }
 
@@ -205,6 +233,9 @@ pub struct SearchStatus {
     pub state: String, // "running" | "completed" | "cancelled" | "failed"
     pub hit_count: usize,
     pub truncated: bool,
+    pub truncated_reason: Option<String>,
+    pub scanned_bytes: u64,
+    pub total_bytes: u64,
     pub error: Option<String>,
 }
 
@@ -212,18 +243,49 @@ struct SearchProgress {
     state: String,
     hits: Vec<ByteSearchHit>,
     truncated: bool,
+    truncated_reason: Option<String>,
+    scanned_bytes: u64,
+    total_bytes: u64,
     error: Option<String>,
+}
+
+type SearchDoneHandle = Arc<(Mutex<bool>, Condvar)>;
+
+struct SearchDoneGuard(SearchDoneHandle);
+
+impl Drop for SearchDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn wait_search_done(done: &(Mutex<bool>, Condvar), timeout: Duration) {
+    let (lock, cvar) = done;
+    if let Ok(guard) = lock.lock() {
+        let _ = cvar.wait_timeout_while(guard, timeout, |finished| !*finished);
+    }
 }
 
 struct SearchSession {
     source_id: SourceId,
     cancel: Arc<AtomicBool>,
+    scanned_bytes: Arc<AtomicU64>,
+    total_bytes: Arc<AtomicU64>,
+    live_hit_count: Arc<AtomicUsize>,
+    done: SearchDoneHandle,
     progress: Arc<Mutex<SearchProgress>>,
 }
 
 struct SearchStore {
     entries: HashMap<SearchId, SearchSession>,
     order: VecDeque<SearchId>,
+    /// Evicted workers that were cancelled and are still winding down; tracked
+    /// until finished so `close_with_report` can wait for all handles to close.
+    draining: Vec<(SourceId, SearchDoneHandle)>,
     capacity: usize,
 }
 
@@ -232,15 +294,47 @@ impl SearchStore {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            draining: Vec::new(),
             capacity,
         }
     }
 
+    fn prune_finished_draining(&mut self) {
+        self.draining.retain(|(_, done)| {
+            done.0.lock().map(|finished| !*finished).unwrap_or(false)
+        });
+    }
+
     fn insert(&mut self, id: SearchId, session: SearchSession) {
+        self.prune_finished_draining();
         while self.entries.len() >= self.capacity {
-            match self.order.pop_front() {
+            // Prefer evicting the oldest non-running session; if all are running,
+            // cancel the oldest running session and track its completion handle
+            // in `draining` so no worker runs detached from lifecycle management.
+            let evict_idx = self
+                .order
+                .iter()
+                .position(|existing| {
+                    self.entries
+                        .get(existing)
+                        .and_then(|s| s.progress.lock().ok().map(|p| p.state != "running"))
+                        .unwrap_or(true)
+                })
+                .unwrap_or(0);
+            match self.order.remove(evict_idx) {
                 Some(oldest) => {
-                    self.entries.remove(&oldest);
+                    if let Some(evicted) = self.entries.remove(&oldest) {
+                        evicted.cancel.store(true, AtomicOrdering::Relaxed);
+                        let still_running = evicted
+                            .done
+                            .0
+                            .lock()
+                            .map(|finished| !*finished)
+                            .unwrap_or(false);
+                        if still_running {
+                            self.draining.push((evicted.source_id, evicted.done));
+                        }
+                    }
                 }
                 None => break,
             }
@@ -250,15 +344,55 @@ impl SearchStore {
     }
 
     fn remove(&mut self, id: &SearchId) {
-        self.entries.remove(id);
+        if let Some(removed) = self.entries.remove(id) {
+            removed.cancel.store(true, AtomicOrdering::Relaxed);
+        }
         self.order.retain(|existing| existing != id);
     }
 
-    fn remove_source(&mut self, source_id: &SourceId) {
+    fn remove_source(&mut self, source_id: &SourceId) -> Vec<SearchDoneHandle> {
+        self.prune_finished_draining();
+        let mut wait_handles = Vec::new();
+        for session in self.entries.values() {
+            if &session.source_id == source_id {
+                session.cancel.store(true, AtomicOrdering::Relaxed);
+                wait_handles.push(session.done.clone());
+            }
+        }
         self.entries
             .retain(|_, session| &session.source_id != source_id);
         let entries = &self.entries;
         self.order.retain(|id| entries.contains_key(id));
+
+        let mut remaining_draining = Vec::new();
+        for (sid, done) in self.draining.drain(..) {
+            if &sid == source_id {
+                wait_handles.push(done);
+            } else {
+                remaining_draining.push((sid, done));
+            }
+        }
+        self.draining = remaining_draining;
+        wait_handles
+    }
+
+    /// Cancel all running searches belonging to `source_id` and collect their
+    /// completion handles (including matching `draining` workers) without
+    /// deleting any entry.
+    fn cancel_source(&mut self, source_id: &SourceId) -> Vec<SearchDoneHandle> {
+        let mut wait_handles = Vec::new();
+        for session in self.entries.values() {
+            if &session.source_id == source_id {
+                session.cancel.store(true, AtomicOrdering::Relaxed);
+                wait_handles.push(session.done.clone());
+            }
+        }
+        for (sid, done) in &self.draining {
+            if sid == source_id {
+                wait_handles.push(done.clone());
+            }
+        }
+        wait_handles
     }
 }
 
@@ -269,6 +403,7 @@ pub struct CoreService {
     queries: Mutex<QueryStore>,
     searches: Mutex<SearchStore>,
     blobs: Mutex<HashMap<BlobRefId, SourceId>>,
+    pending_ephemeral_cleanup: Mutex<HashMap<SourceId, Option<Arc<SourceEntry>>>>,
 }
 
 impl CoreService {
@@ -281,7 +416,13 @@ impl CoreService {
             queries: Mutex::new(QueryStore::new(QUERY_CACHE_CAPACITY)),
             searches: Mutex::new(SearchStore::new(SEARCH_CACHE_CAPACITY)),
             blobs: Mutex::new(HashMap::new()),
+            pending_ephemeral_cleanup: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Whether this binary was compiled with the `sqlcipher` feature enabled.
+    pub fn supports_sqlcipher(&self) -> bool {
+        forensic_db_format_sqlite::SQLCIPHER_ENABLED
     }
 
     /// Block until the background original-evidence hash finishes.
@@ -402,34 +543,52 @@ impl CoreService {
         let source_id = self.target_source_id(target)?;
         let search_id = generate_search_id();
         let cancel = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Mutex::new(SearchProgress {
-            state: "running".to_string(),
-            hits: Vec::new(),
-            truncated: false,
-            error: None,
-        }));
+        let scanned_bytes = Arc::new(AtomicU64::new(0));
+        let total_bytes = Arc::new(AtomicU64::new(0));
+        let live_hit_count = Arc::new(AtomicUsize::new(0));
 
-        // Prepare owned input handle/bytes before spawning background worker.
+        // Prepare lightweight owned target handles without blocking on full BLOB reads.
         enum PreparedTarget {
             File(PathBuf),
             Empty,
-            Bytes(Vec<u8>),
+            Blob(Arc<SourceEntry>, BlobRefId),
         }
         let prepared = match target {
             RawTarget::SourceMain(id) => {
                 let source = self.get_source(id)?;
+                if let Ok(meta) = std::fs::metadata(&source.open_path) {
+                    total_bytes.store(meta.len(), AtomicOrdering::Relaxed);
+                }
                 PreparedTarget::File(source.open_path.clone())
             }
             RawTarget::SourceWal(id) => {
                 let source = self.get_source(id)?;
                 if source.wal_path.exists() {
+                    if let Ok(meta) = std::fs::metadata(&source.wal_path) {
+                        total_bytes.store(meta.len(), AtomicOrdering::Relaxed);
+                    }
                     PreparedTarget::File(source.wal_path.clone())
                 } else {
                     PreparedTarget::Empty
                 }
             }
-            RawTarget::Blob(blob_id) => PreparedTarget::Bytes(self.read_blob_bytes(blob_id)?),
+            RawTarget::Blob(blob_id) => {
+                let source = self.find_blob_source(blob_id)?;
+                PreparedTarget::Blob(source, blob_id.clone())
+            }
         };
+
+        let progress = Arc::new(Mutex::new(SearchProgress {
+            state: "running".to_string(),
+            hits: Vec::new(),
+            truncated: false,
+            truncated_reason: None,
+            scanned_bytes: 0,
+            total_bytes: total_bytes.load(AtomicOrdering::Relaxed),
+            error: None,
+        }));
+
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
 
         {
             let mut store = mutex_lock(&self.searches, "searches")?;
@@ -438,6 +597,10 @@ impl CoreService {
                 SearchSession {
                     source_id: source_id.clone(),
                     cancel: cancel.clone(),
+                    scanned_bytes: scanned_bytes.clone(),
+                    total_bytes: total_bytes.clone(),
+                    live_hit_count: live_hit_count.clone(),
+                    done: done.clone(),
                     progress: progress.clone(),
                 },
             );
@@ -448,38 +611,79 @@ impl CoreService {
         let worker_source = source_id.clone();
         let target_lbl = target_label(target).to_string();
         let mode_lbl = byte_search_mode_label(&mode).to_string();
+        let worker_scanned = scanned_bytes.clone();
+        let worker_total = total_bytes.clone();
+        let worker_hits = live_hit_count.clone();
+        let worker_done = done.clone();
 
-        std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("fdbv-byte-search".to_string())
             .spawn(move || {
+                let _done_guard = SearchDoneGuard(worker_done);
                 let options = SearchOptions::default();
-                let res = match prepared {
+                let counters = SearchProgressCounters {
+                    scanned_bytes: Some(worker_scanned.as_ref()),
+                    hit_count: Some(worker_hits.as_ref()),
+                };
+                let res: Result<SearchOutcome, ServiceError> = match prepared {
                     PreparedTarget::File(path) => match File::open(&path) {
                         Ok(mut file) => match file.metadata() {
-                            Ok(meta) => search_reader(
-                                &mut file,
-                                meta.len(),
-                                &mode,
-                                &options,
-                                Some(cancel.as_ref()),
-                            ),
+                            Ok(meta) => {
+                                worker_total.store(meta.len(), AtomicOrdering::Relaxed);
+                                search_reader_with_progress(
+                                    &mut file,
+                                    meta.len(),
+                                    &mode,
+                                    &options,
+                                    Some(cancel.as_ref()),
+                                    Some(&counters),
+                                )
+                            }
                             Err(e) => Err(ServiceError::Io(e.to_string())),
                         },
                         Err(e) => Err(ServiceError::Io(e.to_string())),
                     },
-                    PreparedTarget::Empty => Ok(Vec::new()),
-                    PreparedTarget::Bytes(bytes) => {
-                        search_bytes(&bytes, &mode, &options, Some(cancel.as_ref()))
+                    PreparedTarget::Empty => Ok(SearchOutcome {
+                        hits: Vec::new(),
+                        truncated: false,
+                        truncated_reason: None,
+                        scanned_bytes: 0,
+                        total_bytes: 0,
+                    }),
+                    PreparedTarget::Blob(source, blob_id) => {
+                        match read_blob_bytes_bounded(
+                            &source,
+                            &blob_id,
+                            MAX_BLOB_SEARCH_BYTES,
+                            Some(cancel.as_ref()),
+                        ) {
+                            Ok(bytes) => {
+                                worker_total.store(bytes.len() as u64, AtomicOrdering::Relaxed);
+                                search_bytes_with_progress(
+                                    &bytes,
+                                    &mode,
+                                    &options,
+                                    Some(cancel.as_ref()),
+                                    Some(&counters),
+                                )
+                            }
+                            Err(err) => Err(err),
+                        }
                     }
                 };
 
                 if let Ok(mut guard) = progress.lock() {
                     match res {
-                        Ok(hits) => {
-                            let hit_count = hits.len();
-                            let truncated = hit_count >= options.max_hits;
-                            guard.hits = hits;
-                            guard.truncated = truncated;
+                        Ok(outcome) => {
+                            let hit_count = outcome.hits.len();
+                            worker_scanned.store(outcome.scanned_bytes, AtomicOrdering::Relaxed);
+                            worker_total.store(outcome.total_bytes, AtomicOrdering::Relaxed);
+                            worker_hits.store(hit_count, AtomicOrdering::Relaxed);
+                            guard.hits = outcome.hits;
+                            guard.truncated = outcome.truncated;
+                            guard.truncated_reason = outcome.truncated_reason;
+                            guard.scanned_bytes = outcome.scanned_bytes;
+                            guard.total_bytes = outcome.total_bytes;
                             guard.state = "completed".to_string();
                             let mut meta = BTreeMap::new();
                             meta.insert("search_id".to_string(), worker_sid.to_string());
@@ -489,16 +693,32 @@ impl CoreService {
                             let _ = logger.log(Some(worker_source), "byte_search", meta);
                         }
                         Err(ServiceError::Cancelled(_)) => {
+                            guard.scanned_bytes = worker_scanned.load(AtomicOrdering::Relaxed);
+                            guard.total_bytes = worker_total.load(AtomicOrdering::Relaxed);
                             guard.state = "cancelled".to_string();
                         }
                         Err(err) => {
+                            guard.scanned_bytes = worker_scanned.load(AtomicOrdering::Relaxed);
+                            guard.total_bytes = worker_total.load(AtomicOrdering::Relaxed);
                             guard.state = "failed".to_string();
                             guard.error = Some(err.to_string());
                         }
                     }
                 }
-            })
-            .map_err(|e| ServiceError::Internal(format!("failed to spawn search worker: {e}")))?;
+            });
+
+        if let Err(e) = spawn_res {
+            if let Ok(mut finished) = done.0.lock() {
+                *finished = true;
+                done.1.notify_all();
+            }
+            if let Ok(mut store) = self.searches.lock() {
+                store.remove(&search_id);
+            }
+            return Err(ServiceError::Internal(format!(
+                "failed to spawn search worker: {e}"
+            )));
+        }
 
         Ok(search_id)
     }
@@ -511,41 +731,404 @@ impl CoreService {
             .get(search_id)
             .ok_or_else(|| ServiceError::NotFound(format!("search not found: {search_id}")))?;
         let guard = mutex_lock(&session.progress, "search_progress")?;
+        let is_running = guard.state == "running";
+        let hit_count = if is_running {
+            session.live_hit_count.load(AtomicOrdering::Relaxed)
+        } else {
+            guard.hits.len()
+        };
+        let scanned_bytes = if is_running {
+            session.scanned_bytes.load(AtomicOrdering::Relaxed)
+        } else {
+            guard.scanned_bytes
+        };
+        let total_bytes = if is_running {
+            session.total_bytes.load(AtomicOrdering::Relaxed)
+        } else {
+            guard.total_bytes
+        };
         Ok(SearchStatus {
             search_id: search_id.to_string(),
             state: guard.state.clone(),
-            hit_count: guard.hits.len(),
+            hit_count,
             truncated: guard.truncated,
+            truncated_reason: guard.truncated_reason.clone(),
+            scanned_bytes,
+            total_bytes,
             error: guard.error.clone(),
         })
     }
 
     /// Close a source and return its single final `VerifyReport` (avoiding double full-file hashing).
+    ///
+    /// Order (V3-03 / R2-03): detach source from registry -> set `closing_cancel` ->
+    /// cancel & drain all in-flight queries, searches, SQL console calls, and blob refs ->
+    /// wait until all background workers and `Arc<SourceEntry>` handles are released ->
+    /// only then delete working copy via `evidence.close_evidence`. If handles are still
+    /// busy after the drain timeout, re-attach the source and return an explicit Busy error
+    /// instead of deleting an in-use working copy or swallowing removal failures.
+    ///
+    /// Busy rollback restores `closing_cancel` and the active `QueryId` cancel flags, but
+    /// in-flight byte searches that already received a cancel signal during the drain keep
+    /// their `cancelled` state (or finish as `completed`); their status remains queryable
+    /// and new searches can be started on the restored source.
     pub fn close_with_report(&self, source_id: &SourceId) -> Result<VerifyReport, ServiceError> {
+        self.close_with_report_with_timeout(source_id, Duration::from_secs(5))
+    }
+
+    fn close_with_report_with_timeout(
+        &self,
+        source_id: &SourceId,
+        drain_timeout: Duration,
+    ) -> Result<VerifyReport, ServiceError> {
         let removed = {
             let mut map = write_lock(&self.sources, "sources")?;
             map.remove(source_id)
         };
-        if removed.is_none() {
+        let Some(removed_source) = removed else {
             return Err(ServiceError::NotFound(format!(
                 "evidence source is not open: {source_id}"
             )));
-        }
-        drop(removed);
+        };
 
-        let close_result = self.evidence.close_evidence(source_id);
-        {
+        // 1. Signal source-level cancellation and cancel running queries/searches
+        //    without deleting entries yet, so a busy/failed close can roll back.
+        removed_source
+            .closing_cancel
+            .store(true, AtomicOrdering::Relaxed);
+        let cancelled_query_flags = {
             let mut store = mutex_lock(&self.queries, "queries")?;
-            store.remove_source(source_id);
-        }
-        {
+            store.cancel_source(source_id)
+        };
+        let search_wait_handles = {
             let mut store = mutex_lock(&self.searches, "searches")?;
+            store.cancel_source(source_id)
+        };
+
+        // 2. Wait for in-flight search workers to wind down and release file handles.
+        let drain_deadline = Instant::now() + drain_timeout;
+        for done in &search_wait_handles {
+            let remaining = drain_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            wait_search_done(done, remaining);
+        }
+
+        // 3. Wait until all in-flight query/execute_sql threads drop their Arc<SourceEntry>
+        //    so SQLite connections are closed before deleting the working copy.
+        while Arc::strong_count(&removed_source) > 1 && Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let searches_finished = search_wait_handles.iter().all(|done| {
+            done.0
+                .lock()
+                .map(|finished| *finished)
+                .unwrap_or(true)
+        });
+        if Arc::strong_count(&removed_source) > 1 || !searches_finished {
+            // Busy: restore the source, its closing flag, and only the query
+            // cancel flags that this close attempt flipped to `true`.
+            removed_source
+                .closing_cancel
+                .store(false, AtomicOrdering::Relaxed);
+            for flag in &cancelled_query_flags {
+                flag.store(false, AtomicOrdering::Relaxed);
+            }
+            if let Ok(mut map) = write_lock(&self.sources, "sources") {
+                map.insert(source_id.clone(), removed_source);
+            }
+            return Err(ServiceError::Busy(format!(
+                "source '{source_id}' is busy: active operations did not finish before close timeout"
+            )));
+        }
+
+        // 4. Release backend file handles before deleting the working copy.
+        let previous_backend = {
+            let previous = {
+                let mut backend = write_lock(&removed_source.backend, "backend")?;
+                std::mem::replace(&mut *backend, Backend::Raw)
+            };
+            match previous {
+                // Drop SQLite connections immediately so Windows can delete files.
+                Backend::Sqlite(sqlite) => {
+                    drop(sqlite);
+                    None
+                }
+                other => Some(other),
+            }
+        };
+
+        match self.evidence.close_evidence(source_id) {
+            Ok(report) => {
+                if let Ok(mut store) = self.queries.lock() {
+                    store.remove_source(source_id);
+                }
+                if let Ok(mut store) = self.searches.lock() {
+                    store.remove_source(source_id);
+                }
+                if let Ok(mut registry) = self.blobs.lock() {
+                    registry.retain(|_, registered| registered != source_id);
+                }
+                drop(removed_source);
+                Ok(report)
+            }
+            Err(err) => {
+                // R4-01: Distinguish pre-cleanup failures from post-cleanup errors.
+                // If `EvidenceManager` already unregistered the source (its working
+                // copy was removed and only `verify_original`/`close_log` failed),
+                // never re-insert a zombie entry into `self.sources`.
+                if !self.evidence.is_active(source_id) {
+                    if let Ok(mut store) = self.queries.lock() {
+                        store.remove_source(source_id);
+                    }
+                    if let Ok(mut store) = self.searches.lock() {
+                        store.remove_source(source_id);
+                    }
+                    if let Ok(mut registry) = self.blobs.lock() {
+                        registry.retain(|_, registered| registered != source_id);
+                    }
+                    drop(removed_source);
+                    return Err(err);
+                }
+
+                let view_mode = read_lock(&removed_source.view_mode, "view_mode")
+                    .map(|guard| guard.clone())
+                    .unwrap_or(ViewMode::MainWithWal);
+                let restore_result: Result<(), ServiceError> = match previous_backend {
+                    Some(backend) => match write_lock(&removed_source.backend, "backend") {
+                        Ok(mut slot) => {
+                            *slot = backend;
+                            Ok(())
+                        }
+                        Err(lock_err) => Err(lock_err),
+                    },
+                    None => {
+                        // R5-02: Verify working copy and all copied companions (e.g. `-wal`)
+                        // are still intact before reopening SQLite/SQLCipher so a partial
+                        // `remove_dir_all` never re-exposes a stale WAL-missing view.
+                        if let Err(intact_err) = self.evidence.verify_working_copy_intact(source_id)
+                        {
+                            Err(intact_err)
+                        } else {
+                            let reopened = if let Some(params) =
+                                removed_source.sqlcipher_params.clone()
+                            {
+                                SqliteSource::open_sqlcipher(
+                                    source_id.clone(),
+                                    removed_source.open_path.clone(),
+                                    view_mode,
+                                    &params,
+                                )
+                            } else {
+                                SqliteSource::open(
+                                    source_id.clone(),
+                                    removed_source.open_path.clone(),
+                                    view_mode,
+                                )
+                            };
+                            match reopened {
+                                Ok(sqlite) => match write_lock(&removed_source.backend, "backend") {
+                                    Ok(mut slot) => {
+                                        *slot = Backend::Sqlite(sqlite);
+                                        Ok(())
+                                    }
+                                    Err(lock_err) => Err(lock_err),
+                                },
+                                Err(reopen_err) => Err(reopen_err),
+                            }
+                        }
+                    }
+                };
+                if let Err(reopen_err) = restore_result {
+                    // Never silently downgrade to `Backend::Raw` and re-register a
+                    // half-broken source; detach it for deferred cleanup instead.
+                    if let Ok(mut store) = self.queries.lock() {
+                        store.remove_source(source_id);
+                    }
+                    if let Ok(mut store) = self.searches.lock() {
+                        store.remove_source(source_id);
+                    }
+                    if let Ok(mut registry) = self.blobs.lock() {
+                        registry.retain(|_, registered| registered != source_id);
+                    }
+                    if let Ok(mut pending) = self.pending_ephemeral_cleanup.lock() {
+                        pending.insert(source_id.clone(), None);
+                    }
+                    drop(removed_source);
+                    return Err(ServiceError::Io(format!(
+                        "{err}; backend could not be reopened ({reopen_err}), source detached for deferred cleanup"
+                    )));
+                }
+                removed_source
+                    .closing_cancel
+                    .store(false, AtomicOrdering::Relaxed);
+                for flag in &cancelled_query_flags {
+                    flag.store(false, AtomicOrdering::Relaxed);
+                }
+                if let Ok(mut map) = write_lock(&self.sources, "sources") {
+                    map.insert(source_id.clone(), removed_source);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn remove_pending_ephemeral_cleanup(&self, source_id: &SourceId) {
+        if let Ok(mut pending) = self.pending_ephemeral_cleanup.lock() {
+            pending.remove(source_id);
+        }
+    }
+
+    fn cleanup_source_aux_state(&self, source_id: &SourceId) {
+        if let Ok(mut store) = self.queries.lock() {
             store.remove_source(source_id);
         }
-        {
-            let mut registry = mutex_lock(&self.blobs, "blobs")?;
+        if let Ok(mut store) = self.searches.lock() {
+            store.remove_source(source_id);
+        }
+        if let Ok(mut registry) = self.blobs.lock() {
             registry.retain(|_, registered| registered != source_id);
         }
+    }
+
+    /// Retry cleanup of ephemeral sources whose close timed out or failed,
+    /// returning the number of entries still pending afterwards.
+    pub fn retry_pending_ephemeral_cleanups(&self) -> usize {
+        let pending: Vec<SourceId> = self
+            .pending_ephemeral_cleanup
+            .lock()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        for source_id in pending {
+            let _ = self.close_ephemeral_source_with_timeout(&source_id, Duration::from_secs(2));
+        }
+        self.pending_ephemeral_cleanup
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0)
+    }
+
+    /// Lightweight close for ephemeral plugin-opened sources (R2-01):
+    /// skips waiting for background SHA-256 and skips secondary full-file rehash
+    /// so plugin timeout cleanup completes immediately.
+    fn close_ephemeral_source(&self, source_id: &SourceId) -> Result<(), ServiceError> {
+        self.close_ephemeral_source_with_timeout(source_id, Duration::from_secs(2))
+    }
+
+    fn close_ephemeral_source_with_timeout(
+        &self,
+        source_id: &SourceId,
+        drain_timeout: Duration,
+    ) -> Result<(), ServiceError> {
+        let mut removed = {
+            let mut map = write_lock(&self.sources, "sources")?;
+            map.remove(source_id)
+        };
+        let mut detached_pending = false;
+        if removed.is_none() {
+            if let Ok(mut pending) = self.pending_ephemeral_cleanup.lock() {
+                match pending.remove(source_id) {
+                    Some(Some(entry)) => removed = Some(entry),
+                    Some(None) => detached_pending = true,
+                    None => {}
+                }
+            }
+            if removed.is_none() && !detached_pending && !self.evidence.is_active(source_id) {
+                return Ok(());
+            }
+        }
+
+        let Some(removed_source) = removed else {
+            // Source metadata was already detached (R4-01) or only
+            // `EvidenceManager` still holds it; retry lightweight cleanup.
+            let close_result = self.evidence.close_evidence_fast(source_id);
+            if close_result.is_err() && self.evidence.is_active(source_id) {
+                if let Ok(mut pending) = self.pending_ephemeral_cleanup.lock() {
+                    pending.insert(source_id.clone(), None);
+                }
+                return close_result;
+            }
+            self.remove_pending_ephemeral_cleanup(source_id);
+            return close_result;
+        };
+
+        removed_source
+            .closing_cancel
+            .store(true, AtomicOrdering::Relaxed);
+        {
+            let mut store = mutex_lock(&self.queries, "queries")?;
+            let _ = store.cancel_source(source_id);
+        }
+        let search_wait_handles = {
+            let mut store = mutex_lock(&self.searches, "searches")?;
+            store.cancel_source(source_id)
+        };
+
+        let drain_deadline = Instant::now() + drain_timeout;
+        for done in &search_wait_handles {
+            let remaining = drain_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            wait_search_done(done, remaining);
+        }
+        while Arc::strong_count(&removed_source) > 1 && Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let searches_finished = search_wait_handles.iter().all(|done| {
+            done.0
+                .lock()
+                .map(|finished| *finished)
+                .unwrap_or(true)
+        });
+        if Arc::strong_count(&removed_source) > 1 || !searches_finished {
+            // R4-02: keep busy ephemeral sources quarantined in the internal
+            // pending cleanup queue, never re-exposed via `list_sources()`.
+            if let Ok(mut pending) = self.pending_ephemeral_cleanup.lock() {
+                pending.insert(source_id.clone(), Some(removed_source));
+            }
+            let mut meta = BTreeMap::new();
+            meta.insert("timeout_ms".to_string(), drain_timeout.as_millis().to_string());
+            let _ = self
+                .evidence
+                .logger()
+                .log(Some(source_id.clone()), "ephemeral_close_busy", meta);
+            return Err(ServiceError::Busy(format!(
+                "ephemeral source '{source_id}' is busy: active operations did not finish before close timeout"
+            )));
+        }
+
+        {
+            let mut backend = write_lock(&removed_source.backend, "backend")?;
+            *backend = Backend::Raw;
+        }
+        let close_result = self.evidence.close_evidence_fast(source_id);
+        if close_result.is_err() && self.evidence.is_active(source_id) {
+            let working_copy_dir = removed_source.working_copy_dir.clone();
+            let err_text = close_result
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            if let Ok(mut pending) = self.pending_ephemeral_cleanup.lock() {
+                pending.insert(source_id.clone(), Some(removed_source));
+            }
+            let mut meta = BTreeMap::new();
+            meta.insert("error".to_string(), err_text);
+            if let Some(copy_dir) = &working_copy_dir {
+                meta.insert("path".to_string(), copy_dir.display().to_string());
+            }
+            let _ = self
+                .evidence
+                .logger()
+                .log(Some(source_id.clone()), "ephemeral_close_failed", meta);
+            return close_result;
+        }
+
+        self.cleanup_source_aux_state(source_id);
+        self.remove_pending_ephemeral_cleanup(source_id);
+        drop(removed_source);
         close_result
     }
 
@@ -598,6 +1181,26 @@ impl CoreService {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, ServiceError> {
+        self.call_plugin_with_timeout(
+            plugins_dir,
+            plugin_id,
+            method,
+            params,
+            Duration::from_secs(60),
+        )
+    }
+
+    /// Spawn a discovered plugin with an explicit wall-clock timeout enforced
+    /// across both RPC waiting and reverse host callbacks (including DB copy,
+    /// SQLite lock wait, prepare, and step).
+    pub fn call_plugin_with_timeout(
+        &self,
+        plugins_dir: &Path,
+        plugin_id: &str,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, ServiceError> {
         let manifests = discover_plugins(plugins_dir);
         let manifest = manifests
             .into_iter()
@@ -612,12 +1215,41 @@ impl CoreService {
         }
 
         let mut opened_sources: HashMap<String, SourceId> = HashMap::new();
-        let rpc_result = client.call_with_host(method, enriched_params, |cb_method, cb_params| {
-            self.handle_plugin_host_call(cb_method, cb_params, &mut opened_sources)
-        });
+        let rpc_result = client.call_with_host_deadline(
+            method,
+            enriched_params,
+            timeout,
+            |cb_method, cb_params, deadline| {
+                self.handle_plugin_host_call(cb_method, cb_params, &mut opened_sources, deadline)
+            },
+        );
 
         for sid in opened_sources.values() {
-            let _ = self.close(sid);
+            if let Err(err) = self.close_ephemeral_source(sid) {
+                let mut meta = BTreeMap::new();
+                meta.insert("error".to_string(), err.to_string());
+                let _ = self
+                    .evidence
+                    .logger()
+                    .log(Some(sid.clone()), "ephemeral_close_failed", meta);
+                let mut warning = BTreeMap::new();
+                warning.insert("code".to_string(), "ephemeral_cleanup_deferred".to_string());
+                warning.insert("source_id".to_string(), sid.to_string());
+                warning.insert("error".to_string(), err.to_string());
+                let _ = self
+                    .evidence
+                    .logger()
+                    .log(Some(sid.clone()), "warning", warning);
+            }
+        }
+        let remaining = self.retry_pending_ephemeral_cleanups();
+        if remaining > 0 {
+            let mut meta = BTreeMap::new();
+            meta.insert("remaining".to_string(), remaining.to_string());
+            let _ = self
+                .evidence
+                .logger()
+                .log(None, "ephemeral_cleanup_pending", meta);
         }
 
         rpc_result.map_err(ServiceError::Io)
@@ -628,11 +1260,15 @@ impl CoreService {
         method: &str,
         params: serde_json::Value,
         opened_sources: &mut HashMap<String, SourceId>,
+        deadline: std::time::Instant,
     ) -> Result<serde_json::Value, String> {
+        if Instant::now() >= deadline {
+            return Err(format!("host callback '{method}' deadline exceeded"));
+        }
         match method {
-            "host.sqlite.query" => self.host_sqlite_query(params, opened_sources),
-            "host.blob.decode" => Self::host_blob_decode(params),
-            "host.timestamp.decode" => Self::host_timestamp_decode(params),
+            "host.sqlite.query" => self.host_sqlite_query(params, opened_sources, deadline),
+            "host.blob.decode" => Self::host_blob_decode(params, deadline),
+            "host.timestamp.decode" => Self::host_timestamp_decode(params, deadline),
             other => Err(format!("unsupported host method: {other}")),
         }
     }
@@ -641,7 +1277,11 @@ impl CoreService {
         &self,
         params: serde_json::Value,
         opened_sources: &mut HashMap<String, SourceId>,
+        deadline: std::time::Instant,
     ) -> Result<serde_json::Value, String> {
+        if Instant::now() >= deadline {
+            return Err("host.sqlite.query deadline exceeded before open".to_string());
+        }
         let db_path = params
             .get("path")
             .and_then(serde_json::Value::as_str)
@@ -673,20 +1313,45 @@ impl CoreService {
             let info = if let Some(sc_val) = sqlcipher_val {
                 let sc_params: SqlCipherParams = serde_json::from_value(sc_val)
                     .map_err(|e| format!("invalid sqlcipher params: {e}"))?;
-                self.open_sqlcipher(db_path, mode, sc_params)
+                if sc_params
+                    .kdf_iter
+                    .is_some_and(|iter| iter == 0 || iter > MAX_PLUGIN_KDF_ITER)
+                {
+                    return Err(format!(
+                        "plugin sqlcipher kdf_iter must be between 1 and {MAX_PLUGIN_KDF_ITER}"
+                    ));
+                }
+                self.open_ephemeral_sqlcipher_with_deadline(db_path, mode, sc_params, Some(deadline))
                     .map_err(|e| e.to_string())?
             } else {
-                self.open(db_path, mode).map_err(|e| e.to_string())?
+                // R2-02: Lightweight 16-byte SQLite header pre-check before copying/parsing
+                // so a plugin cannot force full JSON/plist/text parsing of a large non-SQLite file.
+                let mut magic = [0u8; 16];
+                let mut probe = File::open(db_path)
+                    .map_err(|e| format!("failed to open '{db_path}': {e}"))?;
+                probe.read_exact(&mut magic).map_err(|_| {
+                    format!("target '{db_path}' is too small to be a SQLite database")
+                })?;
+                if &magic != b"SQLite format 3\0" {
+                    return Err(format!(
+                        "target '{db_path}' does not have a valid SQLite header"
+                    ));
+                }
+                self.open_ephemeral_sqlite_with_deadline(db_path, mode, Some(deadline))
+                    .map_err(|e| e.to_string())?
             };
             opened_sources.insert(cache_key, info.id.clone());
             info.id
         };
 
+        if Instant::now() >= deadline {
+            return Err("host.sqlite.query deadline exceeded before query".to_string());
+        }
         let source = self.get_source(&source_id).map_err(|e| e.to_string())?;
         let backend = read_lock(&source.backend, "backend").map_err(|e| e.to_string())?;
         let result = match &*backend {
             Backend::Sqlite(sqlite) => sqlite
-                .execute_readonly_sql_with_blob_limit(sql, limit, max_blob_bytes)
+                .execute_readonly_sql_with_options(sql, limit, max_blob_bytes, Some(deadline))
                 .map_err(|e| e.to_string())?,
             _ => {
                 return Err(format!(
@@ -697,22 +1362,40 @@ impl CoreService {
         serde_json::to_value(&result).map_err(|e| format!("serialize query result: {e}"))
     }
 
-    fn host_blob_decode(params: serde_json::Value) -> Result<serde_json::Value, String> {
+    fn host_blob_decode(
+        params: serde_json::Value,
+        deadline: std::time::Instant,
+    ) -> Result<serde_json::Value, String> {
+        if Instant::now() >= deadline {
+            return Err("host.blob.decode deadline exceeded".to_string());
+        }
         let hex = params
             .get("hex")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| "host.blob.decode requires string 'hex'".to_string())?;
+        if hex.len() > 32 * 1024 * 1024 {
+            return Err("host.blob.decode hex input exceeds 32 MiB limit".to_string());
+        }
         let max_depth = params
             .get("max_depth")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(4)
             .clamp(1, 8) as usize;
         let bytes = decode_hex_str(hex)?;
+        if Instant::now() >= deadline {
+            return Err("host.blob.decode deadline exceeded".to_string());
+        }
         let nodes = decode_blob_chain(&bytes, max_depth);
         serde_json::to_value(&nodes).map_err(|e| format!("serialize decode nodes: {e}"))
     }
 
-    fn host_timestamp_decode(params: serde_json::Value) -> Result<serde_json::Value, String> {
+    fn host_timestamp_decode(
+        params: serde_json::Value,
+        deadline: std::time::Instant,
+    ) -> Result<serde_json::Value, String> {
+        if Instant::now() >= deadline {
+            return Err("host.timestamp.decode deadline exceeded".to_string());
+        }
         let tz_offset = params
             .get("tz_offset_secs")
             .and_then(serde_json::Value::as_i64)
@@ -841,54 +1524,92 @@ impl CoreService {
         }
     }
 
-    fn read_blob_bytes(&self, blob_id: &BlobRefId) -> Result<Vec<u8>, ServiceError> {
+    fn read_blob_bytes_bounded(
+        &self,
+        blob_id: &BlobRefId,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ServiceError> {
         let source = self.find_blob_source(blob_id)?;
-        let backend = read_lock(&source.backend, "backend")?;
-        match &*backend {
-            Backend::Sqlite(sqlite) => {
-                let size = sqlite.blob_size(blob_id)?;
-                let mut out = Vec::new();
-                let mut offset = 0u64;
-                while offset < size {
-                    let remaining = usize::try_from(size - offset).unwrap_or(usize::MAX);
-                    let want = remaining.min(MAX_RAW_READ_BYTES);
-                    let chunk = sqlite.read_blob(blob_id, offset, want)?;
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    offset = offset.saturating_add(chunk.len() as u64);
-                    out.extend_from_slice(&chunk);
-                }
-                Ok(out)
-            }
-            _ => Err(ServiceError::NotFound(format!(
-                "blob reference not found: {blob_id}"
-            ))),
-        }
+        read_blob_bytes_bounded(&source, blob_id, max_bytes, None)
+    }
+
+    fn read_blob_bytes(&self, blob_id: &BlobRefId) -> Result<Vec<u8>, ServiceError> {
+        self.read_blob_bytes_bounded(blob_id, MAX_BLOB_SEARCH_BYTES)
     }
 }
 
-impl Service for CoreService {
-    fn open(&self, path: &str, mode: OpenMode) -> Result<SourceInfo, ServiceError> {
+fn read_blob_bytes_bounded(
+    source: &SourceEntry,
+    blob_id: &BlobRefId,
+    max_bytes: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, ServiceError> {
+    let backend = read_lock(&source.backend, "backend")?;
+    match &*backend {
+        Backend::Sqlite(sqlite) => {
+            let size = sqlite.blob_size(blob_id)?;
+            if size > max_bytes {
+                return Err(ServiceError::InvalidArgument(format!(
+                    "blob size ({size} B) exceeds maximum allowed limit ({max_bytes} B)"
+                )));
+            }
+            let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+            let mut offset = 0u64;
+            while offset < size {
+                if cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+                    return Err(ServiceError::Cancelled("blob read cancelled".to_string()));
+                }
+                let remaining = usize::try_from(size - offset).unwrap_or(usize::MAX);
+                let want = remaining.min(MAX_RAW_READ_BYTES);
+                let chunk = sqlite.read_blob(blob_id, offset, want)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                offset = offset.saturating_add(chunk.len() as u64);
+                out.extend_from_slice(&chunk);
+            }
+            Ok(out)
+        }
+        _ => Err(ServiceError::NotFound(format!(
+            "blob reference not found: {blob_id}"
+        ))),
+    }
+}
+
+impl CoreService {
+    fn open_with_deadline(
+        &self,
+        path: &str,
+        mode: OpenMode,
+        deadline: Option<Instant>,
+    ) -> Result<SourceInfo, ServiceError> {
         if path.trim().is_empty() {
             return Err(ServiceError::InvalidArgument(
                 "evidence path must not be empty".to_string(),
             ));
         }
         let original_path = PathBuf::from(path);
-        let prepared = self.evidence.open_evidence(&original_path, mode.clone())?;
+        let prepared =
+            self.evidence
+                .open_evidence_with_deadline(&original_path, mode.clone(), deadline)?;
         let source_id = prepared.source_id.clone();
 
         let detection = match detect_file(&prepared.open_path) {
             Ok(det) => det,
             Err(error) => {
-                let _ = self.evidence.close_evidence(&source_id);
+                let _ = self.evidence.close_evidence_fast(&source_id);
                 return Err(ServiceError::Io(format!(
                     "failed to detect evidence format {}: {error}",
                     prepared.open_path.display()
                 )));
             }
         };
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            let _ = self.evidence.close_evidence_fast(&source_id);
+            return Err(ServiceError::Cancelled(
+                "open timed out after format detection".to_string(),
+            ));
+        }
 
         let built = match detection.format_id.as_str() {
             "sqlite3" => {
@@ -1085,10 +1806,16 @@ impl Service for CoreService {
         let (backend, view_mode, format, parser_capabilities) = match built {
             Ok(value) => value,
             Err(error) => {
-                let _ = self.evidence.close_evidence(&source_id);
+                let _ = self.evidence.close_evidence_fast(&source_id);
                 return Err(error);
             }
         };
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            let _ = self.evidence.close_evidence_fast(&source_id);
+            return Err(ServiceError::Cancelled(
+                "open timed out after backend initialization".to_string(),
+            ));
+        }
 
         let name = original_path
             .file_name()
@@ -1108,6 +1835,8 @@ impl Service for CoreService {
             parser_capabilities,
             mode,
             working_copy_dir: prepared.working_copy_dir.clone(),
+            closing_cancel: Arc::new(AtomicBool::new(false)),
+            sqlcipher_params: None,
             view_mode: RwLock::new(view_mode),
             backend: RwLock::new(backend),
         });
@@ -1117,6 +1846,201 @@ impl Service for CoreService {
             map.insert(source_id, entry.clone());
         }
         self.build_info(&entry)
+    }
+
+    fn open_ephemeral_sqlite_with_deadline(
+        &self,
+        path: &str,
+        mode: OpenMode,
+        deadline: Option<Instant>,
+    ) -> Result<SourceInfo, ServiceError> {
+        let original_path = PathBuf::from(path);
+        let prepared = self.evidence.open_evidence_ephemeral_with_deadline(
+            &original_path,
+            mode.clone(),
+            deadline,
+        )?;
+        let source_id = prepared.source_id.clone();
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            let _ = self.evidence.close_evidence_fast(&source_id);
+            return Err(ServiceError::Cancelled(
+                "ephemeral sqlite open timed out before connection".to_string(),
+            ));
+        }
+        let view_mode = match prepared.mode {
+            OpenMode::WorkingCopy { .. } => ViewMode::MainWithWal,
+            OpenMode::ZeroCopyImmutable => ViewMode::MainOnly,
+        };
+        let sqlite = match SqliteSource::open(
+            source_id.clone(),
+            prepared.open_path.clone(),
+            view_mode.clone(),
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = self.evidence.close_evidence_fast(&source_id);
+                return Err(err);
+            }
+        };
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            drop(sqlite);
+            let _ = self.evidence.close_evidence_fast(&source_id);
+            return Err(ServiceError::Cancelled(
+                "ephemeral sqlite open timed out after connection".to_string(),
+            ));
+        }
+        let detection = detect_file(&prepared.open_path)
+            .unwrap_or_else(|_| forensic_db_format_detect::detect_bytes(&[], &[], 0, false, false));
+        let name = original_path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| original_path.display().to_string());
+        let wal_path = companion_path(&prepared.open_path, "-wal");
+        let entry = Arc::new(SourceEntry {
+            source_id: source_id.clone(),
+            original_path: prepared.original_path.clone(),
+            open_path: prepared.open_path.clone(),
+            wal_path,
+            name,
+            size_bytes: prepared.size_bytes,
+            mtime_unix_nanos: prepared.mtime_unix_nanos,
+            format: "sqlite".to_string(),
+            detection,
+            parser_capabilities: ParserCapabilities {
+                supports_tables: true,
+                supports_sql_query: true,
+                supports_page_access: true,
+                supports_wal: true,
+                supports_timestamp_hints: true,
+                ..ParserCapabilities::default()
+            },
+            mode,
+            working_copy_dir: prepared.working_copy_dir.clone(),
+            closing_cancel: Arc::new(AtomicBool::new(false)),
+            sqlcipher_params: None,
+            view_mode: RwLock::new(view_mode),
+            backend: RwLock::new(Backend::Sqlite(sqlite)),
+        });
+        {
+            let mut map = write_lock(&self.sources, "sources")?;
+            map.insert(source_id, entry.clone());
+        }
+        self.build_info(&entry)
+    }
+
+    fn open_ephemeral_sqlcipher_with_deadline(
+        &self,
+        path: &str,
+        mode: OpenMode,
+        params: SqlCipherParams,
+        deadline: Option<Instant>,
+    ) -> Result<SourceInfo, ServiceError> {
+        self.open_sqlcipher_internal(path, mode, params, deadline, true)
+    }
+
+    fn open_sqlcipher_with_deadline(
+        &self,
+        path: &str,
+        mode: OpenMode,
+        params: SqlCipherParams,
+        deadline: Option<Instant>,
+    ) -> Result<SourceInfo, ServiceError> {
+        self.open_sqlcipher_internal(path, mode, params, deadline, false)
+    }
+
+    fn open_sqlcipher_internal(
+        &self,
+        path: &str,
+        mode: OpenMode,
+        params: SqlCipherParams,
+        deadline: Option<Instant>,
+        ephemeral: bool,
+    ) -> Result<SourceInfo, ServiceError> {
+        let original_path = PathBuf::from(path);
+        let prepared = if ephemeral {
+            self.evidence.open_evidence_ephemeral_with_deadline(
+                &original_path,
+                mode.clone(),
+                deadline,
+            )?
+        } else {
+            self.evidence
+                .open_evidence_with_deadline(&original_path, mode.clone(), deadline)?
+        };
+        let source_id = prepared.source_id.clone();
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            let _ = self.evidence.close_evidence_fast(&source_id);
+            return Err(ServiceError::Cancelled(
+                "sqlcipher open timed out before decryption".to_string(),
+            ));
+        }
+        let view_mode = match prepared.mode {
+            OpenMode::WorkingCopy { .. } => ViewMode::MainWithWal,
+            OpenMode::ZeroCopyImmutable => ViewMode::MainOnly,
+        };
+        let sqlite = match SqliteSource::open_sqlcipher(
+            source_id.clone(),
+            prepared.open_path.clone(),
+            view_mode.clone(),
+            &params,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = self.evidence.close_evidence_fast(&source_id);
+                return Err(err);
+            }
+        };
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            drop(sqlite);
+            let _ = self.evidence.close_evidence_fast(&source_id);
+            return Err(ServiceError::Cancelled(
+                "sqlcipher open timed out after decryption".to_string(),
+            ));
+        }
+        let detection = detect_file(&prepared.open_path)
+            .unwrap_or_else(|_| forensic_db_format_detect::detect_bytes(&[], &[], 0, false, false));
+        let name = original_path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| original_path.display().to_string());
+        let wal_path = companion_path(&prepared.open_path, "-wal");
+        let entry = Arc::new(SourceEntry {
+            source_id: source_id.clone(),
+            original_path: prepared.original_path.clone(),
+            open_path: prepared.open_path.clone(),
+            wal_path,
+            name,
+            size_bytes: prepared.size_bytes,
+            mtime_unix_nanos: prepared.mtime_unix_nanos,
+            format: "sqlite".to_string(),
+            detection,
+            parser_capabilities: ParserCapabilities {
+                supports_tables: true,
+                supports_sql_query: true,
+                supports_page_access: true,
+                supports_wal: true,
+                supports_encryption: true,
+                supports_timestamp_hints: true,
+                ..ParserCapabilities::default()
+            },
+            mode,
+            working_copy_dir: prepared.working_copy_dir.clone(),
+            closing_cancel: Arc::new(AtomicBool::new(false)),
+            sqlcipher_params: Some(params.clone()),
+            view_mode: RwLock::new(view_mode),
+            backend: RwLock::new(Backend::Sqlite(sqlite)),
+        });
+        {
+            let mut map = write_lock(&self.sources, "sources")?;
+            map.insert(source_id, entry.clone());
+        }
+        self.build_info(&entry)
+    }
+}
+
+impl Service for CoreService {
+    fn open(&self, path: &str, mode: OpenMode) -> Result<SourceInfo, ServiceError> {
+        self.open_with_deadline(path, mode, None)
     }
 
     fn close(&self, source_id: &SourceId) -> Result<(), ServiceError> {
@@ -1422,6 +2346,8 @@ impl Service for CoreService {
                     cursor.as_deref(),
                     limit,
                     &query.sort,
+                    Some(&query.cancel),
+                    Some(&source.closing_cancel),
                 )?,
                 None => fetch_in_memory_rows(
                     rows,
@@ -1440,6 +2366,8 @@ impl Service for CoreService {
                         cursor.as_deref(),
                         limit,
                         &query.sort,
+                        Some(&query.cancel),
+                        Some(&source.closing_cancel),
                     )?,
                     None => fetch_in_memory_rows(
                         rows,
@@ -1459,6 +2387,8 @@ impl Service for CoreService {
                         cursor.as_deref(),
                         limit,
                         &query.sort,
+                        Some(&query.cancel),
+                        Some(&source.closing_cancel),
                     )?,
                     None => fetch_in_memory_rows(
                         rows,
@@ -1478,6 +2408,8 @@ impl Service for CoreService {
                         cursor.as_deref(),
                         limit,
                         &query.sort,
+                        Some(&query.cancel),
+                        Some(&source.closing_cancel),
                     )?,
                     None => fetch_in_memory_rows(
                         rows,
@@ -1495,6 +2427,8 @@ impl Service for CoreService {
                     cursor.as_deref(),
                     limit,
                     &query.sort,
+                    Some(&query.cancel),
+                    Some(&source.closing_cancel),
                 )?,
                 None => fetch_in_memory_rows(
                     &[],
@@ -1549,7 +2483,9 @@ impl Service for CoreService {
                         &filter.schema,
                         &filter.expr,
                         filter.tz_offset_secs,
-                    );
+                        Some(&query.cancel),
+                        Some(&source.closing_cancel),
+                    )?;
                     Ok(exact_count(matched.len()))
                 }
                 None => Ok(exact_count(rows.len())),
@@ -1650,12 +2586,19 @@ impl Service for CoreService {
         let source_id = self.target_source_id(target)?;
         let search_id = generate_search_id();
         let cancel = Arc::new(AtomicBool::new(false));
+        let scanned_bytes = Arc::new(AtomicU64::new(0));
+        let total_bytes = Arc::new(AtomicU64::new(0));
+        let live_hit_count = Arc::new(AtomicUsize::new(0));
         let progress = Arc::new(Mutex::new(SearchProgress {
             state: "running".to_string(),
             hits: Vec::new(),
             truncated: false,
+            truncated_reason: None,
+            scanned_bytes: 0,
+            total_bytes: 0,
             error: None,
         }));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         {
             let mut store = mutex_lock(&self.searches, "searches")?;
             store.insert(
@@ -1663,12 +2606,21 @@ impl Service for CoreService {
                 SearchSession {
                     source_id: source_id.clone(),
                     cancel: cancel.clone(),
+                    scanned_bytes: scanned_bytes.clone(),
+                    total_bytes: total_bytes.clone(),
+                    live_hit_count: live_hit_count.clone(),
+                    done: done.clone(),
                     progress: progress.clone(),
                 },
             );
         }
+        let _done_guard = SearchDoneGuard(done);
         let options = SearchOptions::default();
-        let search_result = match target {
+        let counters = SearchProgressCounters {
+            scanned_bytes: Some(scanned_bytes.as_ref()),
+            hit_count: Some(live_hit_count.as_ref()),
+        };
+        let search_result: Result<SearchOutcome, ServiceError> = (|| match target {
             RawTarget::SourceMain(id) => {
                 let source = self.get_source(id)?;
                 let mut file = File::open(&source.open_path).map_err(|error| {
@@ -1686,12 +2638,14 @@ impl Service for CoreService {
                         ))
                     })?
                     .len();
-                search_reader(
+                total_bytes.store(len, AtomicOrdering::Relaxed);
+                search_reader_with_progress(
                     &mut file,
                     len,
                     &mode,
                     &options,
                     Some(cancel.as_ref()),
+                    Some(&counters),
                 )
             }
             RawTarget::SourceWal(id) => {
@@ -1712,42 +2666,55 @@ impl Service for CoreService {
                             ))
                         })?
                         .len();
-                    search_reader(
+                    total_bytes.store(len, AtomicOrdering::Relaxed);
+                    search_reader_with_progress(
                         &mut file,
                         len,
                         &mode,
                         &options,
                         Some(cancel.as_ref()),
+                        Some(&counters),
                     )
                 } else {
                     let mut empty = io::Cursor::new(Vec::<u8>::new());
-                    search_reader(
+                    search_reader_with_progress(
                         &mut empty,
                         0,
                         &mode,
                         &options,
                         Some(cancel.as_ref()),
+                        Some(&counters),
                     )
                 }
             }
             RawTarget::Blob(blob_id) => {
-                let bytes = self.read_blob_bytes(blob_id)?;
-                search_bytes(&bytes, &mode, &options, Some(cancel.as_ref()))
+                let bytes = self.read_blob_bytes_bounded(blob_id, MAX_BLOB_SEARCH_BYTES)?;
+                total_bytes.store(bytes.len() as u64, AtomicOrdering::Relaxed);
+                search_bytes_with_progress(
+                    &bytes,
+                    &mode,
+                    &options,
+                    Some(cancel.as_ref()),
+                    Some(&counters),
+                )
             }
-        };
-        let hits = match search_result {
-            Ok(hits) => hits,
+        })();
+        let outcome = match search_result {
+            Ok(outcome) => outcome,
             Err(error) => {
                 let mut store = mutex_lock(&self.searches, "searches")?;
                 store.remove(&search_id);
                 return Err(error);
             }
         };
-        let hit_count = hits.len();
+        let hit_count = outcome.hits.len();
         {
             let mut guard = mutex_lock(&progress, "search_progress")?;
-            guard.truncated = hit_count >= options.max_hits;
-            guard.hits = hits;
+            guard.truncated = outcome.truncated;
+            guard.truncated_reason = outcome.truncated_reason;
+            guard.scanned_bytes = outcome.scanned_bytes;
+            guard.total_bytes = outcome.total_bytes;
+            guard.hits = outcome.hits;
             guard.state = "completed".to_string();
         }
         let mut meta = BTreeMap::new();
@@ -1850,16 +2817,18 @@ impl Service for CoreService {
             .as_ref()
             .map(|filter| filter.tz_offset_secs)
             .unwrap_or(DEFAULT_TZ_OFFSET_SECS);
-        let max_rows = options
-            .limit
-            .map(|l| usize::try_from(l).unwrap_or(MAX_EXPORT_ROWS).min(MAX_EXPORT_ROWS))
-            .unwrap_or(MAX_EXPORT_ROWS);
-        let initial_row_count = if matches!(format, ExportFormat::JsonLines) {
-            self.count(query_id)
-                .map(|c| c.exact.unwrap_or(c.estimate).min(max_rows as u64))
-                .unwrap_or(0)
-        } else {
-            0
+        let has_explicit_limit = options.limit.is_some();
+        let max_rows = match options.limit {
+            Some(l) => {
+                let requested = usize::try_from(l).unwrap_or(usize::MAX);
+                if requested > MAX_EXPORT_ROWS {
+                    return Err(ServiceError::InvalidArgument(format!(
+                        "export limit ({requested}) exceeds the maximum of {MAX_EXPORT_ROWS} rows"
+                    )));
+                }
+                requested
+            }
+            None => MAX_EXPORT_ROWS,
         };
         let provenance = ExportProvenance {
             original_path: source.original_path.display().to_string(),
@@ -1871,25 +2840,35 @@ impl Service for CoreService {
             tz_offset_secs,
             exported_at_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
-            row_count: initial_row_count,
+            row_count: 0,
         };
         let mut cursor: Option<String> = None;
-        let mut done = false;
+        let mut done = max_rows == 0;
         let mut fetched_total = 0usize;
         let page_iter = std::iter::from_fn(|| {
             if done {
                 return None;
             }
-            match self.fetch(query_id, cursor.clone(), STREAMING_SCAN_PAGE_SIZE as u32) {
-                Ok(page) => {
-                    fetched_total = fetched_total.saturating_add(page.rows.len());
-                    if fetched_total > MAX_EXPORT_ROWS {
-                        done = true;
-                        return Some(Err(ServiceError::InvalidArgument(format!(
-                            "export exceeds the maximum of {MAX_EXPORT_ROWS} rows"
-                        ))));
+            let remaining = max_rows.saturating_sub(fetched_total);
+            if remaining == 0 {
+                done = true;
+                return None;
+            }
+            let page_limit = STREAMING_SCAN_PAGE_SIZE.min(remaining) as u32;
+            match self.fetch(query_id, cursor.clone(), page_limit) {
+                Ok(mut page) => {
+                    if page.rows.len() > remaining {
+                        page.rows.truncate(remaining);
                     }
-                    if !page.has_more || fetched_total >= max_rows {
+                    fetched_total = fetched_total.saturating_add(page.rows.len());
+                    if fetched_total >= max_rows {
+                        done = true;
+                        if !has_explicit_limit && page.has_more {
+                            return Some(Err(ServiceError::InvalidArgument(format!(
+                                "export exceeds the maximum of {MAX_EXPORT_ROWS} rows"
+                            ))));
+                        }
+                    } else if !page.has_more {
                         done = true;
                     } else {
                         match page.next_cursor {
@@ -1912,7 +2891,7 @@ impl Service for CoreService {
             page_iter,
             &options,
             &provenance,
-            |blob_id| self.read_blob_bytes(blob_id),
+            |blob_id| self.read_blob_bytes_bounded(blob_id, MAX_EXPORT_BLOB_BYTES),
         )?;
         let mut meta = BTreeMap::new();
         meta.insert("format".to_string(), export_format_label(&result.format).to_string());
@@ -1968,61 +2947,7 @@ impl Service for CoreService {
         mode: OpenMode,
         params: SqlCipherParams,
     ) -> Result<SourceInfo, ServiceError> {
-        let original_path = PathBuf::from(path);
-        let prepared = self.evidence.open_evidence(&original_path, mode.clone())?;
-        let source_id = prepared.source_id.clone();
-        let view_mode = match prepared.mode {
-            OpenMode::WorkingCopy { .. } => ViewMode::MainWithWal,
-            OpenMode::ZeroCopyImmutable => ViewMode::MainOnly,
-        };
-        let sqlite = match SqliteSource::open_sqlcipher(
-            source_id.clone(),
-            prepared.open_path.clone(),
-            view_mode.clone(),
-            &params,
-        ) {
-            Ok(s) => s,
-            Err(err) => {
-                let _ = self.evidence.close_evidence(&source_id);
-                return Err(err);
-            }
-        };
-        let detection = detect_file(&prepared.open_path)
-            .unwrap_or_else(|_| forensic_db_format_detect::detect_bytes(&[], &[], 0, false, false));
-        let name = original_path
-            .file_name()
-            .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_else(|| original_path.display().to_string());
-        let wal_path = companion_path(&prepared.open_path, "-wal");
-        let entry = Arc::new(SourceEntry {
-            source_id: source_id.clone(),
-            original_path: prepared.original_path.clone(),
-            open_path: prepared.open_path.clone(),
-            wal_path,
-            name,
-            size_bytes: prepared.size_bytes,
-            mtime_unix_nanos: prepared.mtime_unix_nanos,
-            format: "sqlite".to_string(),
-            detection,
-            parser_capabilities: ParserCapabilities {
-                supports_tables: true,
-                supports_sql_query: true,
-                supports_page_access: true,
-                supports_wal: true,
-                supports_encryption: true,
-                supports_timestamp_hints: true,
-                ..ParserCapabilities::default()
-            },
-            mode,
-            working_copy_dir: prepared.working_copy_dir.clone(),
-            view_mode: RwLock::new(view_mode),
-            backend: RwLock::new(Backend::Sqlite(sqlite)),
-        });
-        {
-            let mut map = write_lock(&self.sources, "sources")?;
-            map.insert(source_id, entry.clone());
-        }
-        self.build_info(&entry)
+        self.open_sqlcipher_with_deadline(path, mode, params, None)
     }
 
     fn execute_sql(
@@ -2034,7 +2959,13 @@ impl Service for CoreService {
         let source = self.get_source(source_id)?;
         let backend = read_lock(&source.backend, "backend")?;
         match &*backend {
-            Backend::Sqlite(sqlite) => sqlite.execute_readonly_sql(sql, limit),
+            Backend::Sqlite(sqlite) => sqlite.execute_readonly_sql_with_cancel_and_deadline(
+                sql,
+                limit,
+                32,
+                Some(source.closing_cancel.clone()),
+                None,
+            ),
             _ => Err(ServiceError::Unsupported(
                 "read-only SQL console is only supported for SQLite sources".to_string(),
             )),
@@ -2129,6 +3060,12 @@ impl Service for CoreService {
             }
         };
         Ok(decode_blob_chain(&bytes, max_depth.clamp(1, 8) as usize))
+    }
+}
+
+impl Drop for CoreService {
+    fn drop(&mut self) {
+        let _ = self.retry_pending_ephemeral_cleanups();
     }
 }
 
@@ -2429,7 +3366,7 @@ fn stream_count_sqlite_rows(
         {
             return Err(ServiceError::Cancelled("query cancelled".to_string()));
         }
-        let page = sqlite.fetch_page(
+        let page = sqlite.fetch_page_on_count_connection(
             dataset,
             page_cursor.as_deref(),
             STREAMING_SCAN_PAGE_SIZE,
@@ -2464,17 +3401,25 @@ fn filter_rows(
     schema: &DatasetSchema,
     expr: &Expr,
     tz_offset_secs: i32,
-) -> (Vec<RowData>, u64) {
+    query_cancel: Option<&AtomicBool>,
+    source_cancel: Option<&AtomicBool>,
+) -> Result<(Vec<RowData>, u64), ServiceError> {
     let mut matched = Vec::new();
     let mut type_mismatch_count = 0u64;
-    for row in rows {
+    for (idx, row) in rows.iter().enumerate() {
+        if idx % 256 == 0
+            && (query_cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+                || source_cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)))
+        {
+            return Err(ServiceError::Cancelled("in-memory filter cancelled".to_string()));
+        }
         let outcome = eval_row(expr, row, schema, tz_offset_secs);
         type_mismatch_count = type_mismatch_count.saturating_add(outcome.type_mismatches);
         if outcome.matched {
             matched.push(row.clone());
         }
     }
-    (matched, type_mismatch_count)
+    Ok((matched, type_mismatch_count))
 }
 
 fn fetch_filtered_in_memory(
@@ -2483,6 +3428,8 @@ fn fetch_filtered_in_memory(
     cursor: Option<&str>,
     limit: usize,
     sort: &[forensic_db_service::SortSpec],
+    query_cancel: Option<&AtomicBool>,
+    source_cancel: Option<&AtomicBool>,
 ) -> Result<PageResult<RowData>, ServiceError> {
     if limit == 0 {
         return Err(ServiceError::InvalidArgument(
@@ -2502,7 +3449,9 @@ fn fetch_filtered_in_memory(
         &filter.schema,
         &filter.expr,
         filter.tz_offset_secs,
-    );
+        query_cancel,
+        source_cancel,
+    )?;
     let total = matched.len();
     let start = offset.min(total);
     let end = start.saturating_add(limit).min(total);
@@ -2641,9 +3590,7 @@ fn read_file_slice(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Serv
 
 #[cfg(test)]
 mod tests {
-    use super::CoreService;
-    use forensic_db_service::Service;
-    use std::path::PathBuf;
+    use super::*;
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -2966,9 +3913,1218 @@ mod tests {
         let st = final_status.expect("search should complete");
         assert_eq!(st.state, "completed");
         assert_eq!(st.hit_count, 1);
+        assert_eq!(st.scanned_bytes, payload.len() as u64);
+        assert_eq!(st.total_bytes, payload.len() as u64);
+        assert!(!st.truncated);
+        assert_eq!(st.truncated_reason, None);
         let page = service.search_hits(&sid, 0, 10).expect("search_hits");
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0].offset, 1024);
         let _ = service.close(&info.id);
+    }
+
+    #[test]
+    fn v2_02_search_store_eviction_cancels_evicted_running_session() {
+        let mut store = SearchStore::new(1);
+        let cancel_a = Arc::new(AtomicBool::new(false));
+        let done_a = Arc::new((Mutex::new(false), Condvar::new()));
+        let session_a = SearchSession {
+            source_id: SourceId::new("src-1"),
+            cancel: cancel_a.clone(),
+            scanned_bytes: Arc::new(AtomicU64::new(0)),
+            total_bytes: Arc::new(AtomicU64::new(100)),
+            live_hit_count: Arc::new(AtomicUsize::new(0)),
+            done: done_a.clone(),
+            progress: Arc::new(Mutex::new(SearchProgress {
+                state: "running".to_string(),
+                hits: Vec::new(),
+                truncated: false,
+                truncated_reason: None,
+                scanned_bytes: 0,
+                total_bytes: 100,
+                error: None,
+            })),
+        };
+        store.insert(SearchId::new("s-1"), session_a);
+
+        let cancel_b = Arc::new(AtomicBool::new(false));
+        let done_b = Arc::new((Mutex::new(false), Condvar::new()));
+        let session_b = SearchSession {
+            source_id: SourceId::new("src-1"),
+            cancel: cancel_b.clone(),
+            scanned_bytes: Arc::new(AtomicU64::new(0)),
+            total_bytes: Arc::new(AtomicU64::new(100)),
+            live_hit_count: Arc::new(AtomicUsize::new(0)),
+            done: done_b,
+            progress: Arc::new(Mutex::new(SearchProgress {
+                state: "running".to_string(),
+                hits: Vec::new(),
+                truncated: false,
+                truncated_reason: None,
+                scanned_bytes: 0,
+                total_bytes: 100,
+                error: None,
+            })),
+        };
+        store.insert(SearchId::new("s-2"), session_b);
+
+        assert!(
+            cancel_a.load(AtomicOrdering::Relaxed),
+            "evicting a running search session must set its cancel flag"
+        );
+        assert_eq!(
+            store.draining.len(),
+            1,
+            "evicted running worker must remain tracked in draining until finished"
+        );
+        assert!(!cancel_b.load(AtomicOrdering::Relaxed));
+        // Mark evicted worker finished and verify remove_source collects handles cleanly.
+        *done_a.0.lock().unwrap() = true;
+        let handles = store.remove_source(&SourceId::new("src-1"));
+        assert_eq!(handles.len(), 1);
+        assert!(cancel_b.load(AtomicOrdering::Relaxed));
+    }
+
+    #[test]
+    fn v3_03_close_cancels_inflight_search_and_query_and_removes_working_copy() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("v303.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);
+                 INSERT INTO t VALUES (1, 'hello_v303');",
+            )
+            .expect("seed");
+        }
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+        let copy_path = service.get_source(&info.id).expect("src").open_path.clone();
+        assert!(copy_path.is_file());
+
+        // Start a query and an async byte search, then immediately close the source.
+        let qid = service
+            .query(QueryRequest {
+                source_id: info.id.clone(),
+                dataset_id: DatasetId::new("t"),
+                filter: None,
+                sort: Vec::new(),
+                page_size: Some(10),
+                tz_offset_secs: None,
+            })
+            .expect("query");
+        let query_cancel_flag = service.get_query(&qid).expect("qentry").cancel.clone();
+        let sid = service
+            .start_byte_search(
+                &forensic_db_service::RawTarget::SourceMain(info.id.clone()),
+                forensic_db_service::ByteSearchMode::Text {
+                    pattern: "NOT_PRESENT_XYZ".to_string(),
+                    encodings: vec!["utf-8".to_string()],
+                    ascii_case_insensitive: false,
+                },
+            )
+            .expect("start_byte_search");
+
+        let report = service.close_with_report(&info.id).expect("close_with_report");
+        assert!(report.ok);
+        assert!(
+            query_cancel_flag.load(AtomicOrdering::Relaxed),
+            "closing source must set cancel=true on detached QueryEntry"
+        );
+        assert!(
+            !copy_path.exists(),
+            "working copy must be fully deleted after draining in-flight search/query handles"
+        );
+        assert!(matches!(
+            service.fetch(&qid, None, 10),
+            Err(ServiceError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.search_status(&sid),
+            Err(ServiceError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn v2_03_query_cancel_and_non_pushdown_count_use_dedicated_connection() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("v203.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute_batch(
+                "CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT);
+                 INSERT INTO logs (id, msg) VALUES (1, 'alpha'), (2, 'beta'), (3, 'alpha_2');",
+            )
+            .expect("seed");
+        }
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+
+        // Verify SQLite source opened with a dedicated count connection.
+        {
+            let src = service.get_source(&info.id).expect("source");
+            let backend = read_lock(&src.backend, "backend").expect("backend");
+            match &*backend {
+                Backend::Sqlite(sqlite) => assert!(sqlite.has_dedicated_count_connection()),
+                _ => panic!("expected sqlite backend"),
+            }
+        }
+
+        // Non-pushdown filter (regex `=~`) must still count accurately via count_connection.
+        let qid = service
+            .query(QueryRequest {
+                source_id: info.id.clone(),
+                dataset_id: DatasetId::new("logs"),
+                filter: Some("msg matches \"^alpha\"".to_string()),
+                sort: Vec::new(),
+                page_size: Some(10),
+                tz_offset_secs: None,
+            })
+            .expect("query");
+        let cnt = service.count(&qid).expect("count");
+        assert_eq!(cnt.exact, Some(2));
+
+        // Cancelling the query id must interrupt subsequent fetch/count.
+        service.cancel_query(&qid).expect("cancel");
+        assert!(matches!(
+            service.fetch(&qid, None, 10),
+            Err(ServiceError::Cancelled(_))
+        ));
+        assert!(matches!(
+            service.count(&qid),
+            Err(ServiceError::Cancelled(_))
+        ));
+        let _ = service.close(&info.id);
+    }
+
+    #[test]
+    fn v2_06_export_rejects_limit_above_max_and_writes_exact_jsonl_meta() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("v206.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);
+                 INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');",
+            )
+            .expect("seed");
+        }
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+        service.wait_hash(&info.id).expect("wait hash");
+
+        let qid = service
+            .query(QueryRequest {
+                source_id: info.id.clone(),
+                dataset_id: DatasetId::new("t"),
+                filter: None,
+                sort: Vec::new(),
+                page_size: Some(10),
+                tz_offset_secs: None,
+            })
+            .expect("query");
+
+        // Limit above MAX_EXPORT_ROWS must be rejected upfront.
+        let out_over = work.path().join("over.jsonl");
+        let err = service.export(
+            &qid,
+            forensic_db_service::ExportFormat::JsonLines,
+            forensic_db_service::ExportOptions {
+                output_path: Some(out_over.to_string_lossy().into_owned()),
+                include_metadata_header: true,
+                include_decoded_timestamps: false,
+                timezone: "UTC+08:00".to_string(),
+                blob_mode: forensic_db_service::BlobExportMode::Skip,
+                limit: Some((MAX_EXPORT_ROWS + 1) as u64),
+            },
+        );
+        assert!(matches!(err, Err(ServiceError::InvalidArgument(_))));
+
+        // Valid limit=2 writes exact _meta.row_count=2 without pre-scan COUNT.
+        let out_ok = work.path().join("ok.jsonl");
+        let res = service
+            .export(
+                &qid,
+                forensic_db_service::ExportFormat::JsonLines,
+                forensic_db_service::ExportOptions {
+                    output_path: Some(out_ok.to_string_lossy().into_owned()),
+                    include_metadata_header: true,
+                    include_decoded_timestamps: false,
+                    timezone: "UTC+08:00".to_string(),
+                    blob_mode: forensic_db_service::BlobExportMode::Skip,
+                    limit: Some(2),
+                },
+            )
+            .expect("export ok");
+        assert_eq!(res.row_count, 2);
+        let text = std::fs::read_to_string(&out_ok).expect("read jsonl");
+        let first_line: serde_json::Value =
+            serde_json::from_str(text.lines().next().unwrap()).expect("parse meta");
+        assert_eq!(first_line["_meta"]["row_count"], 2);
+        let _ = service.close(&info.id);
+    }
+
+    #[test]
+    fn v3_05_plugin_host_sqlite_query_slow_sql_is_interrupted_by_deadline() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("plugin_slow.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("create db");
+            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+                .expect("seed");
+        }
+
+        // Create a real plugin manifest + Python script that invokes `host.sqlite.query`
+        // with a slow recursive CTE.
+        let plugins_dir = work.path().join("plugins");
+        let plug_dir = plugins_dir.join("slow-sql-plugin");
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        let script_path = plug_dir.join("plugin.py");
+        let py = r#"
+import json, sys
+hdr = b""
+while not hdr.endswith(b"\r\n\r\n"):
+    ch = sys.stdin.buffer.read(1)
+    if not ch: sys.exit(0)
+    hdr += ch
+n = int([l for l in hdr.decode().split("\r\n") if l.lower().startswith("content-length:")][0].split(":")[1].strip())
+req = json.loads(sys.stdin.buffer.read(n).decode())
+db = req["params"]["db"]
+cb = json.dumps({
+    "jsonrpc": "2.0",
+    "id": 99,
+    "method": "host.sqlite.query",
+    "params": {
+        "path": db,
+        "sql": "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 50000000) SELECT sum(x) FROM cnt"
+    }
+}).encode()
+sys.stdout.buffer.write(f"Content-Length: {len(cb)}\r\n\r\n".encode() + cb)
+sys.stdout.buffer.flush()
+import time; time.sleep(10)
+"#;
+        std::fs::write(&script_path, py).unwrap();
+        let manifest = serde_json::json!({
+            "id": "slow-sql-plugin",
+            "name": "Slow SQL Plugin",
+            "version": "0.1.0",
+            "kind": "app",
+            "license": "MIT",
+            "command": "python",
+            "args": ["plugin.py"],
+            "formats": ["sqlite"],
+            "description_zh": "test"
+        });
+        std::fs::write(
+            plug_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let started = Instant::now();
+        // Allow plenty of time for Python interpreter startup so the test deterministically
+        // enters `host.sqlite.query` and gets interrupted inside the slow recursive SQL CTE.
+        let err = service
+            .call_plugin_with_timeout(
+                &plugins_dir,
+                "slow-sql-plugin",
+                "run",
+                serde_json::json!({ "db": db_path.to_string_lossy() }),
+                Duration::from_millis(900),
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("timed out during host callback 'host.sqlite.query'"),
+            "expected timeout specifically during host.sqlite.query, got: {msg}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "plugin slow host.sqlite.query + fast cleanup took too long: {:?}",
+            started.elapsed()
+        );
+        // Ephemeral working copy must be cleanly removed after fast close.
+        let sources_dir = sidecar.path().join("sources");
+        if sources_dir.exists() {
+            assert_eq!(std::fs::read_dir(&sources_dir).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn r2_02_plugin_host_sqlite_rejects_non_sqlite_and_oversized_kdf_iter() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let json_path = work.path().join("huge.json");
+        std::fs::write(&json_path, r#"{"hello": "not a sqlite database"}"#).unwrap();
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let mut opened = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // 1. Non-SQLite file must be rejected at lightweight 16-byte header probe.
+        let err_json = service
+            .handle_plugin_host_call(
+                "host.sqlite.query",
+                serde_json::json!({
+                    "path": json_path.to_string_lossy(),
+                    "sql": "SELECT 1"
+                }),
+                &mut opened,
+                deadline,
+            )
+            .unwrap_err();
+        assert!(
+            err_json.contains("valid SQLite header"),
+            "expected lightweight SQLite header rejection, got: {err_json}"
+        );
+        assert!(opened.is_empty());
+
+        // 2. Oversized SQLCipher kdf_iter from plugin must be rejected immediately.
+        let err_kdf = service
+            .handle_plugin_host_call(
+                "host.sqlite.query",
+                serde_json::json!({
+                    "path": json_path.to_string_lossy(),
+                    "sql": "SELECT 1",
+                    "sqlcipher": { "key": "secret", "kdf_iter": 10_000_000 }
+                }),
+                &mut opened,
+                deadline,
+            )
+            .unwrap_err();
+        assert!(
+            err_kdf.contains("kdf_iter"),
+            "expected kdf_iter cap rejection, got: {err_kdf}"
+        );
+    }
+
+    #[test]
+    fn r2_03_close_interrupts_concurrent_slow_execute_sql_and_removes_working_copy() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("concurrent_sql.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("create db");
+            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+                .expect("seed");
+        }
+
+        let service = Arc::new(
+            CoreService::new(Some(sidecar.path().to_path_buf())).expect("service"),
+        );
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+        let copy_path = service.get_source(&info.id).expect("src").open_path.clone();
+        assert!(copy_path.is_file());
+
+        let (tx_started, rx_started) = std::sync::mpsc::channel();
+        let bg_service = Arc::clone(&service);
+        let bg_sid = info.id.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx_started.send(());
+            bg_service.execute_sql(
+                &bg_sid,
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 50000000) SELECT sum(x) FROM cnt",
+                10,
+            )
+        });
+
+        rx_started.recv().expect("bg sql thread started");
+        // Wait briefly until execute_sql has acquired the Arc<SourceEntry> (strong_count > 1).
+        let src_ref = service.get_source(&info.id).expect("src");
+        let wait_start = Instant::now();
+        while Arc::strong_count(&src_ref) <= 2 && wait_start.elapsed() < Duration::from_millis(500)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(src_ref);
+
+        // Now close the source concurrently: closing_cancel must interrupt execute_sql
+        // and remove the working copy cleanly without leaking handles.
+        let report = service
+            .close_with_report(&info.id)
+            .expect("close_with_report must succeed once slow execute_sql is cancelled");
+        assert!(report.ok);
+        assert!(
+            !copy_path.exists(),
+            "working copy must be deleted after interrupting concurrent execute_sql"
+        );
+
+        let sql_res = handle.join().expect("join bg thread");
+        assert!(
+            matches!(sql_res, Err(ServiceError::Cancelled(_)) | Err(ServiceError::NotFound(_))),
+            "expected concurrent execute_sql to be cancelled on close, got: {sql_res:?}"
+        );
+    }
+
+    #[test]
+    fn r3_01_close_busy_restores_closing_cancel_and_queries_and_allows_retry() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("r3_01_busy.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("create db");
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);
+                 INSERT INTO t VALUES (1, 'one'), (2, 'two');",
+            )
+            .expect("seed");
+        }
+        let json_path = work.path().join("r3_01_busy.json");
+        std::fs::write(
+            &json_path,
+            r#"[{"name":"alpha","kind":"keep"},{"name":"beta","kind":"skip"}]"#,
+        )
+        .expect("write json");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let sqlite_info = service
+            .open(
+                &db_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open sqlite");
+        let json_info = service
+            .open(
+                &json_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open json");
+        let sqlite_copy_dir =
+            PathBuf::from(sqlite_info.working_copy_dir.clone().expect("copy dir"));
+        assert!(sqlite_copy_dir.exists());
+
+        let sql_query_id = service
+            .query(QueryRequest {
+                source_id: sqlite_info.id.clone(),
+                dataset_id: DatasetId::new("t"),
+                filter: None,
+                sort: Vec::new(),
+                page_size: Some(10),
+                tz_offset_secs: None,
+            })
+            .expect("sql query");
+        let json_query_id = service
+            .query(QueryRequest {
+                source_id: json_info.id.clone(),
+                dataset_id: DatasetId::new("json:root"),
+                filter: Some("value == \"alpha\"".to_string()),
+                sort: Vec::new(),
+                page_size: Some(10),
+                tz_offset_secs: None,
+            })
+            .expect("json filtered query");
+        assert_eq!(
+            service
+                .fetch(&json_query_id, None, 10)
+                .expect("initial filtered in-memory fetch")
+                .rows
+                .len(),
+            1
+        );
+
+        // Hold extra Arc<SourceEntry> handles so both closes time out as busy.
+        let sqlite_held = service.get_source(&sqlite_info.id).expect("held sqlite");
+        let json_held = service.get_source(&json_info.id).expect("held json");
+
+        let err = service
+            .close_with_report_with_timeout(&sqlite_info.id, Duration::from_millis(100))
+            .expect_err("busy sqlite close must fail");
+        assert!(
+            matches!(err, ServiceError::Busy(_)),
+            "expected Busy for sqlite source, got: {err:?}"
+        );
+        let err = service
+            .close_with_report_with_timeout(&json_info.id, Duration::from_millis(100))
+            .expect_err("busy json close must fail");
+        assert!(
+            matches!(err, ServiceError::Busy(_)),
+            "expected Busy for json source, got: {err:?}"
+        );
+
+        let listed: Vec<SourceId> = service
+            .list_sources()
+            .expect("list sources")
+            .into_iter()
+            .map(|info| info.id)
+            .collect();
+        assert!(listed.contains(&sqlite_info.id), "busy sqlite source must remain listed");
+        assert!(listed.contains(&json_info.id), "busy json source must remain listed");
+        assert!(
+            !sqlite_held.closing_cancel.load(AtomicOrdering::Relaxed),
+            "sqlite closing_cancel must be rolled back"
+        );
+        assert!(
+            !json_held.closing_cancel.load(AtomicOrdering::Relaxed),
+            "json closing_cancel must be rolled back"
+        );
+        assert!(
+            !service
+                .get_query(&sql_query_id)
+                .expect("sql query entry")
+                .cancel
+                .load(AtomicOrdering::Relaxed),
+            "sql query cancel flag must be rolled back"
+        );
+        assert!(
+            !service
+                .get_query(&json_query_id)
+                .expect("json query entry")
+                .cancel
+                .load(AtomicOrdering::Relaxed),
+            "json query cancel flag must be rolled back"
+        );
+
+        let sql_res = service
+            .execute_sql(&sqlite_info.id, "SELECT id, body FROM t ORDER BY id", 10)
+            .expect("execute_sql after busy close");
+        assert_eq!(sql_res.rows.len(), 2);
+        let filtered = service
+            .fetch(&json_query_id, None, 10)
+            .expect("filtered in-memory query after busy close");
+        assert_eq!(filtered.rows.len(), 1);
+        let sql_page = service
+            .fetch(&sql_query_id, None, 10)
+            .expect("existing sql QueryId after busy close");
+        assert_eq!(sql_page.rows.len(), 2);
+
+        drop(sqlite_held);
+        drop(json_held);
+
+        let report = service
+            .close_with_report(&sqlite_info.id)
+            .expect("retry sqlite close");
+        assert!(report.ok);
+        assert!(
+            !sqlite_copy_dir.exists(),
+            "working copy must be removed after successful retry"
+        );
+        let json_report = service
+            .close_with_report(&json_info.id)
+            .expect("retry json close");
+        assert!(json_report.ok);
+    }
+
+    #[test]
+    fn r3_01_close_remove_dir_failure_preserves_state_and_allows_retry() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("r3_01_remove_fail.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("create db");
+            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+                .expect("seed");
+        }
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+        let (copy_dir, copy_path) = {
+            let source = service.get_source(&info.id).expect("source");
+            (
+                source.working_copy_dir.clone().expect("copy dir"),
+                source.open_path.clone(),
+            )
+        };
+        assert!(copy_path.is_file());
+
+        #[cfg(windows)]
+        let held_file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                // FILE_SHARE_READ | FILE_SHARE_WRITE only (no FILE_SHARE_DELETE).
+                .share_mode(0x1 | 0x2)
+                .open(&copy_path)
+                .expect("hold working copy file open")
+        };
+        #[cfg(unix)]
+        let original_permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(&copy_dir)
+                .expect("copy dir metadata")
+                .permissions();
+            std::fs::set_permissions(&copy_dir, std::fs::Permissions::from_mode(0o500))
+                .expect("make copy dir read-only");
+            permissions
+        };
+
+        let err = service
+            .close_with_report(&info.id)
+            .expect_err("blocked working copy removal must fail");
+        assert!(
+            matches!(err, ServiceError::Io(_)),
+            "expected Io error from failed working copy removal, got: {err:?}"
+        );
+        assert!(
+            service
+                .list_sources()
+                .expect("list sources")
+                .iter()
+                .any(|source| source.id == info.id),
+            "source must remain listed after working copy removal failure"
+        );
+        assert!(
+            copy_dir.exists(),
+            "working copy directory must remain after failed close"
+        );
+
+        #[cfg(windows)]
+        drop(held_file);
+        #[cfg(unix)]
+        std::fs::set_permissions(&copy_dir, original_permissions)
+            .expect("restore copy dir permissions");
+
+        let report = service
+            .close_with_report(&info.id)
+            .expect("retry close must succeed after releasing blocker");
+        assert!(report.ok);
+        assert!(
+            !copy_dir.exists(),
+            "working copy directory must be completely removed"
+        );
+        assert!(!copy_path.exists(), "working copy file must be removed");
+        assert!(
+            service.list_sources().expect("list sources").is_empty(),
+            "source must be removed after successful retry"
+        );
+    }
+
+    #[test]
+    fn r3_02_ephemeral_close_busy_queues_retry_and_cleans_up() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("r3_02_ephemeral.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("create db");
+            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+                .expect("seed");
+        }
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open_ephemeral_sqlite_with_deadline(
+                &db_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+                Some(Instant::now() + Duration::from_secs(5)),
+            )
+            .expect("open ephemeral sqlite");
+        let held = service.get_source(&info.id).expect("held source");
+        let copy_dir = held
+            .working_copy_dir
+            .clone()
+            .expect("ephemeral working copy dir");
+        assert!(copy_dir.exists());
+
+        let err = service
+            .close_ephemeral_source_with_timeout(&info.id, Duration::from_millis(100))
+            .expect_err("ephemeral close must report busy");
+        assert!(
+            matches!(err, ServiceError::Busy(_)),
+            "expected Busy for ephemeral close, got: {err:?}"
+        );
+        {
+            let pending = service
+                .pending_ephemeral_cleanup
+                .lock()
+                .expect("pending cleanup lock");
+            assert_eq!(pending.len(), 1, "busy ephemeral source must be queued once");
+            assert!(
+                pending.get(&info.id).is_some_and(|entry| entry.is_some()),
+                "busy ephemeral source must be quarantined with its entry"
+            );
+        }
+        assert!(
+            !service
+                .list_sources()
+                .expect("list sources")
+                .iter()
+                .any(|source| source.id == info.id),
+            "busy ephemeral source must not be visible via list_sources"
+        );
+
+        // A second busy attempt must deduplicate the pending queue entry.
+        let err = service
+            .close_ephemeral_source_with_timeout(&info.id, Duration::from_millis(50))
+            .expect_err("second ephemeral close must still be busy");
+        assert!(matches!(err, ServiceError::Busy(_)));
+        {
+            let pending = service
+                .pending_ephemeral_cleanup
+                .lock()
+                .expect("pending cleanup lock");
+            assert_eq!(
+                pending.keys().filter(|id| *id == &info.id).count(),
+                1,
+                "pending queue must deduplicate repeated busy closes"
+            );
+        }
+
+        drop(held);
+        let remaining = service.retry_pending_ephemeral_cleanups();
+        assert_eq!(remaining, 0, "pending ephemeral cleanup must drain to zero");
+        assert!(
+            !copy_dir.exists(),
+            "ephemeral working copy must be removed after retry"
+        );
+        assert!(
+            service.list_sources().expect("list sources").is_empty(),
+            "retried ephemeral source must be unregistered"
+        );
+        assert!(
+            service
+                .pending_ephemeral_cleanup
+                .lock()
+                .expect("pending cleanup lock")
+                .is_empty(),
+            "pending cleanup queue must be empty after retry"
+        );
+    }
+
+    #[test]
+    fn r4_01_close_with_missing_original_does_not_leave_zombie_source() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let s1_path = work.path().join("r4_01_s1.txt");
+        let s2_path = work.path().join("r4_01_s2.txt");
+        std::fs::write(&s1_path, "source one content").expect("write s1");
+        std::fs::write(&s2_path, "source two content").expect("write s2");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let s1 = service
+            .open(
+                &s1_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open s1");
+        let s2 = service
+            .open(
+                &s2_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open s2");
+        let s1_copy_dir = PathBuf::from(s1.working_copy_dir.clone().expect("s1 copy dir"));
+        assert!(s1_copy_dir.exists());
+
+        // Ensure background hashing has released its read handle before deleting
+        // the original (required on Windows).
+        service.wait_hash(&s1.id).expect("wait s1 hash");
+        std::fs::remove_file(&s1_path).expect("delete s1 original");
+
+        let err = service
+            .close_with_report(&s1.id)
+            .expect_err("close must fail when original is missing");
+        assert!(
+            matches!(err, ServiceError::NotFound(_)),
+            "expected NotFound for missing original, got: {err:?}"
+        );
+        assert!(
+            !s1_copy_dir.exists(),
+            "s1 working copy must be cleaned up even though verify failed"
+        );
+        let listed: Vec<SourceId> = service
+            .list_sources()
+            .expect("list_sources must succeed")
+            .into_iter()
+            .map(|source| source.id)
+            .collect();
+        assert_eq!(listed, vec![s2.id.clone()], "only s2 should remain listed");
+        assert_eq!(listed.len(), 1, "no zombie s1 source may remain");
+
+        let second = service
+            .close_with_report(&s1.id)
+            .expect_err("closing s1 again must return NotFound");
+        assert!(
+            matches!(second, ServiceError::NotFound(_)),
+            "expected NotFound on second close, got: {second:?}"
+        );
+        let _ = service.close_with_report(&s2.id);
+    }
+
+    #[test]
+    fn r4_01_close_log_failure_does_not_leave_zombie_source() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let data_path = work.path().join("r4_01_log.txt");
+        std::fs::write(&data_path, "log failure source").expect("write data");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &data_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+        let copy_dir = PathBuf::from(info.working_copy_dir.clone().expect("copy dir"));
+        assert!(copy_dir.exists());
+
+        let log_path = sidecar.path().join("sessions.jsonl");
+        assert!(log_path.is_file(), "session log must exist after open");
+        std::fs::remove_file(&log_path).expect("remove session log file");
+        std::fs::create_dir(&log_path).expect("replace session log with directory");
+
+        let err = service
+            .close_with_report(&info.id)
+            .expect_err("close must fail when close log cannot be appended");
+        assert!(
+            matches!(err, ServiceError::Io(_)),
+            "expected Io error from unwritable session log, got: {err:?}"
+        );
+        assert!(
+            !copy_dir.exists(),
+            "working copy must be removed despite close log failure"
+        );
+        let listed = service
+            .list_sources()
+            .expect("list_sources must succeed after log failure");
+        assert!(
+            listed.is_empty(),
+            "no zombie source may remain after close log failure: {listed:?}"
+        );
+    }
+
+    #[cfg(feature = "sqlcipher")]
+    #[test]
+    fn r4_01_sqlcipher_remove_dir_failure_restores_sqlcipher_backend_and_allows_retry() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("r4_01_sqlcipher.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("create sqlcipher db");
+            conn.execute_batch(
+                "PRAGMA key = 'r4-secret-key';
+                 PRAGMA cipher_compatibility = 4;
+                 CREATE TABLE secret (id INTEGER PRIMARY KEY, val TEXT);
+                 INSERT INTO secret(val) VALUES ('cipher_ok_42');",
+            )
+            .expect("setup sqlcipher");
+        }
+        let params = SqlCipherParams {
+            key: "r4-secret-key".to_string(),
+            key_is_raw_hex: false,
+            cipher_compatibility: Some(4),
+            cipher_page_size: Some(4096),
+            kdf_iter: Some(256_000),
+            hmac_algorithm: None,
+            kdf_algorithm: None,
+        };
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open_sqlcipher(
+                &db_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+                params,
+            )
+            .expect("open sqlcipher");
+        let (copy_dir, copy_path) = {
+            let source = service.get_source(&info.id).expect("source");
+            (
+                source.working_copy_dir.clone().expect("copy dir"),
+                source.open_path.clone(),
+            )
+        };
+        assert!(copy_path.is_file());
+
+        #[cfg(windows)]
+        let held_file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                // FILE_SHARE_READ | FILE_SHARE_WRITE only (no FILE_SHARE_DELETE).
+                .share_mode(0x1 | 0x2)
+                .open(&copy_path)
+                .expect("hold encrypted working copy file open")
+        };
+        #[cfg(unix)]
+        let original_permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(&copy_dir)
+                .expect("copy dir metadata")
+                .permissions();
+            std::fs::set_permissions(&copy_dir, std::fs::Permissions::from_mode(0o500))
+                .expect("make copy dir read-only");
+            permissions
+        };
+
+        let err = service
+            .close_with_report(&info.id)
+            .expect_err("blocked encrypted working copy removal must fail");
+        assert!(
+            matches!(err, ServiceError::Io(_)),
+            "expected Io error from failed removal, got: {err:?}"
+        );
+        assert!(
+            service
+                .list_sources()
+                .expect("list sources")
+                .iter()
+                .any(|source| source.id == info.id),
+            "SQLCipher source must remain listed after removal failure"
+        );
+        let sql = service
+            .execute_sql(&info.id, "SELECT val FROM secret", 10)
+            .expect("SQLCipher backend must be reopened after failed close");
+        assert_eq!(sql.rows.len(), 1);
+        assert!(
+            matches!(&sql.rows[0].values[0], CellValue::Text(text) if text == "cipher_ok_42"),
+            "unexpected SQLCipher query value: {:?}",
+            sql.rows[0].values
+        );
+
+        #[cfg(windows)]
+        drop(held_file);
+        #[cfg(unix)]
+        std::fs::set_permissions(&copy_dir, original_permissions)
+            .expect("restore copy dir permissions");
+
+        let report = service
+            .close_with_report(&info.id)
+            .expect("retry close must succeed after releasing blocker");
+        assert!(report.ok);
+        assert!(
+            !copy_dir.exists(),
+            "encrypted working copy directory must be completely removed"
+        );
+        assert!(
+            service.list_sources().expect("list sources").is_empty(),
+            "source must be removed after successful retry"
+        );
+    }
+
+    #[test]
+    fn r4_02_busy_close_cancels_running_search_and_allows_new_search_and_retry() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let bin_path = work.path().join("r4_02_search.bin");
+        let mut payload = vec![0x5Au8; 512 * 1024];
+        payload[1024..1034].copy_from_slice(b"OLD_SEARCH");
+        payload[2048..2062].copy_from_slice(b"NEW_SEARCH_XYZ");
+        std::fs::write(&bin_path, &payload).expect("write bin");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &bin_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+        let copy_dir = PathBuf::from(info.working_copy_dir.clone().expect("copy dir"));
+
+        let old_sid = service
+            .start_byte_search(
+                &RawTarget::SourceMain(info.id.clone()),
+                ByteSearchMode::Text {
+                    pattern: "OLD_SEARCH".to_string(),
+                    encodings: vec!["utf-8".to_string()],
+                    ascii_case_insensitive: false,
+                },
+            )
+            .expect("start old byte search");
+        let held = service.get_source(&info.id).expect("held source");
+
+        let err = service
+            .close_with_report_with_timeout(&info.id, Duration::from_millis(100))
+            .expect_err("busy close must fail while Arc is held");
+        assert!(
+            matches!(err, ServiceError::Busy(_)),
+            "expected Busy from close_with_report_with_timeout, got: {err:?}"
+        );
+
+        let mut old_state = String::new();
+        for _ in 0..200 {
+            let status = service
+                .search_status(&old_sid)
+                .expect("old search status must remain queryable after busy rollback");
+            old_state = status.state;
+            if old_state != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            old_state == "cancelled" || old_state == "completed",
+            "expected old search to be cancelled or completed, got: {old_state}"
+        );
+        assert!(
+            service
+                .list_sources()
+                .expect("list sources")
+                .iter()
+                .any(|source| source.id == info.id),
+            "source must be restored after busy rollback"
+        );
+
+        let new_sid = service
+            .start_byte_search(
+                &RawTarget::SourceMain(info.id.clone()),
+                ByteSearchMode::Text {
+                    pattern: "NEW_SEARCH_XYZ".to_string(),
+                    encodings: vec!["utf-8".to_string()],
+                    ascii_case_insensitive: false,
+                },
+            )
+            .expect("start new byte search on restored source");
+        let mut new_status = None;
+        for _ in 0..200 {
+            let status = service.search_status(&new_sid).expect("new search status");
+            if status.state != "running" {
+                new_status = Some(status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let new_status = new_status.expect("new search should finish");
+        assert_eq!(new_status.state, "completed");
+        assert_eq!(new_status.hit_count, 1);
+        let hits = service
+            .search_hits(&new_sid, 0, 10)
+            .expect("new search hits");
+        assert_eq!(hits.rows.len(), 1);
+        assert_eq!(hits.rows[0].offset, 2048);
+
+        drop(held);
+        let report = service
+            .close_with_report(&info.id)
+            .expect("retry close must succeed after releasing Arc");
+        assert!(report.ok);
+        assert!(
+            !copy_dir.exists(),
+            "working copy must be removed after successful retry"
+        );
+    }
+
+    #[test]
+    fn r5_02_wal_partial_removal_detaches_source_instead_of_reopening_stale_view() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("r5_02_wal.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("create wal db");
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);
+                 INSERT INTO items VALUES (1, 'base');",
+            )
+            .expect("seed base");
+            // Keep an uncheckpointed WAL frame by writing a second row with autocheckpoint=0.
+            conn.execute("INSERT INTO items VALUES (2, 'wal-only')", [])
+                .expect("seed wal row");
+            // Open a second read transaction briefly or just copy while -wal exists on disk.
+            let wal_src = db_path.with_file_name("r5_02_wal.db-wal");
+            assert!(
+                wal_src.is_file() && std::fs::metadata(&wal_src).expect("wal meta").len() > 0,
+                "expected non-empty WAL companion next to original DB"
+            );
+            // Open the service while `conn` is still open so SQLite does not checkpoint on drop.
+            let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+            let info = service
+                .open(
+                    &db_path.to_string_lossy(),
+                    OpenMode::WorkingCopy { copy_dir: None },
+                )
+                .expect("open wal db");
+            drop(conn);
+
+            let copy_dir = {
+                let source = service.get_source(&info.id).expect("source");
+                source.working_copy_dir.clone().expect("copy dir")
+            };
+            let wal_copy = copy_dir.join("r5_02_wal.db-wal");
+            assert!(wal_copy.is_file(), "working copy must include -wal companion");
+
+            // Confirm both base and WAL rows are visible before close attempt.
+            let before = service
+                .execute_sql(&info.id, "SELECT count(*) FROM items", 10)
+                .expect("query before close");
+            assert_eq!(before.rows.len(), 1);
+            assert_eq!(before.rows[0].values[0], CellValue::Int(2));
+
+            // On Windows, holding a `zzz_locked.tmp` file inside `copy_dir` lets
+            // `fs::remove_dir_all` delete `r5_02_wal.db` and `r5_02_wal.db-wal` first
+            // before failing on the locked file (simulating a partial `remove_dir_all`).
+            // On Unix, unlink `-wal` directly while leaving `copy_path` intact, then
+            // make `copy_dir` read-only so `remove_dir_all` fails with main DB present
+            // and `-wal` missing.
+            #[cfg(windows)]
+            let held_blocker = {
+                use std::os::windows::fs::OpenOptionsExt;
+                let blocker_path = copy_dir.join("zzz_locked.tmp");
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .share_mode(0x1 | 0x2)
+                    .open(&blocker_path)
+                    .expect("hold blocker file open")
+            };
+            #[cfg(unix)]
+            let original_permissions = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::remove_file(&wal_copy).expect("simulate partial -wal deletion");
+                let permissions = std::fs::metadata(&copy_dir)
+                    .expect("copy dir metadata")
+                    .permissions();
+                std::fs::set_permissions(&copy_dir, std::fs::Permissions::from_mode(0o500))
+                    .expect("make copy dir read-only");
+                permissions
+            };
+
+            let err = service
+                .close_with_report(&info.id)
+                .expect_err("partial removal failure must return error");
+            assert!(
+                matches!(err, ServiceError::Io(_)),
+                "expected Io error on partial removal, got: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("detached for deferred cleanup"),
+                "expected explicit detached-for-cleanup message, got: {err}"
+            );
+            // Must NOT re-expose a stale WAL-missing source in `list_sources()`.
+            assert!(
+                service.list_sources().expect("list sources").is_empty(),
+                "partially removed WAL source must be detached instead of reopened stale"
+            );
+
+            #[cfg(windows)]
+            drop(held_blocker);
+            #[cfg(unix)]
+            std::fs::set_permissions(&copy_dir, original_permissions)
+                .expect("restore copy dir permissions");
+
+            // Deferred cleanup must remove the remaining directory cleanly.
+            let remaining = service.retry_pending_ephemeral_cleanups();
+            assert_eq!(remaining, 0, "deferred cleanup must remove partial copy dir");
+            assert!(!copy_dir.exists(), "partial working copy dir must be deleted");
+        }
     }
 }

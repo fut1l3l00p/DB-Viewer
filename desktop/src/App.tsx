@@ -7,6 +7,7 @@ import {
 } from 'react';
 
 import { api, isTauriRuntime } from './api';
+import { createQueryController } from './queryController.mjs';
 import { AppearanceModal } from './components/AppearanceModal';
 import { ByteSearchModal } from './components/ByteSearchModal';
 import { ExportModal } from './components/ExportModal';
@@ -146,6 +147,26 @@ export default function App() {
   const [exportOpen, setExportOpen] = useState(false);
   const [sqlConsoleOpen, setSqlConsoleOpen] = useState(false);
   const [sqlCipherOpen, setSqlCipherOpen] = useState(false);
+  const [buildSupportsSqlcipher, setBuildSupportsSqlcipher] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void api
+      .capabilities()
+      .then((caps) => {
+        if (active) {
+          setBuildSupportsSqlcipher(Boolean(caps.supports_sqlcipher));
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setBuildSupportsSqlcipher(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   const [pageExplorerOpen, setPageExplorerOpen] = useState(false);
   const [pageExplorerInitialOffset, setPageExplorerInitialOffset] = useState<number | null>(null);
   const [pluginOpen, setPluginOpen] = useState(false);
@@ -397,8 +418,15 @@ export default function App() {
   }, [activeSourceId, activeDatasetId, reloadToken]);
 
   // Load the active page and row count for the current filter/timezone.
+  const queryControllerRef = useRef<ReturnType<typeof createQueryController> | null>(null);
+  if (!queryControllerRef.current) {
+    queryControllerRef.current = createQueryController(api);
+  }
+
   useEffect(() => {
+    const controller = queryControllerRef.current!;
     if (!activeSourceId || !activeDatasetId) {
+      controller.beginView();
       setRows([]);
       setNextCursor(null);
       setHasMore(false);
@@ -410,12 +438,12 @@ export default function App() {
       return;
     }
     if (!schemaReady) {
+      controller.beginView();
       setLoading(false);
       return;
     }
     const sourceId = activeSourceId;
     const datasetId = activeDatasetId;
-    let cancelled = false;
     setRows([]);
     setNextCursor(null);
     setHasMore(false);
@@ -426,47 +454,33 @@ export default function App() {
     setTypeMismatchCount(0);
     setLoading(true);
 
-    const load = async () => {
-      try {
-        // F-03: Render first page immediately without waiting for full-table COUNT(*).
-        const page = await api.queryPage(
-          sourceId,
-          datasetId,
-          null,
-          PAGE_ROWS,
-          appliedFilter,
-          tzOffsetSecs,
-        );
-        if (cancelled) {
-          return;
-        }
-        setRows(page.rows);
-        setNextCursor(page.next_cursor);
-        setHasMore(page.has_more);
-        setTypeMismatchCount(page.type_mismatch_count ?? 0);
-        setLoading(false);
-
-        // Kick off COUNT(*) asynchronously in the background after first page is visible.
-        void api
-          .countDataset(sourceId, datasetId, appliedFilter, tzOffsetSecs)
-          .then((countResult) => {
-            if (!cancelled) {
-              setCount(countResult);
-            }
-          })
-          .catch(() => {
-            // Non-fatal: table data is already rendered.
-          });
-      } catch (loadError) {
-        if (!cancelled) {
+    void controller.loadView(
+      {
+        sourceId,
+        datasetId,
+        filter: appliedFilter,
+        tzOffsetSecs,
+        limit: PAGE_ROWS,
+      },
+      {
+        onPage: (page) => {
+          setRows(page.rows);
+          setNextCursor(page.next_cursor);
+          setHasMore(page.has_more);
+          setTypeMismatchCount(page.type_mismatch_count ?? 0);
+          setLoading(false);
+        },
+        onCount: (countResult) => {
+          setCount(countResult);
+        },
+        onError: (loadError) => {
           setError(t('error.loadFailed', { message: errorMessage(loadError) }));
           setLoading(false);
-        }
-      }
-    };
-    void load();
+        },
+      },
+    );
     return () => {
-      cancelled = true;
+      controller.dispose();
     };
   }, [activeSourceId, activeDatasetId, reloadToken, appliedFilter, tzOffsetSecs, schemaReady]);
 
@@ -717,6 +731,20 @@ export default function App() {
       showVerifyNotice(report);
     } catch (closeError) {
       setError(t('error.operationFailed', { message: errorMessage(closeError) }));
+      try {
+        const list = await api.listSources();
+        setSources(list);
+        if (activeSourceId && !list.some((s) => s.id === activeSourceId)) {
+          setByteSearchOpen(false);
+          setExportOpen(false);
+          setActiveSourceId(list.length > 0 ? list[0].id : null);
+          if (list.length === 0) {
+            setPathInput('');
+          }
+        }
+      } catch {
+        // Keep primary closeError visible if listSources refresh also fails.
+      }
     }
   };
 
@@ -759,33 +787,40 @@ export default function App() {
     if (!activeSourceId || !activeDatasetId) {
       return;
     }
+    const controller = queryControllerRef.current!;
     const effectiveFilter = filterOverride !== undefined ? filterOverride : appliedFilter;
     setLoading(true);
     setError(null);
-    try {
-      const page = await api.queryPage(
-        activeSourceId,
-        activeDatasetId,
+    await controller.fetchPage(
+      {
+        sourceId: activeSourceId,
+        datasetId: activeDatasetId,
         cursor,
-        PAGE_ROWS,
-        effectiveFilter,
+        filter: effectiveFilter,
         tzOffsetSecs,
-      );
-      setRows((previous) => (mode === 'append' ? [...previous, ...page.rows] : page.rows));
-      if (mode === 'replace') {
-        setSelectedCell(null);
-      }
-      setNextCursor(page.next_cursor);
-      setHasMore(page.has_more);
-      const pageMismatch = page.type_mismatch_count ?? 0;
-      setTypeMismatchCount((previous) =>
-        mode === 'append' ? previous + pageMismatch : pageMismatch,
-      );
-    } catch (pageError) {
-      setError(t('error.loadFailed', { message: errorMessage(pageError) }));
-    } finally {
-      setLoading(false);
-    }
+        limit: PAGE_ROWS,
+      },
+      {
+        onPage: (page) => {
+          setRows((previous) => (mode === 'append' ? [...previous, ...page.rows] : page.rows));
+          if (mode === 'replace') {
+            setSelectedCell(null);
+          }
+          setNextCursor(page.next_cursor);
+          setHasMore(page.has_more);
+          const pageMismatch = page.type_mismatch_count ?? 0;
+          setTypeMismatchCount((previous) =>
+            mode === 'append' ? previous + pageMismatch : pageMismatch,
+          );
+        },
+        onError: (pageError) => {
+          setError(t('error.loadFailed', { message: errorMessage(pageError) }));
+        },
+        onFinally: () => {
+          setLoading(false);
+        },
+      },
+    );
   };
 
   const resetPaging = () => {
@@ -1513,7 +1548,9 @@ export default function App() {
       {sqlCipherOpen ? (
         <SqlCipherModal
           initialPath={pathInput || activeSource?.path || ''}
-          supportsSqlcipher={activeSource ? activeSource.capabilities.supports_sqlcipher : true}
+          supportsSqlcipher={
+            activeSource ? activeSource.capabilities.supports_sqlcipher : buildSupportsSqlcipher
+          }
           onOpened={(info) => {
             setSqlCipherOpen(false);
             setSources((prev) => [...prev.filter((s) => s.id !== info.id), info]);

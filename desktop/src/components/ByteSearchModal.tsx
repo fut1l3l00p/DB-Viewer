@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 
 import { api } from '../api';
 import { t } from '../i18n';
@@ -58,6 +58,13 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
   const [error, setError] = useState<string | null>(null);
   const [hits, setHits] = useState<ByteSearchHit[]>([]);
   const [total, setTotal] = useState<number | null>(null);
+  const [truncated, setTruncated] = useState(false);
+  const [truncatedReason, setTruncatedReason] = useState<string | null>(null);
+  const [scanProgress, setScanProgress] = useState<{
+    scanned: number;
+    total: number;
+    hits: number;
+  } | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [nextPage, setNextPage] = useState<number | null>(null);
   const [resultTarget, setResultTarget] = useState<RawTarget | null>(null);
@@ -94,7 +101,7 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
     return { ByteRegex: { pattern, max_match_len: maxLen } };
   };
 
-  const handleCancel = () => {
+  const handleCancel = useCallback(() => {
     runTokenRef.current += 1;
     const searchId = activeSearchIdRef.current;
     activeSearchIdRef.current = null;
@@ -103,7 +110,23 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
     }
     setSearching(false);
     setLoadingMore(false);
-  };
+  }, []);
+
+  const handleClose = useCallback(() => {
+    handleCancel();
+    onClose();
+  }, [handleCancel, onClose]);
+
+  useEffect(() => {
+    return () => {
+      runTokenRef.current += 1;
+      const searchId = activeSearchIdRef.current;
+      activeSearchIdRef.current = null;
+      if (searchId) {
+        void api.cancelSearch(searchId).catch(() => {});
+      }
+    };
+  }, []);
 
   const handleRun = async (event?: FormEvent) => {
     event?.preventDefault();
@@ -118,6 +141,9 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
     setError(null);
     setHits([]);
     setTotal(null);
+    setTruncated(false);
+    setTruncatedReason(null);
+    setScanProgress(null);
     setHasMore(false);
     setNextPage(null);
     setResultTarget(null);
@@ -136,7 +162,14 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
           void api.cancelSearch(searchId).catch(() => {});
           return;
         }
+        setScanProgress({
+          scanned: st.scanned_bytes ?? 0,
+          total: st.total_bytes ?? 0,
+          hits: st.hit_count ?? 0,
+        });
         if (st.state === 'completed') {
+          setTruncated(Boolean(st.truncated));
+          setTruncatedReason(st.truncated_reason ?? null);
           break;
         }
         if (st.state === 'cancelled') {
@@ -200,7 +233,7 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
   const jumpTarget = resultTarget ?? target;
 
   return (
-    <div className="modal-backdrop" onClick={onClose} role="presentation">
+    <div className="modal-backdrop" onClick={handleClose} role="presentation">
       <div
         className="modal form-modal search-modal"
         onClick={(event) => event.stopPropagation()}
@@ -210,7 +243,7 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
         <div className="modal-header">
           <div className="panel-title">{t('search.title')}</div>
           <div className="modal-controls">
-            <button type="button" className="btn-soft" onClick={onClose}>
+            <button type="button" className="btn-soft" onClick={handleClose}>
               {t('common.dismiss')}
             </button>
           </div>
@@ -325,8 +358,30 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
           {error ? <div className="modal-result-banner err">{error}</div> : null}
 
           <div className="search-summary">
+            {searching && scanProgress ? (
+              <span className="form-hint mono">
+                {t('search.progress', {
+                  scanned: scanProgress.scanned,
+                  total: scanProgress.total,
+                  percent:
+                    scanProgress.total > 0
+                      ? Math.min(100, Math.round((scanProgress.scanned / scanProgress.total) * 100))
+                      : 0,
+                  hits: scanProgress.hits,
+                })}
+              </span>
+            ) : null}
             {total !== null ? (
               <span className="form-hint">{t('search.hitsCount', { count: total })}</span>
+            ) : null}
+            {truncated ? (
+              <span className="form-hint" style={{ color: 'var(--warn, #b45309)' }}>
+                {truncatedReason === 'max_hits'
+                  ? t('search.truncatedMaxHits')
+                  : truncatedReason === 'preview_budget'
+                    ? t('search.truncatedPreviewBudget')
+                    : t('search.truncatedGeneric', { reason: truncatedReason ?? 'limit' })}
+              </span>
             ) : null}
           </div>
 

@@ -603,6 +603,8 @@ fn sqlcipher_open_decrypts_read_only_and_rejects_wrong_key() {
         cipher_compatibility: Some(4),
         cipher_page_size: Some(4096),
         kdf_iter: Some(256_000),
+        hmac_algorithm: None,
+        kdf_algorithm: None,
     };
     let wrong_err = SqliteSource::open_sqlcipher(
         SourceId::new("sc-wrong"),
@@ -619,6 +621,8 @@ fn sqlcipher_open_decrypts_read_only_and_rejects_wrong_key() {
         cipher_compatibility: Some(4),
         cipher_page_size: Some(4096),
         kdf_iter: Some(256_000),
+        hmac_algorithm: None,
+        kdf_algorithm: None,
     };
     let source = SqliteSource::open_sqlcipher(
         SourceId::new("sc-ok"),
@@ -636,6 +640,52 @@ fn sqlcipher_open_decrypts_read_only_and_rejects_wrong_key() {
         CellValue::Text(t) if t == "TOP_SECRET_RECORD_42"
     ));
 
+    // V3-06: SQLCipher source must have a dedicated count connection and support isolated counting.
+    assert!(
+        source.has_dedicated_count_connection(),
+        "SQLCipher source must open a dedicated count connection"
+    );
+    let cnt = source
+        .count_rows(&DatasetId::new("vault"), None, None)
+        .expect("count_rows on sqlcipher count connection");
+    assert_eq!(cnt.exact, Some(1));
+    let count_page = source
+        .fetch_page_on_count_connection(&DatasetId::new("vault"), None, 10, &[], None, None)
+        .expect("fetch_page_on_count_connection on sqlcipher");
+    assert_eq!(count_page.rows.len(), 1);
+
+    // R2-05: Invalid hmac_algorithm / kdf_algorithm must be rejected by whitelist.
+    let bad_algo = SqlCipherParams {
+        hmac_algorithm: Some("HMAC_MD5; DROP TABLE vault".to_string()),
+        ..ok_params.clone()
+    };
+    let bad_algo_err = SqliteSource::open_sqlcipher(
+        SourceId::new("sc-bad-algo"),
+        &db_path,
+        ViewMode::MainWithWal,
+        &bad_algo,
+    );
+    assert!(
+        matches!(bad_algo_err, Err(ServiceError::InvalidArgument(_))),
+        "unsupported hmac_algorithm must be rejected"
+    );
+
+    // Explicit valid SQLCipher 4 algorithms (HMAC_SHA512 + PBKDF2_HMAC_SHA512) must succeed.
+    let algo_params = SqlCipherParams {
+        hmac_algorithm: Some("HMAC_SHA512".to_string()),
+        kdf_algorithm: Some("PBKDF2_HMAC_SHA512".to_string()),
+        ..ok_params.clone()
+    };
+    let algo_src = SqliteSource::open_sqlcipher(
+        SourceId::new("sc-algo"),
+        &db_path,
+        ViewMode::MainWithWal,
+        &algo_params,
+    )
+    .expect("valid SQLCipher 4 algorithm params must open cleanly");
+    assert!(algo_src.has_dedicated_count_connection());
+    drop(algo_src);
+
     // Write statement must be denied by read-only authorizer installed after decryption.
     let write_err = source.execute_readonly_sql("DELETE FROM vault", 10);
     assert!(write_err.is_err(), "write must be denied on decrypted SQLCipher source");
@@ -646,4 +696,91 @@ fn sqlcipher_open_decrypts_read_only_and_rejects_wrong_key() {
         orig_bytes,
         "original SQLCipher file bytes must remain untouched"
     );
+}
+
+#[test]
+fn v3_05_readonly_sql_deadline_interrupts_slow_recursive_query_and_lock_wait() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("slow_sql.db");
+    {
+        let conn = Connection::open(&db_path).expect("create db");
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+            .expect("seed");
+    }
+
+    let source = Arc::new(
+        SqliteSource::open(SourceId::new("slow-sql"), &db_path, ViewMode::MainWithWal)
+            .expect("open"),
+    );
+
+    // 1. Real slow recursive SQLite CTE must be interrupted promptly by deadline.
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(150);
+    let err = source
+        .execute_readonly_sql_with_options(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 50000000) SELECT sum(x) FROM cnt",
+            10,
+            64,
+            Some(deadline),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, ServiceError::Cancelled(_)),
+        "expected Cancelled/interrupted on slow SQL, got: {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "slow SQL was not interrupted promptly: {:?}",
+        started.elapsed()
+    );
+
+    // Subsequent normal query must still succeed (progress handler properly reset).
+    let ok = source
+        .execute_readonly_sql("SELECT id FROM t", 10)
+        .expect("subsequent normal query must succeed");
+    assert_eq!(ok.rows.len(), 1);
+
+    // 2. While another thread deterministically holds the main connection lock, a second call
+    //    with a short deadline must time out waiting for the connection lock instead of hanging.
+    let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+    let (tx_release, rx_release) = std::sync::mpsc::channel::<()>();
+    let bg_src = Arc::clone(&source);
+    let handle = std::thread::spawn(move || {
+        let _guard = bg_src.lock_connection_for_test();
+        let _ = tx_locked.send(());
+        let _ = rx_release.recv();
+    });
+    rx_locked
+        .recv()
+        .expect("background thread must acquire the connection lock");
+    let lock_started = Instant::now();
+    let lock_err = source
+        .execute_readonly_sql_with_options(
+            "SELECT id FROM t",
+            10,
+            64,
+            Some(lock_started + Duration::from_millis(80)),
+        )
+        .unwrap_err();
+    match &lock_err {
+        ServiceError::Cancelled(msg) => assert!(
+            !msg.contains("before start"),
+            "expected lock-wait deadline timeout, got: {msg}"
+        ),
+        other => panic!("expected Cancelled when waiting on busy connection lock, got: {other:?}"),
+    }
+    let elapsed = lock_started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(50) && elapsed < Duration::from_millis(400),
+        "lock wait timeout must happen between 50ms and 400ms, got: {elapsed:?}"
+    );
+    let _ = tx_release.send(());
+    let _ = handle.join();
+    let after = source
+        .execute_readonly_sql("SELECT id FROM t", 10)
+        .expect("subsequent normal query must succeed after lock release");
+    assert_eq!(after.rows.len(), 1);
 }

@@ -246,6 +246,24 @@ impl JsonRpcPluginClient {
     where
         F: FnMut(&str, Value) -> Result<Value, String>,
     {
+        self.call_with_host_deadline(method, params, timeout, |m, p, _deadline| {
+            on_host_call(m, p)
+        })
+    }
+
+    /// Send a JSON-RPC 2.0 request with an explicit wall-clock timeout, passing
+    /// the shared [`Instant`] deadline into each reverse host callback so slow
+    /// host operations (e.g. `host.sqlite.query`) can be interrupted on time.
+    pub fn call_with_host_deadline<F>(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        mut on_host_call: F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(&str, Value, Instant) -> Result<Value, String>,
+    {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = serde_json::json!({
             "jsonrpc": "2.0",
@@ -300,7 +318,14 @@ impl JsonRpcPluginClient {
                 }
                 let cb_id = msg.get("id").cloned();
                 let cb_params = msg.get("params").cloned().unwrap_or(Value::Null);
-                let result = on_host_call(cb_method, cb_params);
+                let result = on_host_call(cb_method, cb_params, deadline);
+                if Instant::now() >= deadline {
+                    self.kill_child();
+                    return Err(format!(
+                        "plugin RPC call '{method}' timed out during host callback '{cb_method}' after {} ms",
+                        timeout.as_millis()
+                    ));
+                }
                 if let Some(reply_id) = cb_id {
                     let reply = match result {
                         Ok(val) => serde_json::json!({
@@ -385,5 +410,59 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.contains("timed out"), "expected timeout error, got: {err}");
+    }
+
+    #[test]
+    fn v2_07_slow_host_callback_triggers_deadline_timeout_and_kills_plugin() {
+        let dir = std::env::temp_dir();
+        // Minimal Python script that reads one LSP-framed request and immediately
+        // issues a reverse host callback `host.sqlite.query`.
+        let py = r#"
+import json, sys
+hdr = b""
+while not hdr.endswith(b"\r\n\r\n"):
+    ch = sys.stdin.buffer.read(1)
+    if not ch: sys.exit(0)
+    hdr += ch
+n = int([l for l in hdr.decode().split("\r\n") if l.lower().startswith("content-length:")][0].split(":")[1].strip())
+sys.stdin.buffer.read(n)
+cb = json.dumps({"jsonrpc":"2.0","id":99,"method":"host.sqlite.query","params":{}}).encode()
+sys.stdout.buffer.write(f"Content-Length: {len(cb)}\r\n\r\n".encode() + cb)
+sys.stdout.buffer.flush()
+import time; time.sleep(30)
+"#;
+        let manifest = PluginManifest {
+            id: "slow-cb-test".to_string(),
+            name: "Slow CB Test".to_string(),
+            version: "0.1.0".to_string(),
+            kind: "format".to_string(),
+            license: "MIT".to_string(),
+            command: "python".to_string(),
+            args: vec!["-c".to_string(), py.to_string()],
+            formats: vec![],
+            description_zh: String::new(),
+            root_dir: dir,
+        };
+        let Ok(mut client) = JsonRpcPluginClient::spawn(&manifest) else {
+            return;
+        };
+        let err = client
+            .call_with_host_deadline(
+                "plugin.info",
+                Value::Null,
+                Duration::from_millis(200),
+                |_method, _params, deadline| {
+                    // Simulate a slow host callback that checks deadline.
+                    while Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err("host callback deadline exceeded".to_string())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("timed out during host callback"),
+            "expected host callback timeout error, got: {err}"
+        );
     }
 }

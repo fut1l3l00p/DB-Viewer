@@ -511,7 +511,15 @@ fn run_command(
             ..
         } => {
             let report = service.recover_deleted_report(&info.id, *max_pages, *max_results)?;
-            Ok(Output::Json(serde_json::to_value(report)?))
+            let truncated = report.truncated_pages || report.truncated_results || report.wal_truncated;
+            let mut val = serde_json::to_value(&report)?;
+            if let Some(obj) = val.as_object_mut() {
+                // Backward-compatibility fields for pre-v0.3.2 CLI JSON consumers.
+                obj.insert("source_id".to_string(), serde_json::json!(info.id));
+                obj.insert("max_pages_budget".to_string(), serde_json::json!(max_pages));
+                obj.insert("truncated".to_string(), serde_json::json!(truncated));
+            }
+            Ok(Output::Json(val))
         }
         Command::DecodeBlob { max_depth, .. } => {
             let nodes = service.decode_blob(&RawTarget::SourceMain(info.id.clone()), *max_depth)?;

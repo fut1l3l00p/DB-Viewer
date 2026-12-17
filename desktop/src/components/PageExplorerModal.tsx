@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 
 import { api } from '../api';
-import type { LocateResult, PageSummary, RawTarget } from '../types';
+import type { LocateResult, PageSummary, RawTarget, RecoveryReport } from '../types';
 
 interface PageExplorerModalProps {
   sourceId: string;
@@ -28,23 +28,15 @@ export function PageExplorerModal({
   );
   const [locateResult, setLocateResult] = useState<LocateResult | null>(null);
   const [locateError, setLocateError] = useState<string | null>(null);
-  const [recovered, setRecovered] = useState<
-    Array<{
-      page_number: number;
-      file_offset: number;
-      len: number;
-      region_kind: string;
-      text_preview: string;
-    }> | null
-  >(null);
+  const [recoveryReport, setRecoveryReport] = useState<RecoveryReport | null>(null);
   const [recovering, setRecovering] = useState(false);
 
   const handleRecoverDeleted = async () => {
     setRecovering(true);
     setError(null);
     try {
-      const frags = await api.recoverDeleted(sourceId, 512, 300);
-      setRecovered(frags);
+      const report = await api.recoverDeletedReport(sourceId, 512, 300);
+      setRecoveryReport(report);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -205,15 +197,23 @@ export function PageExplorerModal({
           </button>
         </div>
 
-        {recovered !== null ? (
-          <div style={{ maxHeight: 180, overflow: 'auto', border: '1px solid var(--border-subtle, #cddbe0)', borderRadius: 8, padding: 8 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-              删除/未分配区扫描结果：{recovered.length} 条可读残留片段
+        {recoveryReport !== null ? (
+          <div style={{ maxHeight: 210, overflow: 'auto', border: '1px solid var(--border-subtle, #cddbe0)', borderRadius: 8, padding: 8 }}>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+              删除/未分配区扫描结果：{recoveryReport.fragments.length} 条可读残留片段
             </div>
-            {recovered.length === 0 ? (
-              <div style={{ fontSize: 12, opacity: 0.75 }}>未在前 512 页的未分配/Freeblock/Freelist 区域发现可读残留文本。</div>
+            <div className="mono" style={{ fontSize: 11, opacity: 0.85, marginBottom: 6 }}>
+              页覆盖：{recoveryReport.pages_scanned}/{recoveryReport.total_pages}
+              {recoveryReport.truncated_pages ? ' [页预算截断]' : ''}
+              {' · '}Freelist：{recoveryReport.freelist_trunks_scanned} trunk / {recoveryReport.freelist_leaves_scanned} leaf
+              {' · '}WAL：{recoveryReport.wal_frames_scanned}/{recoveryReport.wal_frames_total} 帧（旧帧 {recoveryReport.wal_old_frames_scanned}）
+              {recoveryReport.wal_truncated ? ' [WAL 截断]' : ''}
+              {recoveryReport.truncated_results ? ' · [结果数已达上限截断]' : ''}
+            </div>
+            {recoveryReport.fragments.length === 0 ? (
+              <div style={{ fontSize: 12, opacity: 0.75 }}>未在扫描预算内的未分配/Freeblock/Freelist/历史 WAL 区域发现可读残留文本。</div>
             ) : (
-              recovered.slice(0, 100).map((f, idx) => (
+              recoveryReport.fragments.slice(0, 100).map((f, idx) => (
                 <div
                   key={`${f.file_offset}-${idx}`}
                   style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, marginBottom: 4 }}
@@ -228,7 +228,11 @@ export function PageExplorerModal({
                     type="button"
                     className="btn-soft"
                     onClick={() => {
-                      onJumpToHex({ SourceMain: sourceId }, f.file_offset);
+                      const jumpTarget: RawTarget =
+                        f.region_kind === 'WalOldFrame'
+                          ? { SourceWal: sourceId }
+                          : { SourceMain: sourceId };
+                      onJumpToHex(jumpTarget, f.file_offset);
                       onClose();
                     }}
                   >

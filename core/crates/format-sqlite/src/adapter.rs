@@ -72,20 +72,19 @@ impl SqliteSource {
         &self.view_mode
     }
 
-    /// Open a SQLCipher-encrypted database read-only with user-supplied parameters.
-    ///
-    /// Applies `PRAGMA key` and cipher parameters BEFORE installing the strict
-    /// read-only authorizer so SQLCipher setup PRAGMAs are not blocked, then
-    /// verifies decryption and enforces full §4.3 read-only hardening.
+    /// Whether this source has a dedicated secondary read-only connection for
+    /// background count / streaming-count operations.
+    pub fn has_dedicated_count_connection(&self) -> bool {
+        self.count_connection.is_some()
+    }
+
     #[cfg(feature = "sqlcipher")]
-    pub fn open_sqlcipher(
-        source_id: SourceId,
-        path: impl Into<PathBuf>,
+    fn open_sqlcipher_connection(
+        path: &Path,
         view_mode: ViewMode,
         params: &SqlCipherParams,
-    ) -> Result<Self, ServiceError> {
-        let path = path.into();
-        let connection = crate::hardening::open_readonly_raw(&path, view_mode.clone())?;
+    ) -> Result<Connection, ServiceError> {
+        let connection = crate::hardening::open_readonly_raw(path, view_mode)?;
         if params.key.contains('\0') {
             return Err(ServiceError::InvalidArgument(
                 "SQLCipher key must not contain NUL bytes".to_string(),
@@ -121,6 +120,31 @@ impl SqliteSource {
                 .execute_batch(&format!("PRAGMA kdf_iter = {iter};"))
                 .map_err(|e| map_sqlite_error("apply kdf_iter", e))?;
         }
+        if let Some(hmac) = params.hmac_algorithm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let normalized = hmac.to_ascii_uppercase();
+            if !matches!(normalized.as_str(), "HMAC_SHA1" | "HMAC_SHA256" | "HMAC_SHA512") {
+                return Err(ServiceError::InvalidArgument(format!(
+                    "unsupported SQLCipher hmac_algorithm '{hmac}' (allowed: HMAC_SHA1, HMAC_SHA256, HMAC_SHA512)"
+                )));
+            }
+            connection
+                .execute_batch(&format!("PRAGMA cipher_hmac_algorithm = {normalized};"))
+                .map_err(|e| map_sqlite_error("apply cipher_hmac_algorithm", e))?;
+        }
+        if let Some(kdf) = params.kdf_algorithm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let normalized = kdf.to_ascii_uppercase();
+            if !matches!(
+                normalized.as_str(),
+                "PBKDF2_HMAC_SHA1" | "PBKDF2_HMAC_SHA256" | "PBKDF2_HMAC_SHA512"
+            ) {
+                return Err(ServiceError::InvalidArgument(format!(
+                    "unsupported SQLCipher kdf_algorithm '{kdf}' (allowed: PBKDF2_HMAC_SHA1, PBKDF2_HMAC_SHA256, PBKDF2_HMAC_SHA512)"
+                )));
+            }
+            connection
+                .execute_batch(&format!("PRAGMA cipher_kdf_algorithm = {normalized};"))
+                .map_err(|e| map_sqlite_error("apply cipher_kdf_algorithm", e))?;
+        }
         // Verify decryption succeeded by reading sqlite_master
         connection
             .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
@@ -131,12 +155,35 @@ impl SqliteSource {
             })?;
         // Now lock down connection with full §4.3 read-only hardening + authorizer.
         crate::hardening::apply_hardening(&connection)?;
+        Ok(connection)
+    }
+
+    /// Open a SQLCipher-encrypted database read-only with user-supplied parameters.
+    ///
+    /// Applies `PRAGMA key` and cipher parameters BEFORE installing the strict
+    /// read-only authorizer so SQLCipher setup PRAGMAs are not blocked, then
+    /// verifies decryption and enforces full §4.3 read-only hardening.
+    #[cfg(feature = "sqlcipher")]
+    pub fn open_sqlcipher(
+        source_id: SourceId,
+        path: impl Into<PathBuf>,
+        view_mode: ViewMode,
+        params: &SqlCipherParams,
+    ) -> Result<Self, ServiceError> {
+        let path = path.into();
+        let connection = Self::open_sqlcipher_connection(&path, view_mode.clone(), params)?;
+        let count_connection = Self::open_sqlcipher_connection(&path, view_mode.clone(), params)
+            .map_err(|e| {
+                ServiceError::Io(format!(
+                    "failed to open dedicated SQLCipher count connection: {e}"
+                ))
+            })?;
         Ok(Self {
             source_id,
             path,
             view_mode,
             connection: Mutex::new(connection),
-            count_connection: None,
+            count_connection: Some(Mutex::new(count_connection)),
         })
     }
 
@@ -169,19 +216,86 @@ impl SqliteSource {
         limit: u32,
         max_blob_bytes: usize,
     ) -> Result<SqlQueryResult, ServiceError> {
+        self.execute_readonly_sql_with_options(sql, limit, max_blob_bytes, None)
+    }
+
+    /// Execute a single read-only SQL query with a configurable inline BLOB hex
+    /// preview cap and an optional wall-clock [`Instant`] deadline enforced via
+    /// SQLite's progress handler.
+    pub fn execute_readonly_sql_with_options(
+        &self,
+        sql: &str,
+        limit: u32,
+        max_blob_bytes: usize,
+        deadline: Option<Instant>,
+    ) -> Result<SqlQueryResult, ServiceError> {
+        self.execute_readonly_sql_with_cancel_and_deadline(sql, limit, max_blob_bytes, None, deadline)
+    }
+
+    /// Execute a single read-only SQL query with both an optional `cancel` flag
+    /// (e.g. triggered on source close) and an optional wall-clock `deadline`.
+    pub fn execute_readonly_sql_with_cancel_and_deadline(
+        &self,
+        sql: &str,
+        limit: u32,
+        max_blob_bytes: usize,
+        cancel: Option<Arc<AtomicBool>>,
+        deadline: Option<Instant>,
+    ) -> Result<SqlQueryResult, ServiceError> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if trimmed.is_empty() {
             return Err(ServiceError::InvalidArgument(
                 "SQL 语句不能为空".to_string(),
             ));
         }
+        check_cancelled(&cancel)?;
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(ServiceError::Cancelled(
+                "readonly SQL query timed out before start".to_string(),
+            ));
+        }
         let max_rows = limit.clamp(1, 50_000) as usize;
         let blob_cap = max_blob_bytes.min(1024 * 1024);
         let started = Instant::now();
-        let connection = self.lock_connection()?;
+        let connection = self.lock_connection_with_cancel_and_deadline(&cancel, deadline)?;
+        check_cancelled(&cancel)?;
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(ServiceError::Cancelled(
+                "readonly SQL query timed out before prepare".to_string(),
+            ));
+        }
+        if cancel.is_some() || deadline.is_some() {
+            let cancel_cb = cancel.clone();
+            connection.progress_handler(
+                PROGRESS_OP_INTERVAL,
+                Some(move || {
+                    cancel_cb
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                        || deadline.is_some_and(|dl| Instant::now() >= dl)
+                }),
+            );
+        } else {
+            connection.progress_handler(PROGRESS_OP_INTERVAL, None::<fn() -> bool>);
+        }
+        struct ProgressHandlerGuard<'a>(&'a Connection);
+        impl Drop for ProgressHandlerGuard<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .progress_handler(PROGRESS_OP_INTERVAL, None::<fn() -> bool>);
+            }
+        }
+        let _progress_guard = ProgressHandlerGuard(&connection);
+
         let mut stmt = connection
             .prepare(trimmed)
             .map_err(|e| map_sqlite_error("prepare readonly sql", e))?;
+        check_cancelled(&cancel)?;
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(ServiceError::Cancelled(
+                "readonly SQL query timed out after prepare".to_string(),
+            ));
+        }
         let columns: Vec<String> = stmt.column_names().iter().map(|s| (*s).to_string()).collect();
         let col_count = columns.len();
         let mut query_rows = stmt
@@ -193,6 +307,12 @@ impl SqliteSource {
             .next()
             .map_err(|e| map_sqlite_error("fetch readonly sql row", e))?
         {
+            check_cancelled(&cancel)?;
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(ServiceError::Cancelled(
+                    "readonly SQL query timed out while reading rows".to_string(),
+                ));
+            }
             if rows.len() >= max_rows {
                 truncated = true;
                 break;
@@ -265,6 +385,42 @@ impl SqliteSource {
         self.connection
             .lock()
             .map_err(|_| ServiceError::Internal("sqlite connection lock poisoned".to_string()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_connection_for_test(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_connection_with_cancel_and_deadline(
+        &self,
+        cancel: &Option<Arc<AtomicBool>>,
+        deadline: Option<Instant>,
+    ) -> Result<std::sync::MutexGuard<'_, Connection>, ServiceError> {
+        if cancel.is_none() && deadline.is_none() {
+            return self.lock_connection();
+        }
+        loop {
+            check_cancelled(cancel)?;
+            match self.connection.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(ServiceError::Internal(
+                        "sqlite connection lock poisoned".to_string(),
+                    ));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        return Err(ServiceError::Cancelled(
+                            "readonly SQL query timed out waiting for connection lock".to_string(),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
     }
 
     /// List tables and views from `sqlite_master`.
@@ -346,6 +502,59 @@ impl SqliteSource {
         cancel_flag: Option<Arc<AtomicBool>>,
         compiled_where: Option<&CompiledWhere>,
     ) -> Result<PageResult<RowData>, ServiceError> {
+        check_cancelled(&cancel_flag)?;
+        let connection = self.lock_connection()?;
+        Self::fetch_page_on_conn(
+            &connection,
+            dataset,
+            cursor,
+            limit,
+            sort,
+            cancel_flag,
+            compiled_where,
+        )
+    }
+
+    /// Fetch a page of rows using the dedicated read-only count connection
+    /// (falling back to the main connection only when no dedicated count
+    /// connection is available), so background streaming counts never contend
+    /// with foreground paging on the main connection lock.
+    pub fn fetch_page_on_count_connection(
+        &self,
+        dataset: &DatasetId,
+        cursor: Option<&str>,
+        limit: usize,
+        sort: &[SortSpec],
+        cancel_flag: Option<Arc<AtomicBool>>,
+        compiled_where: Option<&CompiledWhere>,
+    ) -> Result<PageResult<RowData>, ServiceError> {
+        check_cancelled(&cancel_flag)?;
+        let connection = match &self.count_connection {
+            Some(c) => c.lock().map_err(|_| {
+                ServiceError::Internal("sqlite count connection poisoned".to_string())
+            })?,
+            None => self.lock_connection()?,
+        };
+        Self::fetch_page_on_conn(
+            &connection,
+            dataset,
+            cursor,
+            limit,
+            sort,
+            cancel_flag,
+            compiled_where,
+        )
+    }
+
+    fn fetch_page_on_conn(
+        connection: &Connection,
+        dataset: &DatasetId,
+        cursor: Option<&str>,
+        limit: usize,
+        sort: &[SortSpec],
+        cancel_flag: Option<Arc<AtomicBool>>,
+        compiled_where: Option<&CompiledWhere>,
+    ) -> Result<PageResult<RowData>, ServiceError> {
         if limit == 0 {
             return Err(ServiceError::InvalidArgument(
                 "limit must be greater than zero".to_string(),
@@ -358,10 +567,9 @@ impl SqliteSource {
             .map_err(|_| ServiceError::InvalidArgument("limit is too large".to_string()))?;
 
         check_cancelled(&cancel_flag)?;
-        let connection = self.lock_connection()?;
-        install_progress_handler(&connection, &cancel_flag);
+        install_progress_handler(connection, &cancel_flag);
 
-        let meta = load_meta(&connection, dataset)?;
+        let meta = load_meta(connection, dataset)?;
         for spec in sort {
             if !meta.fields.iter().any(|field| field.name == spec.field) {
                 return Err(ServiceError::InvalidArgument(format!(
@@ -431,7 +639,7 @@ impl SqliteSource {
                      ORDER BY _rowid_ ASC LIMIT ?"
                 );
                 let mut extracted = run_select(
-                    &connection,
+                    connection,
                     &sql,
                     parameters,
                     &meta,
@@ -488,7 +696,7 @@ impl SqliteSource {
                      ORDER BY {quoted_pk} ASC LIMIT ?"
                 );
                 let mut extracted = run_select(
-                    &connection,
+                    connection,
                     &sql,
                     parameters,
                     &meta,
@@ -576,7 +784,7 @@ impl SqliteSource {
                      LIMIT ? OFFSET ?"
                 );
                 let mut extracted = run_select(
-                    &connection,
+                    connection,
                     &sql,
                     parameters,
                     &meta,

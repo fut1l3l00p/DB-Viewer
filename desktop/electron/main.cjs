@@ -71,6 +71,21 @@ function registerIpcHandlers() {
     svc.setViewMode(sourceId, mode)
   );
   handleSafe(
+    'fdbv:start_query',
+    (_e, { sourceId, datasetId, filter, tzOffsetSecs, pageSize }) =>
+      svc.startQuery(
+        sourceId,
+        datasetId,
+        filter ?? null,
+        tzOffsetSecs ?? null,
+        pageSize ?? null
+      )
+  );
+  handleSafe('fdbv:fetch_query_page', (_e, { queryId, cursor, limit }) =>
+    svc.fetchQueryPage(queryId, cursor ?? null, limit)
+  );
+  handleSafe('fdbv:count_query', (_e, { queryId }) => svc.countQuery(queryId));
+  handleSafe(
     'fdbv:query_page',
     (_e, { sourceId, datasetId, cursor, limit, filter, tzOffsetSecs }) =>
       svc.queryPage(
@@ -132,8 +147,12 @@ function registerIpcHandlers() {
   handleSafe('fdbv:decode_blob', (_e, { target, maxDepth }) =>
     svc.decodeBlob(target, maxDepth ?? 4)
   );
+  handleSafe('fdbv:capabilities', () => svc.capabilities());
   handleSafe('fdbv:recover_deleted', (_e, { sourceId, maxPages, maxResults }) =>
     svc.recoverDeleted(sourceId, maxPages ?? 512, maxResults ?? 500)
+  );
+  handleSafe('fdbv:recover_deleted_report', (_e, { sourceId, maxPages, maxResults }) =>
+    svc.recoverDeletedReport(sourceId, maxPages ?? 512, maxResults ?? 500)
   );
   handleSafe('fdbv:match_app_profiles', (_e, { sourceId }) =>
     svc.matchAppProfiles(sourceId)
@@ -241,17 +260,31 @@ function createWindow() {
   }
 }
 
-app.whenReady().then(() => {
-  Menu.setApplicationMenu(null);
-  registerIpcHandlers();
-  createWindow();
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      mainWindow.focus();
     }
   });
-});
+
+  app.whenReady().then(() => {
+    Menu.setApplicationMenu(null);
+    registerIpcHandlers();
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {

@@ -240,6 +240,26 @@ where
     )
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Stream-export paged rows directly to a temporary file and atomically replace `output_path`
 /// without materializing the entire dataset or output buffer in memory.
 pub fn export_rows_streaming<I, F>(
@@ -262,10 +282,11 @@ where
         .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
         .unwrap_or(usize::MAX);
     let tmp_path = temp_export_path(output_path);
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let mut row_count: u64 = 0;
     let mut bytes_written: u64 = 0;
 
-    let write_result = (|| -> Result<(), ServiceError> {
+    (|| -> Result<(), ServiceError> {
         let file = fs::File::create(&tmp_path).map_err(|err| {
             ServiceError::Io(format!(
                 "failed to create temporary export file {}: {err}",
@@ -317,51 +338,90 @@ where
                 }
             }
             ExportFormat::JsonLines => {
-                let meta = serde_json::json!({ "_meta": provenance });
-                let meta_line = format!("{}\n", serde_json::to_string(&meta)?);
-                writer.write_all(meta_line.as_bytes())?;
-                bytes_written += meta_line.len() as u64;
-
-                'outer_jsonl: for page_res in pages {
-                    let page_rows = page_res?;
-                    for row in page_rows {
-                        if (row_count as usize) >= row_limit {
-                            break 'outer_jsonl;
-                        }
-                        let mut object = Map::new();
-                        for (idx, field) in schema.fields.iter().enumerate() {
-                            let value = row.values.get(idx);
-                            let raw = render_json_raw(value, &options.blob_mode, &read_blob)?;
-                            object.insert(field.name.clone(), raw);
-                            if is_timestamp_field(field) && options.include_decoded_timestamps {
-                                let decoded =
-                                    decode_timestamp(value, field, provenance.tz_offset_secs);
-                                let decoded_value = match decoded {
-                                    Some(text) => Value::String(text),
-                                    None => Value::Null,
-                                };
-                                object.insert(format!("{}_decoded", field.name), decoded_value);
+                // Stream data rows to a sibling body temp file first so we know the exact
+                // exported row_count without running a separate pre-scan COUNT(*), then
+                // assemble the final temp file with the accurate `_meta` header line in O(1) RAM.
+                drop(writer);
+                let body_tmp_path = temp_export_path(output_path);
+                // Declared BEFORE any file handle so Rust drops all handles BEFORE deleting body_tmp_path.
+                let _body_guard = TempFileGuard::new(body_tmp_path.clone());
+                {
+                    let body_file = fs::File::create(&body_tmp_path).map_err(|err| {
+                        ServiceError::Io(format!(
+                            "failed to create temporary export body file {}: {err}",
+                            body_tmp_path.display()
+                        ))
+                    })?;
+                    let mut body_writer = BufWriter::new(body_file);
+                    'outer_jsonl: for page_res in pages {
+                        let page_rows = page_res?;
+                        for row in page_rows {
+                            if (row_count as usize) >= row_limit {
+                                break 'outer_jsonl;
                             }
+                            let mut object = Map::new();
+                            for (idx, field) in schema.fields.iter().enumerate() {
+                                let value = row.values.get(idx);
+                                let raw = render_json_raw(value, &options.blob_mode, &read_blob)?;
+                                object.insert(field.name.clone(), raw);
+                                if is_timestamp_field(field) && options.include_decoded_timestamps {
+                                    let decoded =
+                                        decode_timestamp(value, field, provenance.tz_offset_secs);
+                                    let decoded_value = match decoded {
+                                        Some(text) => Value::String(text),
+                                        None => Value::Null,
+                                    };
+                                    object.insert(format!("{}_decoded", field.name), decoded_value);
+                                }
+                            }
+                            let line =
+                                format!("{}\n", serde_json::to_string(&Value::Object(object))?);
+                            body_writer.write_all(line.as_bytes())?;
+                            row_count += 1;
                         }
-                        let line = format!("{}\n", serde_json::to_string(&Value::Object(object))?);
-                        writer.write_all(line.as_bytes())?;
-                        bytes_written += line.len() as u64;
-                        row_count += 1;
                     }
+                    body_writer.flush()?;
                 }
+
+                {
+                    let final_file = fs::File::create(&tmp_path).map_err(|err| {
+                        ServiceError::Io(format!(
+                            "failed to reopen temporary export file {}: {err}",
+                            tmp_path.display()
+                        ))
+                    })?;
+                    let mut final_writer = BufWriter::new(final_file);
+                    let mut final_prov = provenance.clone();
+                    final_prov.row_count = row_count;
+                    let meta = serde_json::json!({ "_meta": final_prov });
+                    let meta_line = format!("{}\n", serde_json::to_string(&meta)?);
+                    final_writer.write_all(meta_line.as_bytes())?;
+                    bytes_written += meta_line.len() as u64;
+
+                    let mut body_reader = fs::File::open(&body_tmp_path).map_err(|err| {
+                        ServiceError::Io(format!(
+                            "failed to open temporary export body file {}: {err}",
+                            body_tmp_path.display()
+                        ))
+                    })?;
+                    let copied =
+                        std::io::copy(&mut body_reader, &mut final_writer).map_err(|err| {
+                            ServiceError::Io(format!("failed to copy jsonl body: {err}"))
+                        })?;
+                    bytes_written += copied;
+                    final_writer.flush()?;
+                    let _ = final_writer.get_ref().sync_all();
+                }
+                return Ok(());
             }
         }
         writer.flush()?;
         let _ = writer.get_ref().sync_all();
         Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    })()?;
 
     atomic_replace_file(&tmp_path, output_path)?;
+    tmp_guard.disarm();
 
     let meta_out = if matches!(format, ExportFormat::Csv) {
         let mut meta_os = output_path.as_os_str().to_os_string();
@@ -388,6 +448,9 @@ where
 }
 
 fn temp_export_path(target: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
@@ -397,8 +460,9 @@ fn temp_export_path(target: &Path) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     parent.join(format!(
-        ".{file_name}.fdbv-tmp-{}-{nanos}",
+        ".{file_name}.fdbv-tmp-{}-{nanos}-{seq}",
         std::process::id()
     ))
 }
@@ -760,5 +824,88 @@ mod tests {
         let row: Value = serde_json::from_str(lines[1]).unwrap();
         assert!(row.get("ts_decoded").is_none());
         assert_eq!(row["id"], 7);
+    }
+
+    #[test]
+    fn v2_06_jsonl_streaming_meta_row_count_matches_actual_rows_without_prescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_jsonl = dir.path().join("streaming.jsonl");
+        let mut prov = provenance();
+        // Caller intentionally passes row_count=0 (no pre-scan COUNT).
+        prov.row_count = 0;
+
+        let base = sample_rows();
+        let pages = vec![Ok(base.clone()), Ok(vec![base[0].clone(), base[0].clone()])];
+        let opts = options(BlobExportMode::Skip);
+        let result = export_rows_streaming(
+            &out_jsonl,
+            ExportFormat::JsonLines,
+            &schema_with_timestamp(),
+            pages,
+            &opts,
+            &prov,
+            |_| Err(ServiceError::PermissionDenied("skip".to_string())),
+        )
+        .unwrap();
+        assert_eq!(result.row_count, 3);
+        let text = fs::read_to_string(&out_jsonl).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        let meta_line: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(meta_line["_meta"]["row_count"], 3);
+    }
+
+    #[test]
+    fn v3_04_jsonl_error_paths_leave_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_jsonl = dir.path().join("failed.jsonl");
+        let base = sample_rows();
+
+        // 1. Page iterator error mid-stream must leave zero `.fdbv-tmp-*` files.
+        let pages = vec![
+            Ok(base.clone()),
+            Err(ServiceError::Io("injected page read failure".to_string())),
+        ];
+        let err = export_rows_streaming(
+            &out_jsonl,
+            ExportFormat::JsonLines,
+            &schema_with_timestamp(),
+            pages,
+            &options(BlobExportMode::Skip),
+            &provenance(),
+            |_| Ok(Vec::new()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ServiceError::Io(_)));
+        assert!(!out_jsonl.exists());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("fdbv-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked on page error: {leftovers:?}");
+
+        // 2. Oversized BLOB callback error must also leave zero `.fdbv-tmp-*` files.
+        let err2 = export_rows_streaming(
+            &out_jsonl,
+            ExportFormat::JsonLines,
+            &schema_with_timestamp(),
+            vec![Ok(base)],
+            &options(BlobExportMode::Hex),
+            &provenance(),
+            |_| {
+                Err(ServiceError::InvalidArgument(
+                    "blob exceeds 16 MiB export limit".to_string(),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err2, ServiceError::InvalidArgument(_)));
+        let leftovers2: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("fdbv-tmp"))
+            .collect();
+        assert!(leftovers2.is_empty(), "temp files leaked on blob error: {leftovers2:?}");
     }
 }

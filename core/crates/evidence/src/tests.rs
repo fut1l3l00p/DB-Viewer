@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -332,4 +331,196 @@ fn journal_companion_is_copied_when_present() {
         sha256_file(&journal)
     );
     manager.wait_hash(&prepared.source_id).expect("wait hash");
+}
+
+#[test]
+fn v2_01_second_manager_does_not_delete_live_working_copy() {
+    let temp = tempdir().expect("tempdir");
+    let sidecar = temp.path().join("sidecar");
+    let original = temp.path().join("live.db");
+    write_file(&original, b"SQLite format 3\0live-instance-data");
+
+    let manager_a = EvidenceManager::new(Some(sidecar.clone()));
+    let prepared_a = manager_a
+        .open_evidence(&original, OpenMode::WorkingCopy { copy_dir: None })
+        .expect("open in manager A");
+    manager_a
+        .wait_hash(&prepared_a.source_id)
+        .expect("wait hash A");
+
+    let copy_path_a = prepared_a.copy_path.clone().expect("copy path A");
+    assert!(copy_path_a.is_file());
+
+    // Constructing a second manager on the same sidecar root must NOT remove A's working copy.
+    {
+        let manager_b = EvidenceManager::new(Some(sidecar.clone()));
+        assert_eq!(manager_b.cleanup_orphan_working_copies(), 0);
+        assert!(copy_path_a.is_file(), "manager B deleted manager A's working copy");
+        assert_eq!(fs::read(&copy_path_a).unwrap(), b"SQLite format 3\0live-instance-data");
+    }
+
+    // After manager B drops, manager A's working copy must still be readable and intact.
+    assert!(copy_path_a.is_file());
+    let view = manager_a
+        .open_readonly_view(&prepared_a.source_id)
+        .expect("readonly view on A");
+    assert_eq!(view.len(), b"SQLite format 3\0live-instance-data".len() as u64);
+
+    let report = manager_a
+        .close_evidence(&prepared_a.source_id)
+        .expect("close A");
+    assert!(report.ok);
+    assert!(!copy_path_a.exists());
+}
+
+#[test]
+fn v2_01_reclaims_stale_orphan_and_preserves_custom_copy_dir() {
+    let temp = tempdir().expect("tempdir");
+    let sidecar = temp.path().join("sidecar");
+    let custom_copy_root = temp.path().join("custom-copy");
+    let original = temp.path().join("custom.db");
+    write_file(&original, b"custom-copy-bytes");
+
+    // 1. Simulate a crashed local instance residue (dead instance_id in .owner.json).
+    let stale_wrapper = sidecar.join("sources").join("src-crashed-dead-instance");
+    let stale_copy = stale_wrapper.join("copy");
+    fs::create_dir_all(&stale_copy).unwrap();
+    write_file(&stale_copy.join("abandoned.db"), b"stale");
+    write_file(
+        &stale_wrapper.join(".owner.json"),
+        format!(
+            r#"{{"pid":{},"instance_id":"inst-dead-999","created_at_unix_secs":1}}"#,
+            std::process::id()
+        )
+        .as_bytes(),
+    );
+
+    // 2. Simulate an expired cross-process residue (old created_at_unix_secs).
+    let expired_wrapper = sidecar.join("sources").join("src-expired-remote");
+    let expired_copy = expired_wrapper.join("copy");
+    fs::create_dir_all(&expired_copy).unwrap();
+    write_file(&expired_copy.join("old.db"), b"old");
+    write_file(
+        &expired_wrapper.join(".owner.json"),
+        br#"{"pid":99999999,"instance_id":"inst-remote-1","created_at_unix_secs":1}"#,
+    );
+
+    // 3. Create a custom copy_dir outside sidecar_root.
+    let manager_custom = EvidenceManager::new(Some(sidecar.clone()));
+    // Stale + expired should have been reclaimed on startup.
+    assert!(!stale_copy.exists(), "dead local orphan should be reclaimed");
+    assert!(!expired_copy.exists(), "expired remote orphan should be reclaimed");
+
+    let prepared_custom = manager_custom
+        .open_evidence(
+            &original,
+            OpenMode::WorkingCopy {
+                copy_dir: Some(custom_copy_root.to_string_lossy().into_owned()),
+            },
+        )
+        .expect("open custom copy dir");
+    let custom_copy_file = prepared_custom.copy_path.clone().expect("custom copy file");
+    assert!(custom_copy_file.is_file());
+
+    // Another manager scanning sidecar_root must never touch custom_copy_root.
+    let manager_other = EvidenceManager::new(Some(sidecar));
+    assert_eq!(manager_other.cleanup_orphan_working_copies(), 0);
+    assert!(custom_copy_file.is_file());
+    manager_custom
+        .close_evidence(&prepared_custom.source_id)
+        .expect("close custom");
+}
+
+#[test]
+fn v3_01_live_external_process_or_held_lock_is_never_reclaimed_even_after_24h() {
+    let temp = tempdir().expect("tempdir");
+    let sidecar = temp.path().join("sidecar");
+
+    // 1. Directory with held `.owner.lock` and very old created_at (>24h ago).
+    let locked_wrapper = sidecar.join("sources").join("src-held-lock-old");
+    let locked_copy = locked_wrapper.join("copy");
+    fs::create_dir_all(&locked_copy).unwrap();
+    write_file(&locked_copy.join("active.db"), b"still-in-use");
+    write_file(
+        &locked_wrapper.join(".owner.json"),
+        br#"{"pid":99999999,"instance_id":"inst-ext-lock","created_at_unix_secs":1}"#,
+    );
+    let held_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(locked_wrapper.join(".owner.lock"))
+        .unwrap();
+    held_lock.try_lock().expect("acquire simulated external lock");
+
+    // 2. Directory owned by a REAL live external child process with created_at > 24h ago (no lock file).
+    let mut child = if cfg!(windows) {
+        std::process::Command::new("cmd")
+            .args(["/C", "ping -n 10 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn live child")
+    } else {
+        std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .expect("spawn live child")
+    };
+    let live_pid = child.id();
+    let live_ext_wrapper = sidecar.join("sources").join("src-live-ext-pid-old");
+    let live_ext_copy = live_ext_wrapper.join("copy");
+    fs::create_dir_all(&live_ext_copy).unwrap();
+    write_file(&live_ext_copy.join("ext.db"), b"external-live-process");
+    write_file(
+        &live_ext_wrapper.join(".owner.json"),
+        format!(
+            r#"{{"pid":{live_pid},"instance_id":"inst-ext-live","created_at_unix_secs":1}}"#
+        )
+        .as_bytes(),
+    );
+
+    // Constructing a new EvidenceManager must reclaim NEITHER directory.
+    let manager = EvidenceManager::new(Some(sidecar.clone()));
+    assert_eq!(manager.cleanup_orphan_working_copies(), 0);
+    assert!(
+        locked_copy.join("active.db").is_file(),
+        "held lock dir must NOT be reclaimed even when >24h old"
+    );
+    assert!(
+        live_ext_copy.join("ext.db").is_file(),
+        "live external PID dir must NOT be reclaimed even when >24h old"
+    );
+
+    // Now release the lock and kill/reap the external child process -> both become reclaimable.
+    drop(held_lock);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let reclaimed = manager.cleanup_orphan_working_copies();
+    assert_eq!(reclaimed, 2, "both dead/unlocked stale dirs should now be reclaimed");
+    assert!(!locked_copy.exists());
+    assert!(!live_ext_copy.exists());
+}
+
+#[test]
+fn v3_05_open_evidence_with_expired_deadline_fails_fast_without_residue() {
+    let temp = tempdir().expect("tempdir");
+    let sidecar = temp.path().join("sidecar");
+    let original = temp.path().join("big.db");
+    write_file(&original, b"SQLite format 3\0payload");
+
+    let manager = EvidenceManager::new(Some(sidecar.clone()));
+    let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+    let err = manager
+        .open_evidence_with_deadline(
+            &original,
+            OpenMode::WorkingCopy { copy_dir: None },
+            Some(expired),
+        )
+        .unwrap_err();
+    assert!(matches!(err, ServiceError::Cancelled(_)), "got: {err:?}");
+    let sources_dir = sidecar.join("sources");
+    if sources_dir.exists() {
+        assert_eq!(fs::read_dir(&sources_dir).unwrap().count(), 0);
+    }
 }

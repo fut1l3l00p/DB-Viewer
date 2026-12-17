@@ -43,7 +43,9 @@ pub struct RecoveryReport {
     pub freelist_trunks_scanned: u32,
     pub freelist_leaves_scanned: u32,
     pub wal_frames_total: u32,
+    pub wal_frames_scanned: u32,
     pub wal_old_frames_scanned: u32,
+    pub wal_truncated: bool,
     pub truncated_pages: bool,
     pub truncated_results: bool,
     pub fragments: Vec<RecoveredFragment>,
@@ -92,6 +94,9 @@ fn next_printable_utf8(slice: &[u8], pos: usize) -> Option<(char, usize)> {
 }
 
 /// Extract printable UTF-8 (including CJK) / ASCII runs (>= 4 bytes) from an unallocated slice.
+/// Sets `*truncated_results = true` ONLY when an additional qualifying fragment is found
+/// after `out` has already reached `max_total`.
+#[allow(clippy::too_many_arguments)]
 fn carve_printable_runs(
     slice: &[u8],
     base_offset: u64,
@@ -100,9 +105,10 @@ fn carve_printable_runs(
     region_kind: &str,
     out: &mut Vec<RecoveredFragment>,
     max_total: usize,
+    truncated_results: &mut bool,
 ) {
     let mut i = 0usize;
-    while i < slice.len() && out.len() < max_total {
+    while i < slice.len() {
         let Some((_, step)) = next_printable_utf8(slice, i) else {
             i += 1;
             continue;
@@ -121,6 +127,10 @@ fn carve_printable_runs(
                 let text = raw_text.trim();
                 let char_count = text.chars().count();
                 if text.len() >= 4 && char_count >= 2 {
+                    if out.len() >= max_total {
+                        *truncated_results = true;
+                        return;
+                    }
                     out.push(RecoveredFragment {
                         page_number,
                         file_offset: base_offset + start as u64,
@@ -170,73 +180,162 @@ fn collect_freelist_pages(
     (trunks, leaves)
 }
 
+/// SQLite WAL cumulative checksum update over an 8-byte-aligned slice.
+fn wal_checksum_step(data: &[u8], big_endian: bool, mut s0: u32, mut s1: u32) -> (u32, u32) {
+    for chunk in data.as_chunks::<8>().0 {
+        let w0 = if big_endian {
+            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        } else {
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        };
+        let w1 = if big_endian {
+            u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])
+        } else {
+            u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])
+        };
+        s0 = s0.wrapping_add(w0).wrapping_add(s1);
+        s1 = s1.wrapping_add(w1).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
+struct WalScanStats {
+    frames_total: u32,
+    frames_scanned: u32,
+    old_frames_scanned: u32,
+    wal_truncated: bool,
+}
+
 /// Scan only superseded (overwritten) WAL frames in `<db_path>-wal`.
 ///
-/// The latest frame for each `page_no` represents the live committed page image
-/// and is intentionally skipped so live WAL rows are never misclassified as deleted.
+/// Validates WAL header checksum, frame salt-1/salt-2, and cumulative frame
+/// checksums, and tracks SQLite commit boundaries (`db_size_after_commit > 0`):
+/// - Uncommitted/rolled-back trailing frames are never treated as live committed state.
+/// - The latest committed frame for each `page_no` is live and is NEVER classified as deleted.
+/// - Only frames superseded by a strictly newer committed frame for the same `page_no`
+///   are carved as `WalOldFrame`.
 fn scan_superseded_wal_frames(
     db_path: &Path,
     max_frames: usize,
     max_results: usize,
     results: &mut Vec<RecoveredFragment>,
-) -> (u32, u32) {
+    truncated_results: &mut bool,
+) -> WalScanStats {
+    let empty = WalScanStats {
+        frames_total: 0,
+        frames_scanned: 0,
+        old_frames_scanned: 0,
+        wal_truncated: false,
+    };
     let mut wal_os = db_path.as_os_str().to_os_string();
     wal_os.push("-wal");
     let wal_path = Path::new(&wal_os);
     if !wal_path.is_file() {
-        return (0, 0);
+        return empty;
     }
     let Ok(mut file) = File::open(wal_path) else {
-        return (0, 0);
+        return empty;
     };
     let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return (0, 0);
+        return empty;
     };
     if len < 32 {
-        return (0, 0);
+        return empty;
     }
     let mut hdr = [0u8; 32];
     if file.read_exact(&mut hdr).is_err() {
-        return (0, 0);
+        return empty;
     }
     let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    if magic != 0x377f_0682 && magic != 0x377f_0683 {
-        return (0, 0);
-    }
+    let big_endian_cksum = match magic {
+        0x377f_0682 => false,
+        0x377f_0683 => true,
+        _ => return empty,
+    };
     let page_size = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
     if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
-        return (0, 0);
+        return empty;
     }
-    let frame_stride = 24usize + page_size;
+    let hdr_salt1 = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let hdr_salt2 = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    let hdr_s0 = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let hdr_s1 = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+    let (calc_hdr_s0, calc_hdr_s1) = wal_checksum_step(&hdr[..24], big_endian_cksum, 0, 0);
+    if calc_hdr_s0 != hdr_s0 || calc_hdr_s1 != hdr_s1 {
+        return empty;
+    }
 
-    // Pass 1: index frame headers to find the latest frame index per page_no.
-    let mut frames: Vec<(usize, u32, u64)> = Vec::new();
-    let mut latest_idx_by_page: HashMap<u32, usize> = HashMap::new();
+    let frame_stride = 24usize + page_size;
+    let total_physical_frames = ((len - 32) / frame_stride as u64).min(u64::from(u32::MAX)) as u32;
+    let wal_truncated = (total_physical_frames as usize) > max_frames;
+
+    // Pass 1: validate frame salt + cumulative checksum and track committed transactions.
+    let mut committed_frames: Vec<(usize, u32, u64)> = Vec::new();
+    let mut pending_tx: Vec<(usize, u32, u64)> = Vec::new();
+    let mut latest_committed_by_page: HashMap<u32, usize> = HashMap::new();
     let mut frame_hdr = [0u8; 24];
+    let mut payload = vec![0u8; page_size];
     let mut offset = 32u64;
     let mut idx = 0usize;
+    let mut cksum_s0 = hdr_s0;
+    let mut cksum_s1 = hdr_s1;
+    let mut frames_scanned = 0u32;
+
     while offset + (frame_stride as u64) <= len && idx < max_frames {
-        if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut frame_hdr).is_err() {
+        if file.seek(SeekFrom::Start(offset)).is_err()
+            || file.read_exact(&mut frame_hdr).is_err()
+            || file.read_exact(&mut payload).is_err()
+        {
             break;
         }
         let page_no = u32::from_be_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]]);
-        if page_no > 0 {
-            frames.push((idx, page_no, offset));
-            latest_idx_by_page.insert(page_no, idx);
+        let db_size_after_commit =
+            u32::from_be_bytes([frame_hdr[4], frame_hdr[5], frame_hdr[6], frame_hdr[7]]);
+        let salt1 = u32::from_be_bytes([frame_hdr[8], frame_hdr[9], frame_hdr[10], frame_hdr[11]]);
+        let salt2 =
+            u32::from_be_bytes([frame_hdr[12], frame_hdr[13], frame_hdr[14], frame_hdr[15]]);
+        let frame_s0 =
+            u32::from_be_bytes([frame_hdr[16], frame_hdr[17], frame_hdr[18], frame_hdr[19]]);
+        let frame_s1 =
+            u32::from_be_bytes([frame_hdr[20], frame_hdr[21], frame_hdr[22], frame_hdr[23]]);
+
+        if salt1 != hdr_salt1 || salt2 != hdr_salt2 {
+            // Reached frames from an older WAL generation (pre-restart); stop active chain.
+            break;
         }
+        let (s0_hdr, s1_hdr) =
+            wal_checksum_step(&frame_hdr[..8], big_endian_cksum, cksum_s0, cksum_s1);
+        let (s0_all, s1_all) = wal_checksum_step(&payload, big_endian_cksum, s0_hdr, s1_hdr);
+        if s0_all != frame_s0 || s1_all != frame_s1 {
+            // Invalid checksum terminates the valid WAL chain.
+            break;
+        }
+        cksum_s0 = s0_all;
+        cksum_s1 = s1_all;
+        frames_scanned += 1;
+
+        if page_no > 0 {
+            pending_tx.push((idx, page_no, offset));
+        }
+        if db_size_after_commit > 0 {
+            for (f_idx, f_page, f_off) in pending_tx.drain(..) {
+                latest_committed_by_page.insert(f_page, f_idx);
+                committed_frames.push((f_idx, f_page, f_off));
+            }
+        }
+
         offset += frame_stride as u64;
         idx += 1;
     }
 
-    // Pass 2: carve ONLY frames whose page_no has a strictly newer frame in the WAL.
-    let mut payload = vec![0u8; page_size];
+    // Pass 2: carve ONLY committed frames whose page_no has a strictly newer committed frame.
     let mut old_scanned = 0u32;
-    for (frame_idx, page_no, frame_offset) in &frames {
-        if results.len() >= max_results {
+    for (frame_idx, page_no, frame_offset) in &committed_frames {
+        if *truncated_results {
             break;
         }
-        if latest_idx_by_page.get(page_no) == Some(frame_idx) {
-            continue; // Latest live frame for this page — do NOT classify as deleted.
+        if latest_committed_by_page.get(page_no) == Some(frame_idx) {
+            continue; // Latest live committed frame for this page — NEVER classify as deleted.
         }
         if file.seek(SeekFrom::Start(*frame_offset + 24)).is_err()
             || file.read_exact(&mut payload).is_err()
@@ -252,9 +351,16 @@ fn scan_superseded_wal_frames(
             "WalOldFrame",
             results,
             max_results,
+            truncated_results,
         );
     }
-    (frames.len() as u32, old_scanned)
+
+    WalScanStats {
+        frames_total: total_physical_frames,
+        frames_scanned,
+        old_frames_scanned: old_scanned,
+        wal_truncated,
+    }
 }
 
 /// Scan up to `max_pages` pages of a SQLite database (plus superseded `-wal` frames)
@@ -273,12 +379,13 @@ pub fn recover_deleted_report(
     let (freelist_trunks, freelist_leaves) =
         collect_freelist_pages(&reader, header.freelist_trunk_page, page_budget);
     let mut results = Vec::new();
+    let mut truncated_results = false;
     let mut pages_scanned = 0u32;
     let mut freelist_trunks_scanned = 0u32;
     let mut freelist_leaves_scanned = 0u32;
 
     for page_no in 1..=scan_limit {
-        if results.len() >= max_results {
+        if truncated_results {
             break;
         }
         let Ok(page) = reader.read_page(page_no) else {
@@ -303,6 +410,7 @@ pub fn recover_deleted_report(
                 "FreelistTrunk",
                 &mut results,
                 max_results,
+                &mut truncated_results,
             );
             continue;
         }
@@ -316,6 +424,7 @@ pub fn recover_deleted_report(
                 "FreelistLeaf",
                 &mut results,
                 max_results,
+                &mut truncated_results,
             );
             continue;
         }
@@ -343,6 +452,7 @@ pub fn recover_deleted_report(
                     "UnallocatedGap",
                     &mut results,
                     max_results,
+                    &mut truncated_results,
                 );
             }
 
@@ -352,7 +462,7 @@ pub fn recover_deleted_report(
             while fb >= hdr_off + 8
                 && fb + 4 <= raw.len()
                 && hops < 1024
-                && results.len() < max_results
+                && !truncated_results
             {
                 let next_fb = u16::from_be_bytes([raw[fb], raw[fb + 1]]) as usize;
                 let fb_len = u16::from_be_bytes([raw[fb + 2], raw[fb + 3]]) as usize;
@@ -366,6 +476,7 @@ pub fn recover_deleted_report(
                         "Freeblock",
                         &mut results,
                         max_results,
+                        &mut truncated_results,
                     );
                 }
                 if next_fb == 0 || next_fb <= fb {
@@ -378,17 +489,23 @@ pub fn recover_deleted_report(
     }
 
     // 3. Superseded companion `-wal` frames only (never live latest WAL frames)
-    let (wal_frames_total, wal_old_frames_scanned) =
-        scan_superseded_wal_frames(path, page_budget as usize, max_results, &mut results);
+    let wal_stats = scan_superseded_wal_frames(
+        path,
+        page_budget as usize,
+        max_results,
+        &mut results,
+        &mut truncated_results,
+    );
 
-    let truncated_results = results.len() >= max_results;
     Ok(RecoveryReport {
         pages_scanned,
         total_pages,
         freelist_trunks_scanned,
         freelist_leaves_scanned,
-        wal_frames_total,
-        wal_old_frames_scanned,
+        wal_frames_total: wal_stats.frames_total,
+        wal_frames_scanned: wal_stats.frames_scanned,
+        wal_old_frames_scanned: wal_stats.old_frames_scanned,
+        wal_truncated: wal_stats.wal_truncated,
         truncated_pages,
         truncated_results,
         fragments: results,
@@ -486,6 +603,130 @@ mod tests {
             }),
             "superseded WAL frame should be recovered as WalOldFrame: {:?}",
             report_overwritten.fragments
+        );
+        drop(conn);
+    }
+
+    #[test]
+    fn v2_04_uncommitted_trailing_wal_frame_does_not_supersede_committed_live_frame() {
+        use std::io::Write as _;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("wal_uncommitted.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA page_size = 4096;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);
+                 INSERT INTO t VALUES (1, 'base');",
+            )
+            .unwrap();
+        }
+        // Build a synthetic valid WAL with:
+        // - Frame 0: page 2, COMMITTED (db_size_after_commit = 2), contains "COMMITTED_LIVE_TOKEN"
+        // - Frame 1: page 2, UNCOMMITTED (db_size_after_commit = 0), contains "UNCOMMITTED_DRAFT"
+        let page_size = 4096usize;
+        let salt1 = 0x1122_3344u32;
+        let salt2 = 0x5566_7788u32;
+        let mut wal = Vec::new();
+        let mut hdr = [0u8; 32];
+        hdr[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes()); // little-endian checksums
+        hdr[4..8].copy_from_slice(&3007000u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
+        hdr[16..20].copy_from_slice(&salt1.to_be_bytes());
+        hdr[20..24].copy_from_slice(&salt2.to_be_bytes());
+        let (mut s0, mut s1) = wal_checksum_step(&hdr[..24], false, 0, 0);
+        hdr[24..28].copy_from_slice(&s0.to_be_bytes());
+        hdr[28..32].copy_from_slice(&s1.to_be_bytes());
+        wal.extend_from_slice(&hdr);
+
+        let mut push_frame = |page_no: u32, commit_db_size: u32, marker: &[u8]| {
+            let mut fhdr = [0u8; 24];
+            fhdr[0..4].copy_from_slice(&page_no.to_be_bytes());
+            fhdr[4..8].copy_from_slice(&commit_db_size.to_be_bytes());
+            fhdr[8..12].copy_from_slice(&salt1.to_be_bytes());
+            fhdr[12..16].copy_from_slice(&salt2.to_be_bytes());
+            let mut payload = vec![0u8; page_size];
+            payload[16..16 + marker.len()].copy_from_slice(marker);
+            let (ns0, ns1) = wal_checksum_step(&fhdr[..8], false, s0, s1);
+            let (ns0, ns1) = wal_checksum_step(&payload, false, ns0, ns1);
+            s0 = ns0;
+            s1 = ns1;
+            fhdr[16..20].copy_from_slice(&s0.to_be_bytes());
+            fhdr[20..24].copy_from_slice(&s1.to_be_bytes());
+            wal.extend_from_slice(&fhdr);
+            wal.extend_from_slice(&payload);
+        };
+
+        push_frame(2, 2, b"COMMITTED_LIVE_TOKEN");
+        push_frame(2, 0, b"UNCOMMITTED_DRAFT_TOKEN");
+
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let mut f = File::create(&wal_os).unwrap();
+        f.write_all(&wal).unwrap();
+
+        let report = recover_deleted_report(&db_path, 64, 100).unwrap();
+        assert_eq!(report.wal_frames_total, 2);
+        assert_eq!(report.wal_frames_scanned, 2);
+        assert!(!report.wal_truncated);
+        assert_eq!(
+            report.wal_old_frames_scanned, 0,
+            "committed live frame must not be superseded by an uncommitted trailing frame"
+        );
+        assert!(
+            !report
+                .fragments
+                .iter()
+                .any(|frag| frag.text_preview.contains("COMMITTED_LIVE_TOKEN")),
+            "committed live frame must not be carved as WalOldFrame"
+        );
+    }
+
+    #[test]
+    fn v2_04_wal_truncated_flag_and_exact_max_results_semantics() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("wal_budget.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             PRAGMA secure_delete = OFF;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        for i in 0..6 {
+            conn.execute(
+                "INSERT OR REPLACE INTO items (id, body) VALUES (1, ?1)",
+                [format!("WAL_ITERATION_MARKER_{i:02}")],
+            )
+            .unwrap();
+        }
+
+        // Budget of 2 frames on a WAL with >= 6 frames must set wal_truncated=true and report true total.
+        let truncated_wal_report = recover_deleted_report(&db_path, 2, 100).unwrap();
+        assert!(truncated_wal_report.wal_frames_total >= 6);
+        assert_eq!(truncated_wal_report.wal_frames_scanned, 2);
+        assert!(truncated_wal_report.wal_truncated);
+
+        // Exact max_results semantics: find total fragments first, then query with exact count vs count-1.
+        let full = recover_deleted_report(&db_path, 64, 500).unwrap();
+        let exact_n = full.fragments.len();
+        assert!(exact_n >= 2, "expected at least 2 recovered fragments, got {exact_n}");
+
+        let at_exact = recover_deleted_report(&db_path, 64, exact_n).unwrap();
+        assert_eq!(at_exact.fragments.len(), exact_n);
+        assert!(
+            !at_exact.truncated_results,
+            "exact match with max_results and no more fragments must NOT set truncated_results=true"
+        );
+
+        let below_exact = recover_deleted_report(&db_path, 64, exact_n - 1).unwrap();
+        assert_eq!(below_exact.fragments.len(), exact_n - 1);
+        assert!(
+            below_exact.truncated_results,
+            "having more fragments beyond max_results must set truncated_results=true"
         );
         drop(conn);
     }
