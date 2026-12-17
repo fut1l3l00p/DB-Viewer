@@ -32,27 +32,13 @@ function getService() {
   return service;
 }
 
-function isAllowedDevUrl(rawUrl) {
-  if (!rawUrl || app.isPackaged) {
-    return false;
-  }
-  try {
-    const parsed = new URL(rawUrl);
-    return (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
-    );
-  } catch {
-    return false;
-  }
-}
+const { isAllowedDevUrl, isTrustedAppUrl } = require('./security.cjs');
+
+const DIST_INDEX_PATH = path.join(__dirname, '..', 'dist', 'index.html');
 
 function assertTrustedSender(event) {
   const url = event?.senderFrame?.url || '';
-  if (url.startsWith('file://')) {
-    return;
-  }
-  if (!app.isPackaged && isAllowedDevUrl(url)) {
+  if (isTrustedAppUrl(url, DIST_INDEX_PATH, app.isPackaged)) {
     return;
   }
   throw new Error(`Rejected IPC call from untrusted origin: ${url}`);
@@ -70,21 +56,21 @@ function registerIpcHandlers() {
   handleSafe('fdbv:open_source', (_e, { path: filePath, zeroCopy, copyDir }) =>
     svc.openSource(filePath, Boolean(zeroCopy), copyDir ?? null)
   );
-  ipcMain.handle('fdbv:close_source', (_e, { sourceId }) => svc.closeSource(sourceId));
-  ipcMain.handle('fdbv:verify_source', (_e, { sourceId }) => svc.verifySource(sourceId));
-  ipcMain.handle('fdbv:hash_status', (_e, { sourceId }) => svc.hashStatus(sourceId));
-  ipcMain.handle('fdbv:list_sources', () => svc.listSources());
-  ipcMain.handle('fdbv:list_datasets', (_e, { sourceId }) => svc.listDatasets(sourceId));
-  ipcMain.handle('fdbv:get_schema', (_e, { sourceId, datasetId }) =>
+  handleSafe('fdbv:close_source', (_e, { sourceId }) => svc.closeSource(sourceId));
+  handleSafe('fdbv:verify_source', (_e, { sourceId }) => svc.verifySource(sourceId));
+  handleSafe('fdbv:hash_status', (_e, { sourceId }) => svc.hashStatus(sourceId));
+  handleSafe('fdbv:list_sources', () => svc.listSources());
+  handleSafe('fdbv:list_datasets', (_e, { sourceId }) => svc.listDatasets(sourceId));
+  handleSafe('fdbv:get_schema', (_e, { sourceId, datasetId }) =>
     svc.getSchema(sourceId, datasetId)
   );
-  ipcMain.handle('fdbv:get_tree', (_e, { sourceId, datasetId }) =>
+  handleSafe('fdbv:get_tree', (_e, { sourceId, datasetId }) =>
     svc.getTree(sourceId, datasetId)
   );
-  ipcMain.handle('fdbv:set_view_mode', (_e, { sourceId, mode }) =>
+  handleSafe('fdbv:set_view_mode', (_e, { sourceId, mode }) =>
     svc.setViewMode(sourceId, mode)
   );
-  ipcMain.handle(
+  handleSafe(
     'fdbv:query_page',
     (_e, { sourceId, datasetId, cursor, limit, filter, tzOffsetSecs }) =>
       svc.queryPage(
@@ -96,15 +82,15 @@ function registerIpcHandlers() {
         tzOffsetSecs ?? null
       )
   );
-  ipcMain.handle('fdbv:count_dataset', (_e, { sourceId, datasetId, filter, tzOffsetSecs }) =>
+  handleSafe('fdbv:count_dataset', (_e, { sourceId, datasetId, filter, tzOffsetSecs }) =>
     svc.countDataset(sourceId, datasetId, filter ?? null, tzOffsetSecs ?? null)
   );
-  ipcMain.handle('fdbv:validate_filter', (_e, { expr, sourceId, datasetId }) =>
+  handleSafe('fdbv:validate_filter', (_e, { expr, sourceId, datasetId }) =>
     svc.validateFilter(expr, sourceId, datasetId)
   );
-  ipcMain.handle('fdbv:cancel_query', (_e, { queryId }) => svc.cancelQuery(queryId));
-  ipcMain.handle('fdbv:timestamp_epochs', () => svc.timestampEpochs());
-  ipcMain.handle(
+  handleSafe('fdbv:cancel_query', (_e, { queryId }) => svc.cancelQuery(queryId));
+  handleSafe('fdbv:timestamp_epochs', () => svc.timestampEpochs());
+  handleSafe(
     'fdbv:interpret_timestamp',
     (_e, { value, fieldHint, formatHint, manualEpoch, tzOffsetSecs }) =>
       svc.interpretTimestamp(
@@ -115,44 +101,44 @@ function registerIpcHandlers() {
         tzOffsetSecs
       )
   );
-  ipcMain.handle('fdbv:decode_timestamp_candidates', (_e, { value, tzOffsetSecs }) =>
+  handleSafe('fdbv:decode_timestamp_candidates', (_e, { value, tzOffsetSecs }) =>
     svc.decodeTimestampCandidates(value, tzOffsetSecs)
   );
-  ipcMain.handle('fdbv:decode_timestamp_value', (_e, { value, epoch, tzOffsetSecs }) =>
+  handleSafe('fdbv:decode_timestamp_value', (_e, { value, epoch, tzOffsetSecs }) =>
     svc.decodeTimestampValue(value, epoch, tzOffsetSecs)
   );
-  ipcMain.handle('fdbv:raw_size', (_e, { target }) => svc.rawSize(target));
-  ipcMain.handle('fdbv:raw_read_binary', (_e, { target, offset, len }) =>
+  handleSafe('fdbv:raw_size', (_e, { target }) => svc.rawSize(target));
+  handleSafe('fdbv:raw_read_binary', (_e, { target, offset, len }) =>
     svc.rawReadBinary(target, offset, len)
   );
-  ipcMain.handle('fdbv:list_pages', (_e, { sourceId, startPage, limit }) =>
+  handleSafe('fdbv:list_pages', (_e, { sourceId, startPage, limit }) =>
     svc.listPages(sourceId, startPage, limit)
   );
-  ipcMain.handle('fdbv:read_page', (_e, { sourceId, pageNumber }) =>
+  handleSafe('fdbv:read_page', (_e, { sourceId, pageNumber }) =>
     svc.readPage(sourceId, pageNumber)
   );
-  ipcMain.handle('fdbv:open_sqlcipher', (_e, { path: filePath, zeroCopy, copyDir, params }) =>
+  handleSafe('fdbv:open_sqlcipher', (_e, { path: filePath, zeroCopy, copyDir, params }) =>
     svc.openSqlcipher(filePath, Boolean(zeroCopy), copyDir ?? null, params)
   );
-  ipcMain.handle('fdbv:execute_sql', (_e, { sourceId, sql, limit }) =>
+  handleSafe('fdbv:execute_sql', (_e, { sourceId, sql, limit }) =>
     svc.executeSql(sourceId, sql, limit ?? 1000)
   );
-  ipcMain.handle('fdbv:locate_offset', (_e, { sourceId, offset }) =>
+  handleSafe('fdbv:locate_offset', (_e, { sourceId, offset }) =>
     svc.locateOffset(sourceId, offset)
   );
-  ipcMain.handle('fdbv:locate_row', (_e, { sourceId, datasetId, rowid }) =>
+  handleSafe('fdbv:locate_row', (_e, { sourceId, datasetId, rowid }) =>
     svc.locateRow(sourceId, datasetId, rowid)
   );
-  ipcMain.handle('fdbv:decode_blob', (_e, { target, maxDepth }) =>
+  handleSafe('fdbv:decode_blob', (_e, { target, maxDepth }) =>
     svc.decodeBlob(target, maxDepth ?? 4)
   );
-  ipcMain.handle('fdbv:recover_deleted', (_e, { sourceId, maxPages, maxResults }) =>
+  handleSafe('fdbv:recover_deleted', (_e, { sourceId, maxPages, maxResults }) =>
     svc.recoverDeleted(sourceId, maxPages ?? 512, maxResults ?? 500)
   );
-  ipcMain.handle('fdbv:match_app_profiles', (_e, { sourceId }) =>
+  handleSafe('fdbv:match_app_profiles', (_e, { sourceId }) =>
     svc.matchAppProfiles(sourceId)
   );
-  ipcMain.handle('fdbv:translate_offline', (_e, { req }) => svc.translateOffline(req));
+  handleSafe('fdbv:translate_offline', (_e, { req }) => svc.translateOffline(req));
 
   const resolvePluginsDir = () => {
     const candidates = [
@@ -168,25 +154,27 @@ function registerIpcHandlers() {
     return candidates[1];
   };
 
-  ipcMain.handle('fdbv:list_plugins', () => svc.listPlugins(resolvePluginsDir()));
-  ipcMain.handle('fdbv:call_plugin', (_e, { pluginId, method, params }) =>
+  handleSafe('fdbv:list_plugins', () => svc.listPlugins(resolvePluginsDir()));
+  handleSafe('fdbv:call_plugin', (_e, { pluginId, method, params }) =>
     svc.callPlugin(resolvePluginsDir(), pluginId, method, params ?? {})
   );
-  ipcMain.handle('fdbv:get_session_log', (_e, { sourceId }) =>
+  handleSafe('fdbv:get_session_log', (_e, { sourceId }) =>
     svc.getSessionLog(sourceId ?? null)
   );
-  ipcMain.handle('fdbv:byte_search', (_e, { target, mode }) => svc.byteSearch(target, mode));
-  ipcMain.handle('fdbv:search_hits', (_e, { searchId, page, pageSize }) =>
+  handleSafe('fdbv:byte_search', (_e, { target, mode }) => svc.byteSearch(target, mode));
+  handleSafe('fdbv:start_byte_search', (_e, { target, mode }) => svc.startByteSearch(target, mode));
+  handleSafe('fdbv:search_status', (_e, { searchId }) => svc.searchStatus(searchId));
+  handleSafe('fdbv:search_hits', (_e, { searchId, page, pageSize }) =>
     svc.searchHits(searchId, page, pageSize)
   );
-  ipcMain.handle('fdbv:cancel_search', (_e, { searchId }) => svc.cancelSearch(searchId));
-  ipcMain.handle(
+  handleSafe('fdbv:cancel_search', (_e, { searchId }) => svc.cancelSearch(searchId));
+  handleSafe(
     'fdbv:export_dataset',
     (_e, { sourceId, datasetId, filter, tzOffsetSecs, format, options }) =>
       svc.exportDataset(sourceId, datasetId, filter ?? null, tzOffsetSecs ?? null, format, options)
   );
 
-  ipcMain.handle('fdbv:pick_file', async () => {
+  handleSafe('fdbv:pick_file', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
       title: '选择检材文件（只读打开）',
       properties: ['openFile'],
@@ -197,7 +185,7 @@ function registerIpcHandlers() {
     return result.filePaths[0];
   });
 
-  ipcMain.handle('fdbv:pick_save_path', async (_e, { defaultName }) => {
+  handleSafe('fdbv:pick_save_path', async (_e, { defaultName }) => {
     const result = await dialog.showSaveDialog(mainWindow, {
       title: '选择导出路径',
       defaultPath: defaultName || 'export.csv',
@@ -224,20 +212,20 @@ function createWindow() {
     },
   });
 
-  // Block unexpected navigations and popup windows (F-04).
+  // Block unexpected navigations and popup windows (R-03).
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    if (targetUrl.startsWith('file://') || isAllowedDevUrl(targetUrl)) {
+    if (isTrustedAppUrl(targetUrl, DIST_INDEX_PATH, app.isPackaged)) {
       return;
     }
     event.preventDefault();
   });
 
   const devUrl = process.env.FDBV_DEV_URL;
-  if (isAllowedDevUrl(devUrl)) {
+  if (isAllowedDevUrl(devUrl, app.isPackaged)) {
     mainWindow.loadURL(devUrl);
   } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+    mainWindow.loadFile(DIST_INDEX_PATH);
   }
 
   mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {

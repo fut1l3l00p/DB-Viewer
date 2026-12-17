@@ -137,11 +137,23 @@ fn decode_block_entries(block: &[u8]) -> Result<Vec<KvPair>, ServiceError> {
     Ok(out)
 }
 
+const MAX_LEVELDB_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Parse a LevelDB SSTable file (`.ldb` / `.sst`) into entries.
 pub fn parse_sstable_file(path: &Path) -> Result<Vec<LevelDbEntry>, ServiceError> {
     let mut file = File::open(path)
         .map_err(|e| ServiceError::Io(format!("failed to open leveldb file: {e}")))?;
-    let mut data = Vec::new();
+    let len = file
+        .metadata()
+        .map_err(|e| ServiceError::Io(format!("failed to stat leveldb file: {e}")))?
+        .len();
+    if len > MAX_LEVELDB_FILE_BYTES {
+        return Err(ServiceError::InvalidArgument(format!(
+            "LevelDB SSTable 文件大小 ({len} B) 超过 {} MiB 解析上限，请使用 Hex 视图查看",
+            MAX_LEVELDB_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    let mut data = Vec::with_capacity(len as usize);
     file.read_to_end(&mut data)
         .map_err(|e| ServiceError::Io(format!("failed to read leveldb file: {e}")))?;
     parse_sstable_bytes(&data)

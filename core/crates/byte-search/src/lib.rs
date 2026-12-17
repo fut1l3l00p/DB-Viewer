@@ -35,6 +35,7 @@ impl Default for SearchOptions {
 const DEFAULT_REGEX_MAX_LEN: usize = 4096;
 const HARD_REGEX_MAX_LEN: usize = 16_384;
 const PREVIEW_CONTEXT: usize = 16;
+const MAX_TOTAL_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EncKind {
@@ -488,6 +489,8 @@ fn search_compiled<R: Read + Seek>(
     let mut buffer = vec![0u8; options.chunk_size];
     let mut read_pos = 0u64;
 
+    let mut total_preview_bytes = 0usize;
+
     while read_pos < total_size {
         if is_cancelled(cancel) {
             return Err(ServiceError::Cancelled("byte search cancelled".to_string()));
@@ -517,15 +520,17 @@ fn search_compiled<R: Read + Seek>(
             if !seen.insert(key) {
                 continue;
             }
-            if hits.len() >= options.max_hits {
+            if hits.len() >= options.max_hits || total_preview_bytes >= MAX_TOTAL_PREVIEW_BYTES {
                 return Ok(hits);
             }
             let local_start = (offset - window_start) as usize;
+            let preview = preview_hex(&window, local_start, len);
+            total_preview_bytes = total_preview_bytes.saturating_add(preview.len());
             hits.push(ByteSearchHit {
                 offset,
                 len,
                 encoding,
-                preview_hex: preview_hex(&window, local_start, len),
+                preview_hex: preview,
                 region: None,
             });
         }

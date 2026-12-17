@@ -50,10 +50,11 @@ jobs:
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
 
-      - name: Build desktop renderer
+      - name: Run Electron security unit tests & build renderer
         working-directory: desktop
         run: |
           npm ci
+          node --test electron/security.test.cjs
           npm run build:renderer
 
   build-windows:
@@ -77,11 +78,18 @@ jobs:
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
 
-      - name: Build fdbv CLI (release)
-        run: cargo build --release -p forensic-db-cli
+      - name: Install Perl & NASM for Windows SQLCipher build
+        shell: pwsh
+        run: |
+          choco install -y strawberryperl nasm --no-progress
+          echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build napi-rs native addon (release)
-        run: cargo build --release --manifest-path core/crates/napi-bridge/Cargo.toml
+      - name: Build fdbv CLI (release, with sqlcipher)
+        run: cargo build --release -p forensic-db-cli --features forensic-db-core/sqlcipher
+
+      - name: Build napi-rs native addon (release, with sqlcipher)
+        run: cargo build --release --manifest-path core/crates/napi-bridge/Cargo.toml --features sqlcipher
 
       - name: Stage native addon and package Windows portable app
         shell: pwsh

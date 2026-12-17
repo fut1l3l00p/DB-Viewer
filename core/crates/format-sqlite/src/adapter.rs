@@ -32,6 +32,9 @@ pub struct SqliteSource {
     path: PathBuf,
     view_mode: ViewMode,
     connection: Mutex<Connection>,
+    /// Dedicated read-only hardened connection for background `COUNT(*)` queries
+    /// so slow counts never block foreground page fetches on `connection`.
+    count_connection: Option<Mutex<Connection>>,
 }
 
 impl SqliteSource {
@@ -44,11 +47,13 @@ impl SqliteSource {
     ) -> Result<Self, ServiceError> {
         let path = path.into();
         let connection = open_hardened(&path, view_mode.clone())?;
+        let count_connection = open_hardened(&path, view_mode.clone()).ok().map(Mutex::new);
         Ok(Self {
             source_id,
             path,
             view_mode,
             connection: Mutex::new(connection),
+            count_connection,
         })
     }
 
@@ -131,6 +136,7 @@ impl SqliteSource {
             path,
             view_mode,
             connection: Mutex::new(connection),
+            count_connection: None,
         })
     }
 
@@ -603,7 +609,8 @@ impl SqliteSource {
         }
     }
 
-    /// Return an exact row count for a dataset.
+    /// Return an exact row count for a dataset using the dedicated read-only
+    /// count connection (when available) so background counts never block paging.
     pub fn count_rows(
         &self,
         dataset: &DatasetId,
@@ -611,7 +618,12 @@ impl SqliteSource {
         compiled_where: Option<&CompiledWhere>,
     ) -> Result<CountResult, ServiceError> {
         check_cancelled(&cancel_flag)?;
-        let connection = self.lock_connection()?;
+        let connection = match &self.count_connection {
+            Some(c) => c
+                .lock()
+                .map_err(|_| ServiceError::Internal("sqlite count connection poisoned".to_string()))?,
+            None => self.lock_connection()?,
+        };
         install_progress_handler(&connection, &cancel_flag);
         let meta = load_meta(&connection, dataset)?;
         let mut sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&meta.name));

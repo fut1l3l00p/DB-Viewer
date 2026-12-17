@@ -215,9 +215,24 @@ fn truncate_utf8_preview(bytes: &[u8]) -> Option<String> {
 
 /// Multi-layer automatic BLOB decode chain (e.g., Apple NoteStore `gzip -> protobuf`).
 ///
-/// Enforces decompression byte/ratio budgets and total node budgets to defend against
-/// gzip/zlib bombs and deeply nested payloads.
+/// Enforces input size, decompression byte/ratio budgets, and total node budgets
+/// across all layers (including nested Base64 and Protobuf) to defend against bombs.
 pub fn decode_blob_chain(data: &[u8], max_depth: usize) -> Vec<DecodeNode> {
+    if data.len() > MAX_DECOMPRESSED_BYTES {
+        return vec![DecodeNode {
+            kind: "truncated".to_string(),
+            label: format!(
+                "输入体积 ({} B) 超过解码上限 ({} MiB)，已跳过自动解码",
+                data.len(),
+                MAX_DECOMPRESSED_BYTES / (1024 * 1024)
+            ),
+            offset: 0,
+            len: data.len() as u64,
+            preview: Some("input exceeds decode budget".to_string()),
+            value: None,
+            children: Vec::new(),
+        }];
+    }
     let mut budget = MAX_DECODE_NODES;
     decode_blob_chain_budgeted(data, max_depth, &mut budget)
 }
@@ -303,7 +318,7 @@ fn decode_blob_chain_budgeted(
                 offset: 0,
                 len: data.len() as u64,
                 preview: Some(trimmed.chars().take(120).collect()),
-                value: Some(trimmed.to_string()),
+                value: Some(trimmed.chars().take(MAX_DECODE_TEXT_CHARS).collect()),
                 children: Vec::new(),
             });
             return out;
@@ -315,8 +330,9 @@ fn decode_blob_chain_budgeted(
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
         {
             if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
-                if !decoded.is_empty() {
-                    let children = decode_blob_chain(&decoded, max_depth - 1);
+                if !decoded.is_empty() && decoded.len() <= MAX_DECOMPRESSED_BYTES {
+                    let children =
+                        decode_blob_chain_budgeted(&decoded, max_depth - 1, node_budget);
                     out.push(DecodeNode {
                         kind: "base64".to_string(),
                         label: format!("Base64 解码 ({} B → {} B)", data.len(), decoded.len()),
@@ -325,7 +341,7 @@ fn decode_blob_chain_budgeted(
                         preview: std::str::from_utf8(&decoded)
                             .ok()
                             .map(|s| s.chars().take(80).collect()),
-                        value: std::str::from_utf8(&decoded).ok().map(|s| s.to_string()),
+                        value: truncate_utf8_preview(&decoded),
                         children,
                     });
                     return out;
@@ -334,14 +350,21 @@ fn decode_blob_chain_budgeted(
         }
     }
 
-    // 5. Protobuf wire format
-    if let Some(pb_nodes) = decode_protobuf_wire(data, max_depth) {
+    // 5. Protobuf wire format (bounded by shared node_budget)
+    if let Some(mut pb_nodes) = decode_protobuf_wire(data, max_depth) {
+        let cap = (*node_budget).max(1);
+        let truncated = pb_nodes.len() > cap;
+        if truncated {
+            pb_nodes.truncate(cap);
+        }
+        *node_budget = node_budget.saturating_sub(pb_nodes.len());
+        let suffix = if truncated { " [节点数已截断]" } else { "" };
         out.push(DecodeNode {
             kind: "protobuf".to_string(),
-            label: format!("Protobuf 消息 ({} 个字段)", pb_nodes.len()),
+            label: format!("Protobuf 消息 ({} 个字段){suffix}", pb_nodes.len()),
             offset: 0,
             len: data.len() as u64,
-            preview: Some(format!("{} fields", pb_nodes.len())),
+            preview: Some(format!("{} fields{suffix}", pb_nodes.len())),
             value: None,
             children: pb_nodes,
         });
@@ -357,7 +380,7 @@ fn decode_blob_chain_budgeted(
                 offset: 0,
                 len: data.len() as u64,
                 preview: Some(text.chars().take(120).collect()),
-                value: Some(text.to_string()),
+                value: Some(text.chars().take(MAX_DECODE_TEXT_CHARS).collect()),
                 children: Vec::new(),
             });
         }

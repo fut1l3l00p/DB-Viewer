@@ -21,6 +21,7 @@ forensic-db-plugin-host = { path = "../plugin-host" }
 forensic-db-byte-search = { path = "../byte-search" }
 forensic-db-export = { path = "../export" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

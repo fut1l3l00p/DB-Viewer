@@ -12,7 +12,7 @@ pub mod recovery;
 pub use adapter::SqliteSource;
 pub use hardening::{build_immutable_uri, is_sqlite_header, open_hardened};
 pub use page::{SqliteHeaderInfo, SqlitePageReader, WalFrameSummary};
-pub use recovery::{recover_deleted_fragments, RecoveredFragment};
+pub use recovery::{recover_deleted_fragments, recover_deleted_report, RecoveredFragment, RecoveryReport};
 
 /// True when this binary was compiled with the `sqlcipher` feature enabled.
 pub const SQLCIPHER_ENABLED: bool = cfg!(feature = "sqlcipher");

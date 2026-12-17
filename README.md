@@ -6,7 +6,7 @@
 
 ---
 
-## 当前状态（v0.3.1 — 安全加固、证据生命周期、并发响应与发布闭环）
+## 当前状态（v0.3.2 — 复审安全加固、真异步搜索、流式导出与 SQLCipher 闭环）
 
 - **分层只读与异步 SHA-256 导出门禁**：默认只读句柄 / `memmap2` 流式读取，SQLite「主库 + WAL」视图使用受控工作副本保护原件零写入；后台异步计算 SHA-256 并在校验完成前门禁导出；关键操作记录至 `sessions.jsonl`。
 - **3 阶段格式探测管线（不依赖扩展名）**：魔数匹配 → 头部校验 → 启发式与高熵加密检测（疑似 SQLCipher / 加密 MMKV / 加密 Realm 明确提示），附带中文格式元信息。
@@ -71,6 +71,11 @@ npm.cmd run pack:dir
 ```
 
 打包产物位于 `desktop/release/win-unpacked/ForensicDB Viewer.exe`，可直接双击运行。
+
+- **已知边界说明**：
+  - 删除恢复（`recover_deleted_report`）扫描主库 B-Tree 未分配间隙、freeblock、freelist trunk/leaf 以及**已被后续帧覆盖的历史 WAL 旧帧**（live 最新 WAL 帧不会被误标为删除），输出页数/帧数与截断元数据。
+  - 完整桌面翻译 UI、侧车缓存与 OpenAI/Strata 兼容 provider 规划在后续版本；当前仅提供加固的本地 `argos-translate` CLI 后端（stdin 传参 + 超时 kill）。
+  - Windows 本地源码编译启用 `sqlcipher` feature 需先安装 Perl 与 NASM（GitHub Actions Release 流水线已自动配置）。
 
 ---
 

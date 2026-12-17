@@ -15,6 +15,7 @@ import { InspectorPanel, type InspectorSelection } from './components/InspectorP
 import { PageExplorerModal } from './components/PageExplorerModal';
 import { PluginModal } from './components/PluginModal';
 import { SessionLogModal } from './components/SessionLogModal';
+import { SqlCipherModal } from './components/SqlCipherModal';
 import { SqlConsoleModal } from './components/SqlConsoleModal';
 import { StatusBar } from './components/StatusBar';
 import { TableView, type CellSelection } from './components/TableView';
@@ -144,6 +145,7 @@ export default function App() {
   const [byteSearchOpen, setByteSearchOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [sqlConsoleOpen, setSqlConsoleOpen] = useState(false);
+  const [sqlCipherOpen, setSqlCipherOpen] = useState(false);
   const [pageExplorerOpen, setPageExplorerOpen] = useState(false);
   const [pageExplorerInitialOffset, setPageExplorerInitialOffset] = useState<number | null>(null);
   const [pluginOpen, setPluginOpen] = useState(false);
@@ -1067,6 +1069,15 @@ export default function App() {
           >
             {t('top.open')}
           </button>
+          <button
+            type="button"
+            className="btn-soft"
+            onClick={() => setSqlCipherOpen(true)}
+            disabled={busy}
+            title="打开 SQLCipher 加密 SQLite 数据库"
+          >
+            解密 SQLite
+          </button>
         </form>
         <label className="checkbox-label">
           <input
@@ -1496,6 +1507,20 @@ export default function App() {
           sourceId={activeSource.id}
           onClose={() => setByteSearchOpen(false)}
           onJumpToHex={handleJumpToHex}
+        />
+      ) : null}
+
+      {sqlCipherOpen ? (
+        <SqlCipherModal
+          initialPath={pathInput || activeSource?.path || ''}
+          supportsSqlcipher={activeSource ? activeSource.capabilities.supports_sqlcipher : true}
+          onOpened={(info) => {
+            setSqlCipherOpen(false);
+            setSources((prev) => [...prev.filter((s) => s.id !== info.id), info]);
+            setActiveSourceId(info.id);
+            setPathInput(info.path);
+          }}
+          onClose={() => setSqlCipherOpen(false)}
         />
       ) : null}
 

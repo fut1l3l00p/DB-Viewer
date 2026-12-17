@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{SecondsFormat, Utc};
 use forensic_db_byte_search::{search_bytes, search_reader, SearchOptions};
 use forensic_db_evidence::{AuditChainReport, EvidenceManager};
-use forensic_db_export::{export_rows, ExportProvenance};
+use forensic_db_export::{export_rows_streaming, ExportProvenance};
 use forensic_db_filter::ast::Expr;
 use forensic_db_filter::{compile_sqlite_where, eval_row, CompiledWhere, DEFAULT_TZ_OFFSET_SECS};
 use forensic_db_format_detect::detect_file;
@@ -30,8 +30,8 @@ use forensic_db_format_mmkv::{
 use forensic_db_format_plist::{flatten_plist_rows, parse_plist_file};
 use forensic_db_format_protobuf::decode_blob_chain;
 use forensic_db_format_sqlite::{
-    recover_deleted_fragments, sqlcipher_presets, RecoveredFragment, SqlCipherPreset,
-    SqlitePageReader, SqliteSource,
+    recover_deleted_fragments, recover_deleted_report, sqlcipher_presets, RecoveredFragment,
+    RecoveryReport, SqlCipherPreset, SqlitePageReader, SqliteSource,
 };
 use forensic_db_plugin_host::{
     builtin_profiles, discover_plugins, match_profiles, translate_offline, AppProfile,
@@ -108,6 +108,7 @@ fn mutex_lock<'a, T>(lock: &'a Mutex<T>, label: &str) -> Result<MutexGuard<'a, T
         .map_err(|_| ServiceError::Internal(format!("{label} lock poisoned")))
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     Sqlite(SqliteSource),
     Plist { tree: TreeNode, rows: Vec<RowData> },
@@ -197,10 +198,27 @@ impl QueryStore {
     }
 }
 
+/// Live status of an asynchronous byte search task.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SearchStatus {
+    pub search_id: String,
+    pub state: String, // "running" | "completed" | "cancelled" | "failed"
+    pub hit_count: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+struct SearchProgress {
+    state: String,
+    hits: Vec<ByteSearchHit>,
+    truncated: bool,
+    error: Option<String>,
+}
+
 struct SearchSession {
     source_id: SourceId,
     cancel: Arc<AtomicBool>,
-    hits: Vec<ByteSearchHit>,
+    progress: Arc<Mutex<SearchProgress>>,
 }
 
 struct SearchStore {
@@ -324,6 +342,23 @@ impl CoreService {
         Ok(located)
     }
 
+    /// Scan SQLite unallocated gaps, freeblocks, freelist, and superseded WAL frames,
+    /// returning a structured [`RecoveryReport`] with coverage and truncation stats.
+    pub fn recover_deleted_report(
+        &self,
+        source_id: &SourceId,
+        max_pages: u32,
+        max_results: usize,
+    ) -> Result<RecoveryReport, ServiceError> {
+        let source = self.get_source(source_id)?;
+        if source.format != "sqlite" {
+            return Err(ServiceError::Unsupported(
+                "deleted-record recovery is currently supported for SQLite sources".to_string(),
+            ));
+        }
+        recover_deleted_report(&source.open_path, max_pages, max_results).map_err(ServiceError::Io)
+    }
+
     /// Scan SQLite unallocated gaps, freeblocks, and freelist pages for deleted text fragments.
     pub fn recover_deleted(
         &self,
@@ -357,6 +392,134 @@ impl CoreService {
         translate_offline(req).map_err(ServiceError::Io)
     }
 
+    /// Start an asynchronous byte search in a background worker thread and return
+    /// its [`SearchId`] immediately so the UI can poll progress and cancel mid-scan.
+    pub fn start_byte_search(
+        &self,
+        target: &RawTarget,
+        mode: ByteSearchMode,
+    ) -> Result<SearchId, ServiceError> {
+        let source_id = self.target_source_id(target)?;
+        let search_id = generate_search_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new(SearchProgress {
+            state: "running".to_string(),
+            hits: Vec::new(),
+            truncated: false,
+            error: None,
+        }));
+
+        // Prepare owned input handle/bytes before spawning background worker.
+        enum PreparedTarget {
+            File(PathBuf),
+            Empty,
+            Bytes(Vec<u8>),
+        }
+        let prepared = match target {
+            RawTarget::SourceMain(id) => {
+                let source = self.get_source(id)?;
+                PreparedTarget::File(source.open_path.clone())
+            }
+            RawTarget::SourceWal(id) => {
+                let source = self.get_source(id)?;
+                if source.wal_path.exists() {
+                    PreparedTarget::File(source.wal_path.clone())
+                } else {
+                    PreparedTarget::Empty
+                }
+            }
+            RawTarget::Blob(blob_id) => PreparedTarget::Bytes(self.read_blob_bytes(blob_id)?),
+        };
+
+        {
+            let mut store = mutex_lock(&self.searches, "searches")?;
+            store.insert(
+                search_id.clone(),
+                SearchSession {
+                    source_id: source_id.clone(),
+                    cancel: cancel.clone(),
+                    progress: progress.clone(),
+                },
+            );
+        }
+
+        let logger = self.evidence.logger().clone();
+        let worker_sid = search_id.clone();
+        let worker_source = source_id.clone();
+        let target_lbl = target_label(target).to_string();
+        let mode_lbl = byte_search_mode_label(&mode).to_string();
+
+        std::thread::Builder::new()
+            .name("fdbv-byte-search".to_string())
+            .spawn(move || {
+                let options = SearchOptions::default();
+                let res = match prepared {
+                    PreparedTarget::File(path) => match File::open(&path) {
+                        Ok(mut file) => match file.metadata() {
+                            Ok(meta) => search_reader(
+                                &mut file,
+                                meta.len(),
+                                &mode,
+                                &options,
+                                Some(cancel.as_ref()),
+                            ),
+                            Err(e) => Err(ServiceError::Io(e.to_string())),
+                        },
+                        Err(e) => Err(ServiceError::Io(e.to_string())),
+                    },
+                    PreparedTarget::Empty => Ok(Vec::new()),
+                    PreparedTarget::Bytes(bytes) => {
+                        search_bytes(&bytes, &mode, &options, Some(cancel.as_ref()))
+                    }
+                };
+
+                if let Ok(mut guard) = progress.lock() {
+                    match res {
+                        Ok(hits) => {
+                            let hit_count = hits.len();
+                            let truncated = hit_count >= options.max_hits;
+                            guard.hits = hits;
+                            guard.truncated = truncated;
+                            guard.state = "completed".to_string();
+                            let mut meta = BTreeMap::new();
+                            meta.insert("search_id".to_string(), worker_sid.to_string());
+                            meta.insert("target".to_string(), target_lbl);
+                            meta.insert("mode".to_string(), mode_lbl);
+                            meta.insert("hits".to_string(), hit_count.to_string());
+                            let _ = logger.log(Some(worker_source), "byte_search", meta);
+                        }
+                        Err(ServiceError::Cancelled(_)) => {
+                            guard.state = "cancelled".to_string();
+                        }
+                        Err(err) => {
+                            guard.state = "failed".to_string();
+                            guard.error = Some(err.to_string());
+                        }
+                    }
+                }
+            })
+            .map_err(|e| ServiceError::Internal(format!("failed to spawn search worker: {e}")))?;
+
+        Ok(search_id)
+    }
+
+    /// Query the live progress/state of an asynchronous byte search task.
+    pub fn search_status(&self, search_id: &SearchId) -> Result<SearchStatus, ServiceError> {
+        let store = mutex_lock(&self.searches, "searches")?;
+        let session = store
+            .entries
+            .get(search_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("search not found: {search_id}")))?;
+        let guard = mutex_lock(&session.progress, "search_progress")?;
+        Ok(SearchStatus {
+            search_id: search_id.to_string(),
+            state: guard.state.clone(),
+            hit_count: guard.hits.len(),
+            truncated: guard.truncated,
+            error: guard.error.clone(),
+        })
+    }
+
     /// Close a source and return its single final `VerifyReport` (avoiding double full-file hashing).
     pub fn close_with_report(&self, source_id: &SourceId) -> Result<VerifyReport, ServiceError> {
         let removed = {
@@ -370,7 +533,7 @@ impl CoreService {
         }
         drop(removed);
 
-        let report = self.evidence.close_evidence(source_id)?;
+        let close_result = self.evidence.close_evidence(source_id);
         {
             let mut store = mutex_lock(&self.queries, "queries")?;
             store.remove_source(source_id);
@@ -383,7 +546,7 @@ impl CoreService {
             let mut registry = mutex_lock(&self.blobs, "blobs")?;
             registry.retain(|_, registered| registered != source_id);
         }
-        Ok(report)
+        close_result
     }
 
     /// Verify the SHA-256 hash chain of `sessions.jsonl`.
@@ -1233,21 +1396,15 @@ impl Service for CoreService {
                         Some(query.cancel.clone()),
                         Some(compiled_where),
                     )?,
-                    None => {
-                        let rows = collect_sqlite_rows(
-                            sqlite,
-                            &query.dataset_id,
-                            &query.sort,
-                            Some(query.cancel.clone()),
-                        )?;
-                        fetch_filtered_in_memory(
-                            &rows,
-                            filter,
-                            cursor.as_deref(),
-                            limit,
-                            &query.sort,
-                        )?
-                    }
+                    None => stream_filter_sqlite_page(
+                        sqlite,
+                        &query.dataset_id,
+                        filter,
+                        cursor.as_deref(),
+                        limit,
+                        &query.sort,
+                        Some(query.cancel.clone()),
+                    )?,
                 },
                 None => sqlite.fetch_page(
                     &query.dataset_id,
@@ -1368,21 +1525,12 @@ impl Service for CoreService {
                         Some(query.cancel.clone()),
                         Some(compiled_where),
                     ),
-                    None => {
-                        let rows = collect_sqlite_rows(
-                            sqlite,
-                            &query.dataset_id,
-                            &[],
-                            Some(query.cancel.clone()),
-                        )?;
-                        let (matched, _) = filter_rows(
-                            &rows,
-                            &filter.schema,
-                            &filter.expr,
-                            filter.tz_offset_secs,
-                        );
-                        Ok(exact_count(matched.len()))
-                    }
+                    None => stream_count_sqlite_rows(
+                        sqlite,
+                        &query.dataset_id,
+                        filter,
+                        Some(query.cancel.clone()),
+                    ),
                 },
                 None => sqlite.count_rows(
                     &query.dataset_id,
@@ -1502,6 +1650,12 @@ impl Service for CoreService {
         let source_id = self.target_source_id(target)?;
         let search_id = generate_search_id();
         let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new(SearchProgress {
+            state: "running".to_string(),
+            hits: Vec::new(),
+            truncated: false,
+            error: None,
+        }));
         {
             let mut store = mutex_lock(&self.searches, "searches")?;
             store.insert(
@@ -1509,7 +1663,7 @@ impl Service for CoreService {
                 SearchSession {
                     source_id: source_id.clone(),
                     cancel: cancel.clone(),
-                    hits: Vec::new(),
+                    progress: progress.clone(),
                 },
             );
         }
@@ -1591,10 +1745,10 @@ impl Service for CoreService {
         };
         let hit_count = hits.len();
         {
-            let mut store = mutex_lock(&self.searches, "searches")?;
-            if let Some(session) = store.entries.get_mut(&search_id) {
-                session.hits = hits;
-            }
+            let mut guard = mutex_lock(&progress, "search_progress")?;
+            guard.truncated = hit_count >= options.max_hits;
+            guard.hits = hits;
+            guard.state = "completed".to_string();
         }
         let mut meta = BTreeMap::new();
         meta.insert("search_id".to_string(), search_id.to_string());
@@ -1621,23 +1775,29 @@ impl Service for CoreService {
                 "page_size must be greater than zero".to_string(),
             ));
         }
-        let mut store = mutex_lock(&self.searches, "searches")?;
-        let session = store
-            .entries
-            .get(search_id)
-            .ok_or_else(|| ServiceError::NotFound(format!("search not found: {search_id}")))?;
-        let total = session.hits.len();
+        let progress = {
+            let mut store = mutex_lock(&self.searches, "searches")?;
+            let progress = store
+                .entries
+                .get(search_id)
+                .ok_or_else(|| ServiceError::NotFound(format!("search not found: {search_id}")))?
+                .progress
+                .clone();
+            if let Some(position) = store.order.iter().position(|id| id == search_id) {
+                if let Some(found) = store.order.remove(position) {
+                    store.order.push_back(found);
+                }
+            }
+            progress
+        };
+        let guard = mutex_lock(&progress, "search_progress")?;
+        let total = guard.hits.len();
         let start_u64 = u64::from(page) * u64::from(page_size);
         let start = usize::try_from(start_u64).unwrap_or(usize::MAX).min(total);
         let end = start.saturating_add(page_size as usize).min(total);
-        let rows = session.hits[start..end].to_vec();
+        let rows = guard.hits[start..end].to_vec();
         let has_more = end < total;
         let next_cursor = has_more.then(|| (page + 1).to_string());
-        if let Some(position) = store.order.iter().position(|id| id == search_id) {
-            if let Some(found) = store.order.remove(position) {
-                store.order.push_back(found);
-            }
-        }
         Ok(PageResult {
             rows,
             next_cursor,
@@ -1684,38 +1844,23 @@ impl Service for CoreService {
         }
 
         let schema = self.schema(&query.source_id, &query.dataset_id)?;
-        let mut rows = Vec::new();
-        let mut cursor: Option<String> = None;
-        let max_rows = options
-            .limit
-            .map(|l| usize::try_from(l).unwrap_or(MAX_EXPORT_ROWS).min(MAX_EXPORT_ROWS))
-            .unwrap_or(MAX_EXPORT_ROWS);
-        loop {
-            let page = self.fetch(query_id, cursor, STREAMING_SCAN_PAGE_SIZE as u32)?;
-            rows.extend(page.rows);
-            if rows.len() > MAX_EXPORT_ROWS {
-                return Err(ServiceError::InvalidArgument(format!(
-                    "export exceeds the maximum of {MAX_EXPORT_ROWS} rows"
-                )));
-            }
-            if rows.len() >= max_rows || !page.has_more {
-                break;
-            }
-            match page.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
         let view_mode = read_lock(&source.view_mode, "view_mode")?.clone();
         let tz_offset_secs = query
             .filter
             .as_ref()
             .map(|filter| filter.tz_offset_secs)
             .unwrap_or(DEFAULT_TZ_OFFSET_SECS);
-        let exported_count = options
+        let max_rows = options
             .limit
-            .map(|limit| rows.len().min(usize::try_from(limit).unwrap_or(usize::MAX)))
-            .unwrap_or(rows.len()) as u64;
+            .map(|l| usize::try_from(l).unwrap_or(MAX_EXPORT_ROWS).min(MAX_EXPORT_ROWS))
+            .unwrap_or(MAX_EXPORT_ROWS);
+        let initial_row_count = if matches!(format, ExportFormat::JsonLines) {
+            self.count(query_id)
+                .map(|c| c.exact.unwrap_or(c.estimate).min(max_rows as u64))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let provenance = ExportProvenance {
             original_path: source.original_path.display().to_string(),
             sha256,
@@ -1726,13 +1871,45 @@ impl Service for CoreService {
             tz_offset_secs,
             exported_at_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
-            row_count: exported_count,
+            row_count: initial_row_count,
         };
-        let result = export_rows(
+        let mut cursor: Option<String> = None;
+        let mut done = false;
+        let mut fetched_total = 0usize;
+        let page_iter = std::iter::from_fn(|| {
+            if done {
+                return None;
+            }
+            match self.fetch(query_id, cursor.clone(), STREAMING_SCAN_PAGE_SIZE as u32) {
+                Ok(page) => {
+                    fetched_total = fetched_total.saturating_add(page.rows.len());
+                    if fetched_total > MAX_EXPORT_ROWS {
+                        done = true;
+                        return Some(Err(ServiceError::InvalidArgument(format!(
+                            "export exceeds the maximum of {MAX_EXPORT_ROWS} rows"
+                        ))));
+                    }
+                    if !page.has_more || fetched_total >= max_rows {
+                        done = true;
+                    } else {
+                        match page.next_cursor {
+                            Some(next) => cursor = Some(next),
+                            None => done = true,
+                        }
+                    }
+                    Some(Ok(page.rows))
+                }
+                Err(err) => {
+                    done = true;
+                    Some(Err(err))
+                }
+            }
+        });
+        let result = export_rows_streaming(
             Path::new(&output_path),
             format,
             &schema,
-            &rows,
+            page_iter,
             &options,
             &provenance,
             |blob_id| self.read_blob_bytes(blob_id),
@@ -1936,10 +2113,18 @@ impl Service for CoreService {
         target: &RawTarget,
         max_depth: u32,
     ) -> Result<Vec<DecodeNode>, ServiceError> {
+        const MAX_DECODE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+        let total_size = self.raw_size(target)?;
+        if total_size > MAX_DECODE_INPUT_BYTES {
+            return Err(ServiceError::InvalidArgument(format!(
+                "BLOB 体积 ({total_size} B) 超过自动解码上限 ({} MiB)，请使用 Hex 视图查看",
+                MAX_DECODE_INPUT_BYTES / (1024 * 1024)
+            )));
+        }
         let bytes = match target {
             RawTarget::Blob(blob_id) => self.read_blob_bytes(blob_id)?,
             RawTarget::SourceMain(_) | RawTarget::SourceWal(_) => {
-                let sz = self.raw_size(target)?.min(4 * 1024 * 1024) as usize;
+                let sz = total_size.min(4 * 1024 * 1024) as usize;
                 self.raw_read(target, 0, sz)?
             }
         };
@@ -1987,6 +2172,9 @@ fn normalize_path_for_compare(path: &Path) -> PathBuf {
 }
 
 fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    if a.exists() && b.exists() && same_file::is_same_file(a, b).unwrap_or(false) {
+        return true;
+    }
     let na = normalize_path_for_compare(a);
     let nb = normalize_path_for_compare(b);
     #[cfg(windows)]
@@ -2139,14 +2327,30 @@ fn fetch_in_memory_rows(
     })
 }
 
-fn collect_sqlite_rows(
+/// Stream-evaluate a non-pushdown filter over SQLite pages without materializing
+/// the full table in memory: skips `offset` matching rows and stops once `limit + 1`
+/// matches are collected (bounded by `MAX_NON_PUSHDOWN_SCAN_ROWS`).
+fn stream_filter_sqlite_page(
     sqlite: &SqliteSource,
     dataset: &DatasetId,
+    filter: &QueryFilter,
+    cursor: Option<&str>,
+    limit: usize,
     sort: &[forensic_db_service::SortSpec],
     cancel: Option<Arc<AtomicBool>>,
-) -> Result<Vec<RowData>, ServiceError> {
-    let mut rows = Vec::new();
-    let mut cursor: Option<String> = None;
+) -> Result<PageResult<RowData>, ServiceError> {
+    let start_match_offset = match cursor {
+        Some(raw) => raw.parse::<usize>().map_err(|_| {
+            ServiceError::InvalidArgument(format!("invalid streaming cursor: {raw}"))
+        })?,
+        None => 0,
+    };
+    let mut matched_seen = 0usize;
+    let mut scanned_total = 0usize;
+    let mut type_mismatch_count = 0u64;
+    let mut collected: Vec<RowData> = Vec::with_capacity(limit.min(512) + 1);
+    let mut page_cursor: Option<String> = None;
+
     loop {
         if cancel
             .as_ref()
@@ -2156,27 +2360,103 @@ fn collect_sqlite_rows(
         }
         let page = sqlite.fetch_page(
             dataset,
-            cursor.as_deref(),
+            page_cursor.as_deref(),
             STREAMING_SCAN_PAGE_SIZE,
             sort,
             cancel.clone(),
             None,
         )?;
-        rows.extend(page.rows);
-        if rows.len() > MAX_NON_PUSHDOWN_SCAN_ROWS {
-            return Err(ServiceError::InvalidArgument(format!(
-                "非下推过滤扫描超过上限 ({MAX_NON_PUSHDOWN_SCAN_ROWS} 行)，请使用可下推字段条件或只读 SQL 控制台"
-            )));
+        for row in page.rows {
+            scanned_total += 1;
+            if scanned_total > MAX_NON_PUSHDOWN_SCAN_ROWS {
+                return Err(ServiceError::InvalidArgument(format!(
+                    "非下推过滤扫描超过上限 ({MAX_NON_PUSHDOWN_SCAN_ROWS} 行)，请使用可下推字段条件或只读 SQL 控制台"
+                )));
+            }
+            let outcome = eval_row(&filter.expr, &row, &filter.schema, filter.tz_offset_secs);
+            type_mismatch_count = type_mismatch_count.saturating_add(outcome.type_mismatches);
+            if outcome.matched {
+                if matched_seen >= start_match_offset {
+                    collected.push(row);
+                    if collected.len() > limit {
+                        break;
+                    }
+                }
+                matched_seen += 1;
+            }
+        }
+        if collected.len() > limit || !page.has_more {
+            break;
+        }
+        match page.next_cursor {
+            Some(next) => page_cursor = Some(next),
+            None => break,
+        }
+    }
+
+    let has_more = collected.len() > limit;
+    if has_more {
+        collected.truncate(limit);
+    }
+    let next_cursor = if has_more {
+        Some((start_match_offset + collected.len()).to_string())
+    } else {
+        None
+    };
+    Ok(PageResult {
+        rows: collected,
+        next_cursor,
+        has_more,
+        total_estimate: None,
+        type_mismatch_count,
+    })
+}
+
+/// Stream-count matching rows for a non-pushdown SQLite filter in O(1) row memory.
+fn stream_count_sqlite_rows(
+    sqlite: &SqliteSource,
+    dataset: &DatasetId,
+    filter: &QueryFilter,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<CountResult, ServiceError> {
+    let mut matched = 0usize;
+    let mut scanned_total = 0usize;
+    let mut page_cursor: Option<String> = None;
+    loop {
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+        {
+            return Err(ServiceError::Cancelled("query cancelled".to_string()));
+        }
+        let page = sqlite.fetch_page(
+            dataset,
+            page_cursor.as_deref(),
+            STREAMING_SCAN_PAGE_SIZE,
+            &[],
+            cancel.clone(),
+            None,
+        )?;
+        for row in &page.rows {
+            scanned_total += 1;
+            if scanned_total > MAX_NON_PUSHDOWN_SCAN_ROWS {
+                return Err(ServiceError::InvalidArgument(format!(
+                    "非下推过滤计数超过上限 ({MAX_NON_PUSHDOWN_SCAN_ROWS} 行)"
+                )));
+            }
+            if eval_row(&filter.expr, row, &filter.schema, filter.tz_offset_secs).matched {
+                matched += 1;
+            }
         }
         if !page.has_more {
             break;
         }
         match page.next_cursor {
-            Some(next) => cursor = Some(next),
+            Some(next) => page_cursor = Some(next),
             None => break,
         }
     }
-    Ok(rows)
+    Ok(exact_count(matched))
 }
 
 fn filter_rows(
@@ -2622,11 +2902,73 @@ mod tests {
         };
         let err2 = service.export(&qid, forensic_db_service::ExportFormat::JsonLines, opts_wal);
         assert!(err2.is_err(), "exporting onto -wal companion must be rejected");
+
+        // R-07: Hardlink pointing to original DB must also be rejected.
+        let hardlink_path = work.path().join("guard_hardlink.sqlite");
+        if std::fs::hard_link(&db_path, &hardlink_path).is_ok() {
+            let opts_hl = forensic_db_service::ExportOptions {
+                output_path: Some(hardlink_path.to_string_lossy().into_owned()),
+                include_metadata_header: false,
+                include_decoded_timestamps: false,
+                timezone: "UTC+08:00".to_string(),
+                blob_mode: forensic_db_service::BlobExportMode::Skip,
+                limit: None,
+            };
+            let err3 = service.export(&qid, forensic_db_service::ExportFormat::Csv, opts_hl);
+            assert!(err3.is_err(), "exporting onto hardlink of original DB must be rejected");
+        }
+
         assert_eq!(
             std::fs::read(&db_path).expect("re-read original"),
             orig_bytes,
             "original evidence bytes must be completely unchanged"
         );
+        let _ = service.close(&info.id);
+    }
+
+    #[test]
+    fn r01_async_byte_search_returns_id_immediately_and_reports_status() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let bin_path = work.path().join("blob.bin");
+        let mut payload = vec![0xAAu8; 64 * 1024];
+        payload[1024..1034].copy_from_slice(b"FINDME_123");
+        std::fs::write(&bin_path, &payload).expect("write bin");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &bin_path.to_string_lossy(),
+                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+
+        let sid = service
+            .start_byte_search(
+                &forensic_db_service::RawTarget::SourceMain(info.id.clone()),
+                forensic_db_service::ByteSearchMode::Text {
+                    pattern: "FINDME_123".to_string(),
+                    encodings: vec!["utf-8".to_string()],
+                    ascii_case_insensitive: false,
+                },
+            )
+            .expect("start_byte_search");
+
+        let mut final_status = None;
+        for _ in 0..100 {
+            let st = service.search_status(&sid).expect("search_status");
+            if st.state != "running" {
+                final_status = Some(st);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let st = final_status.expect("search should complete");
+        assert_eq!(st.state, "completed");
+        assert_eq!(st.hit_count, 1);
+        let page = service.search_hits(&sid, 0, 10).expect("search_hits");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].offset, 1024);
         let _ = service.close(&info.id);
     }
 }

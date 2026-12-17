@@ -88,6 +88,10 @@ jobs:
         working-directory: desktop
         run: npm ci
 
+      - name: Run Electron security unit tests
+        working-directory: desktop
+        run: node --test electron/security.test.cjs
+
       - name: Type-check and build renderer
         working-directory: desktop
         run: npm run build:renderer

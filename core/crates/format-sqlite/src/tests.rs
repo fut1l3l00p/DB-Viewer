@@ -571,3 +571,79 @@ fn cancelled_flag_interrupts_fetch_and_count() {
         1
     );
 }
+
+#[cfg(feature = "sqlcipher")]
+#[test]
+fn sqlcipher_open_decrypts_read_only_and_rejects_wrong_key() {
+    use forensic_db_service::SqlCipherParams;
+
+    let temp = tempdir().expect("tempdir");
+    let db_path = temp.path().join("encrypted_v4.db");
+    {
+        let writer = Connection::open(&db_path).expect("create sqlcipher db");
+        writer
+            .execute_batch(
+                "PRAGMA key = 'super-secret-passphrase';
+                 PRAGMA cipher_compatibility = 4;
+                 CREATE TABLE vault (id INTEGER PRIMARY KEY, secret TEXT);
+                 INSERT INTO vault (secret) VALUES ('TOP_SECRET_RECORD_42');",
+            )
+            .expect("setup sqlcipher");
+    }
+    let orig_bytes = std::fs::read(&db_path).expect("read original encrypted bytes");
+    assert!(
+        !orig_bytes.starts_with(b"SQLite format 3\0"),
+        "encrypted SQLCipher file must not start with plaintext SQLite header"
+    );
+
+    // Wrong key must fail cleanly.
+    let wrong_params = SqlCipherParams {
+        key: "wrong-key".to_string(),
+        key_is_raw_hex: false,
+        cipher_compatibility: Some(4),
+        cipher_page_size: Some(4096),
+        kdf_iter: Some(256_000),
+    };
+    let wrong_err = SqliteSource::open_sqlcipher(
+        SourceId::new("sc-wrong"),
+        &db_path,
+        ViewMode::MainWithWal,
+        &wrong_params,
+    );
+    assert!(wrong_err.is_err(), "wrong SQLCipher key must fail");
+
+    // Correct key opens read-only, queries data, and blocks writes via authorizer.
+    let ok_params = SqlCipherParams {
+        key: "super-secret-passphrase".to_string(),
+        key_is_raw_hex: false,
+        cipher_compatibility: Some(4),
+        cipher_page_size: Some(4096),
+        kdf_iter: Some(256_000),
+    };
+    let source = SqliteSource::open_sqlcipher(
+        SourceId::new("sc-ok"),
+        &db_path,
+        ViewMode::MainWithWal,
+        &ok_params,
+    )
+    .expect("open sqlcipher with valid key");
+    let res = source
+        .execute_readonly_sql("SELECT secret FROM vault", 10)
+        .expect("query decrypted table");
+    assert_eq!(res.rows.len(), 1);
+    assert!(matches!(
+        &res.rows[0].values[0],
+        CellValue::Text(t) if t == "TOP_SECRET_RECORD_42"
+    ));
+
+    // Write statement must be denied by read-only authorizer installed after decryption.
+    let write_err = source.execute_readonly_sql("DELETE FROM vault", 10);
+    assert!(write_err.is_err(), "write must be denied on decrypted SQLCipher source");
+
+    drop(source);
+    assert_eq!(
+        std::fs::read(&db_path).expect("re-read original"),
+        orig_bytes,
+        "original SQLCipher file bytes must remain untouched"
+    );
+}

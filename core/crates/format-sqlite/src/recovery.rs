@@ -4,11 +4,14 @@
 //! - Leaf Table B-Tree (`0x0d`) unallocated gaps between cell pointers and cell content
 //! - Intra-page freeblock chains
 //! - Database freelist trunk and leaf pages
-//! - Companion `-wal` frames (if present)
+//! - Companion `-wal` **superseded historical frames** only (frames whose `page_number`
+//!   was later overwritten by a newer WAL frame — live latest WAL frames are never
+//!   misclassified as deleted)
 //!
-//! Extracts printable UTF-8 (including CJK) and ASCII runs.
+//! Extracts printable UTF-8 (including CJK) and ASCII runs, and returns explicit
+//! coverage and truncation metadata via [`RecoveryReport`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -20,7 +23,7 @@ use ts_rs::TS;
 
 use crate::page::SqlitePageReader;
 
-/// A carved fragment from SQLite unallocated space, freeblocks, freelist, or WAL.
+/// A carved fragment from SQLite unallocated space, freeblocks, freelist, or superseded WAL frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RecoveredFragment {
     pub page_number: u32,
@@ -30,6 +33,20 @@ pub struct RecoveredFragment {
     pub region_kind: String,
     pub text_preview: String,
     pub raw_hex: String,
+}
+
+/// Structured deleted-record recovery result with explicit coverage and truncation stats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RecoveryReport {
+    pub pages_scanned: u32,
+    pub total_pages: u64,
+    pub freelist_trunks_scanned: u32,
+    pub freelist_leaves_scanned: u32,
+    pub wal_frames_total: u32,
+    pub wal_old_frames_scanned: u32,
+    pub truncated_pages: bool,
+    pub truncated_results: bool,
+    pub fragments: Vec<RecoveredFragment>,
 }
 
 fn to_hex_preview(bytes: &[u8], max_bytes: usize) -> String {
@@ -153,92 +170,121 @@ fn collect_freelist_pages(
     (trunks, leaves)
 }
 
-fn scan_companion_wal(
+/// Scan only superseded (overwritten) WAL frames in `<db_path>-wal`.
+///
+/// The latest frame for each `page_no` represents the live committed page image
+/// and is intentionally skipped so live WAL rows are never misclassified as deleted.
+fn scan_superseded_wal_frames(
     db_path: &Path,
     max_frames: usize,
     max_results: usize,
     results: &mut Vec<RecoveredFragment>,
-) {
-    if results.len() >= max_results {
-        return;
-    }
+) -> (u32, u32) {
     let mut wal_os = db_path.as_os_str().to_os_string();
     wal_os.push("-wal");
     let wal_path = Path::new(&wal_os);
     if !wal_path.is_file() {
-        return;
+        return (0, 0);
     }
     let Ok(mut file) = File::open(wal_path) else {
-        return;
+        return (0, 0);
     };
     let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return;
+        return (0, 0);
     };
     if len < 32 {
-        return;
+        return (0, 0);
     }
     let mut hdr = [0u8; 32];
     if file.read_exact(&mut hdr).is_err() {
-        return;
+        return (0, 0);
     }
     let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     if magic != 0x377f_0682 && magic != 0x377f_0683 {
-        return;
+        return (0, 0);
     }
     let page_size = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
     if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
-        return;
+        return (0, 0);
     }
     let frame_stride = 24usize + page_size;
-    let mut frame_buf = vec![0u8; frame_stride];
-    let mut offset = 32u64;
-    let mut scanned = 0usize;
 
-    while offset + (frame_stride as u64) <= len
-        && scanned < max_frames
-        && results.len() < max_results
-    {
-        if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut frame_buf).is_err() {
+    // Pass 1: index frame headers to find the latest frame index per page_no.
+    let mut frames: Vec<(usize, u32, u64)> = Vec::new();
+    let mut latest_idx_by_page: HashMap<u32, usize> = HashMap::new();
+    let mut frame_hdr = [0u8; 24];
+    let mut offset = 32u64;
+    let mut idx = 0usize;
+    while offset + (frame_stride as u64) <= len && idx < max_frames {
+        if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut frame_hdr).is_err() {
             break;
         }
-        let page_no = u32::from_be_bytes([frame_buf[0], frame_buf[1], frame_buf[2], frame_buf[3]]);
-        let payload = &frame_buf[24..];
+        let page_no = u32::from_be_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]]);
+        if page_no > 0 {
+            frames.push((idx, page_no, offset));
+            latest_idx_by_page.insert(page_no, idx);
+        }
+        offset += frame_stride as u64;
+        idx += 1;
+    }
+
+    // Pass 2: carve ONLY frames whose page_no has a strictly newer frame in the WAL.
+    let mut payload = vec![0u8; page_size];
+    let mut old_scanned = 0u32;
+    for (frame_idx, page_no, frame_offset) in &frames {
+        if results.len() >= max_results {
+            break;
+        }
+        if latest_idx_by_page.get(page_no) == Some(frame_idx) {
+            continue; // Latest live frame for this page — do NOT classify as deleted.
+        }
+        if file.seek(SeekFrom::Start(*frame_offset + 24)).is_err()
+            || file.read_exact(&mut payload).is_err()
+        {
+            break;
+        }
+        old_scanned += 1;
         carve_printable_runs(
-            payload,
-            offset + 24,
-            page_no,
+            &payload,
+            *frame_offset + 24,
+            *page_no,
             DeletedStatus::WalOldFrame,
-            "WalFrame",
+            "WalOldFrame",
             results,
             max_results,
         );
-        offset += frame_stride as u64;
-        scanned += 1;
     }
+    (frames.len() as u32, old_scanned)
 }
 
-/// Scan up to `max_pages` pages of a SQLite database (plus companion `-wal` frames)
-/// read-only for deleted / unallocated UTF-8 and ASCII fragments.
-pub fn recover_deleted_fragments(
+/// Scan up to `max_pages` pages of a SQLite database (plus superseded `-wal` frames)
+/// and return a structured [`RecoveryReport`] with coverage and truncation metadata.
+pub fn recover_deleted_report(
     path: &Path,
     max_pages: u32,
     max_results: usize,
-) -> Result<Vec<RecoveredFragment>, String> {
+) -> Result<RecoveryReport, String> {
     let reader = SqlitePageReader::open(path)?;
     let header = reader.header().clone();
     let page_budget = max_pages.max(1);
-    let total_pages = (header.page_count.min(u64::from(page_budget))) as u32;
+    let total_pages = header.page_count;
+    let scan_limit = (total_pages.min(u64::from(page_budget))) as u32;
+    let truncated_pages = total_pages > u64::from(page_budget);
     let (freelist_trunks, freelist_leaves) =
         collect_freelist_pages(&reader, header.freelist_trunk_page, page_budget);
     let mut results = Vec::new();
+    let mut pages_scanned = 0u32;
+    let mut freelist_trunks_scanned = 0u32;
+    let mut freelist_leaves_scanned = 0u32;
 
-    for page_no in 1..=total_pages {
+    for page_no in 1..=scan_limit {
         if results.len() >= max_results {
             break;
         }
         let Ok(page) = reader.read_page(page_no) else {
             continue;
         };
+        pages_scanned += 1;
         let raw = &page.raw_bytes;
         let page_base = page.summary.offset;
         let hdr_off = if page_no == 1 { 100usize } else { 0usize };
@@ -248,6 +294,7 @@ pub fn recover_deleted_fragments(
 
         // 1. Freelist trunk / leaf pages
         if freelist_trunks.contains(&page_no) {
+            freelist_trunks_scanned += 1;
             carve_printable_runs(
                 raw,
                 page_base,
@@ -260,6 +307,7 @@ pub fn recover_deleted_fragments(
             continue;
         }
         if freelist_leaves.contains(&page_no) {
+            freelist_leaves_scanned += 1;
             carve_printable_runs(
                 raw,
                 page_base,
@@ -329,10 +377,31 @@ pub fn recover_deleted_fragments(
         }
     }
 
-    // 3. Companion `-wal` frames
-    scan_companion_wal(path, page_budget as usize, max_results, &mut results);
+    // 3. Superseded companion `-wal` frames only (never live latest WAL frames)
+    let (wal_frames_total, wal_old_frames_scanned) =
+        scan_superseded_wal_frames(path, page_budget as usize, max_results, &mut results);
 
-    Ok(results)
+    let truncated_results = results.len() >= max_results;
+    Ok(RecoveryReport {
+        pages_scanned,
+        total_pages,
+        freelist_trunks_scanned,
+        freelist_leaves_scanned,
+        wal_frames_total,
+        wal_old_frames_scanned,
+        truncated_pages,
+        truncated_results,
+        fragments: results,
+    })
+}
+
+/// Backward-compatible wrapper returning only the carved fragments list.
+pub fn recover_deleted_fragments(
+    path: &Path,
+    max_pages: u32,
+    max_results: usize,
+) -> Result<Vec<RecoveredFragment>, String> {
+    recover_deleted_report(path, max_pages, max_results).map(|report| report.fragments)
 }
 
 #[cfg(test)]
@@ -356,23 +425,28 @@ mod tests {
             )
             .unwrap();
         }
-        let recovered = recover_deleted_fragments(tmp.path(), 64, 100).unwrap();
+        let report = recover_deleted_report(tmp.path(), 64, 100).unwrap();
+        assert!(report.pages_scanned >= 1);
         assert!(
-            recovered
+            report
+                .fragments
                 .iter()
                 .any(|f| f.text_preview.contains("DELETED_FORENSIC_MARKER_987654")),
-            "expected ASCII deleted marker, got: {recovered:?}"
+            "expected ASCII deleted marker, got: {:?}",
+            report.fragments
         );
         assert!(
-            recovered
+            report
+                .fragments
                 .iter()
                 .any(|f| f.text_preview.contains("已删除中文取证标记测试")),
-            "expected UTF-8 CJK deleted marker, got: {recovered:?}"
+            "expected UTF-8 CJK deleted marker, got: {:?}",
+            report.fragments
         );
     }
 
     #[test]
-    fn recovers_fragments_from_companion_wal_frames() {
+    fn live_wal_rows_are_not_misclassified_and_superseded_wal_frames_are_recovered() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("wal_rec.sqlite");
         let conn = Connection::open(&db_path).unwrap();
@@ -380,15 +454,38 @@ mod tests {
             "PRAGMA journal_mode = WAL;
              PRAGMA wal_autocheckpoint = 0;
              CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT);
-             INSERT INTO logs (msg) VALUES ('WAL_FRAME_ONLY_MARKER_7788');",
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO logs (id, msg) VALUES (1, 'LIVE_ONLY_WAL_ROW_1111');",
         )
         .unwrap();
-        let recovered = recover_deleted_fragments(&db_path, 64, 100).unwrap();
+
+        // While only a single live WAL frame exists for page 2, it must NOT be reported as deleted.
+        let report_live = recover_deleted_report(&db_path, 64, 100).unwrap();
         assert!(
-            recovered
+            !report_live
+                .fragments
                 .iter()
-                .any(|f| f.region_kind == "WalFrame" && f.text_preview.contains("WAL_FRAME_ONLY_MARKER_7788")),
-            "expected WAL frame fragment, got: {recovered:?}"
+                .any(|f| f.text_preview.contains("LIVE_ONLY_WAL_ROW_1111")),
+            "live WAL row must not be reported as deleted/WalOldFrame: {:?}",
+            report_live.fragments
+        );
+
+        // Now overwrite that row in a second WAL transaction so the first WAL frame is superseded.
+        conn.execute(
+            "UPDATE logs SET msg = 'UPDATED_LIVE_ROW_2222' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+
+        let report_overwritten = recover_deleted_report(&db_path, 64, 100).unwrap();
+        assert!(report_overwritten.wal_old_frames_scanned >= 1);
+        assert!(
+            report_overwritten.fragments.iter().any(|f| {
+                f.status == DeletedStatus::WalOldFrame
+                    && f.text_preview.contains("LIVE_ONLY_WAL_ROW_1111")
+            }),
+            "superseded WAL frame should be recovered as WalOldFrame: {:?}",
+            report_overwritten.fragments
         );
         drop(conn);
     }

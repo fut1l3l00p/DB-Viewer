@@ -37,6 +37,8 @@ const ALLOWED_CHANNELS = new Set([
   'call_plugin',
   'get_session_log',
   'byte_search',
+  'start_byte_search',
+  'search_status',
   'search_hits',
   'cancel_search',
   'export_dataset',

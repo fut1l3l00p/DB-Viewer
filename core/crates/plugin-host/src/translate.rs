@@ -1,14 +1,14 @@
 //! Optional offline translation adapter (Argos Translate local CLI via stdin).
 //!
-//! Passes input text strictly over stdin (never as CLI arguments) to prevent
-//! option injection (`-`-prefixed text) and OS command-line length limits,
-//! and enforces a wall-clock timeout and byte size cap.
+//! Note: Full desktop translation UI, caching, and OpenAI/Strata-compatible
+//! provider integration are scheduled for a future version. This module provides
+//! the hardened local CLI backend with strict language-code validation, stdin
+//! input delivery (no CLI option injection), byte caps, and timeout kill.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -48,6 +48,91 @@ fn validate_lang_code(code: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn run_command_stdin_with_timeout(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn '{program}': {e}"))?;
+
+    let mut stdin_handle = None;
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = stdin_bytes.to_vec();
+        stdin_handle = Some(thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        }));
+    }
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdin_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "{program} 翻译超时（>{}ms），已终止子进程",
+                        timeout.as_millis()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait '{program}' failed: {e}"));
+            }
+        }
+    };
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Execute offline translation via local `argos-translate` CLI if installed.
 pub fn translate_offline(req: &TranslateRequest) -> Result<TranslateResponse, String> {
     if req.text.trim().is_empty() {
@@ -67,40 +152,21 @@ pub fn translate_offline(req: &TranslateRequest) -> Result<TranslateResponse, St
 
     match req.provider {
         TranslateProvider::ArgosLocalCli => {
-            let mut child = Command::new("argos-translate")
-                .args(["--from-lang", &req.from_lang, "--to-lang", &req.to_lang])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| {
+            let output = run_command_stdin_with_timeout(
+                "argos-translate",
+                &["--from-lang", &req.from_lang, "--to-lang", &req.to_lang],
+                req.text.as_bytes(),
+                TRANSLATE_TIMEOUT,
+            )
+            .map_err(|e| {
+                if e.contains("failed to spawn") {
                     format!(
                         "本地离线翻译工具 argos-translate 未安装或不可用（请先安装 argostranslate 并下载离线语言包）: {e}"
                     )
-                })?;
-
-            if let Some(mut stdin) = child.stdin.take() {
-                let text = req.text.clone();
-                thread::spawn(move || {
-                    let _ = stdin.write_all(text.as_bytes());
-                });
-            }
-
-            let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
-                let _ = tx.send(child.wait_with_output());
-            });
-
-            let output = match rx.recv_timeout(TRANSLATE_TIMEOUT) {
-                Ok(Ok(out)) => out,
-                Ok(Err(e)) => return Err(format!("argos-translate 执行异常: {e}")),
-                Err(_) => {
-                    return Err(format!(
-                        "argos-translate 翻译超时（>{}s）",
-                        TRANSLATE_TIMEOUT.as_secs()
-                    ))
+                } else {
+                    e
                 }
-            };
+            })?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(format!("argos-translate 执行失败: {stderr}"));
@@ -139,5 +205,23 @@ mod tests {
         };
         let err = translate_offline(&req).unwrap_err();
         assert!(err.contains("超过单次上限"), "got: {err}");
+    }
+
+    #[test]
+    fn timeout_kills_child_process_and_returns_error() {
+        let err = run_command_stdin_with_timeout(
+            "python",
+            &["-c", "import time; time.sleep(30)"],
+            b"hello",
+            Duration::from_millis(200),
+        );
+        if let Err(msg) = err {
+            if msg.contains("failed to spawn") {
+                return; // python not on PATH
+            }
+            assert!(msg.contains("超时"), "expected timeout error, got: {msg}");
+        } else {
+            panic!("expected timeout error for sleeping child process");
+        }
     }
 }

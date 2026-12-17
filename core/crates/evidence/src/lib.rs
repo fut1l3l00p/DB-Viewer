@@ -209,12 +209,47 @@ impl EvidenceManager {
                 .join("ForensicDBViewer")
         });
         let logger = SessionLogger::new(&root);
-        Self {
+        let manager = Self {
             sidecar_root: root,
             logger,
             active: Mutex::new(HashMap::new()),
             copy_warn_threshold_bytes: DEFAULT_COPY_WARN_THRESHOLD_BYTES,
+        };
+        manager.cleanup_orphan_working_copies();
+        manager
+    }
+
+    /// Reclaim stale `<sidecar_root>/sources/<id>/copy` directories left behind
+    /// by previous crashed sessions, strictly inside the default sidecar root.
+    pub fn cleanup_orphan_working_copies(&self) -> usize {
+        let sources_dir = self.sidecar_root.join("sources");
+        let Ok(entries) = fs::read_dir(&sources_dir) else {
+            return 0;
+        };
+        let active_ids: std::collections::HashSet<String> = self
+            .active
+            .lock()
+            .map(|guard| guard.keys().map(|id| id.as_str().to_string()).collect())
+            .unwrap_or_default();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if active_ids.contains(name) {
+                continue;
+            }
+            let copy_subdir = path.join("copy");
+            if copy_subdir.is_dir() && fs::remove_dir_all(&copy_subdir).is_ok() {
+                let _ = fs::remove_dir(&path);
+                removed += 1;
+            }
         }
+        removed
     }
 
     pub fn sidecar_root(&self) -> &Path {
@@ -275,6 +310,10 @@ impl EvidenceManager {
                         working_copy_dir.display()
                     ))
                 })?;
+                let mut copy_guard = WorkingCopyCleanupGuard::new(
+                    working_copy_dir.clone(),
+                    original_path.to_path_buf(),
+                );
 
                 let copy_path = working_copy_dir.join(&file_name);
                 copy_file(original_path, &copy_path)?;
@@ -360,6 +399,8 @@ impl EvidenceManager {
                         "failed to spawn hash worker: {error}"
                     )));
                 }
+
+                copy_guard.disarm();
 
                 Ok(PreparedEvidence {
                     source_id,
@@ -648,6 +689,42 @@ impl EvidenceManager {
         let report = verify_result?;
         close_log?;
         Ok(report)
+    }
+}
+
+struct WorkingCopyCleanupGuard {
+    dir: Option<PathBuf>,
+    original: PathBuf,
+}
+
+impl WorkingCopyCleanupGuard {
+    fn new(dir: PathBuf, original: PathBuf) -> Self {
+        Self {
+            dir: Some(dir),
+            original,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for WorkingCopyCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(copy_dir) = self.dir.take() {
+            let is_original = copy_dir == self.original
+                || self
+                    .original
+                    .parent()
+                    .is_some_and(|parent| parent == copy_dir);
+            if !is_original && copy_dir.exists() {
+                let _ = fs::remove_dir_all(&copy_dir);
+                if let Some(parent) = copy_dir.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+        }
     }
 }
 

@@ -562,6 +562,30 @@ impl NativeViewerService {
     }
 
     #[napi]
+    pub async fn start_byte_search(&self, target: Value, mode: Value) -> NapiResult<String> {
+        let core = self.inner.clone();
+        let target: RawTarget = from_value(target)?;
+        let mode: ByteSearchMode = from_value(mode)?;
+        run_blocking(move || {
+            let id = core.start_byte_search(&target, mode).map_err(map_err)?;
+            Ok(id.0)
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn search_status(&self, search_id: String) -> NapiResult<Value> {
+        let core = self.inner.clone();
+        run_blocking(move || {
+            let st = core
+                .search_status(&SearchId::new(search_id))
+                .map_err(map_err)?;
+            to_value(st)
+        })
+        .await
+    }
+
+    #[napi]
     pub async fn search_hits(
         &self,
         search_id: String,

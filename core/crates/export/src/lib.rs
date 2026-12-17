@@ -228,96 +228,166 @@ pub fn export_rows<F>(
 where
     F: Fn(&BlobRefId) -> Result<Vec<u8>, ServiceError>,
 {
+    let single_page = std::iter::once(Ok(rows.to_vec()));
+    export_rows_streaming(
+        output_path,
+        format,
+        schema,
+        single_page,
+        options,
+        provenance,
+        read_blob,
+    )
+}
+
+/// Stream-export paged rows directly to a temporary file and atomically replace `output_path`
+/// without materializing the entire dataset or output buffer in memory.
+pub fn export_rows_streaming<I, F>(
+    output_path: &Path,
+    format: ExportFormat,
+    schema: &DatasetSchema,
+    pages: I,
+    options: &ExportOptions,
+    provenance: &ExportProvenance,
+    read_blob: F,
+) -> Result<ExportResult, ServiceError>
+where
+    I: IntoIterator<Item = Result<Vec<RowData>, ServiceError>>,
+    F: Fn(&BlobRefId) -> Result<Vec<u8>, ServiceError>,
+{
+    use std::io::{BufWriter, Write as _};
+
     let row_limit = options
         .limit
-        .map(|limit| rows.len().min(usize::try_from(limit).unwrap_or(usize::MAX)))
-        .unwrap_or(rows.len());
-    let exported_rows = &rows[..row_limit];
+        .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+        .unwrap_or(usize::MAX);
+    let tmp_path = temp_export_path(output_path);
+    let mut row_count: u64 = 0;
+    let mut bytes_written: u64 = 0;
 
-    let (bytes, meta_path): (Vec<u8>, Option<(PathBuf, Vec<u8>)>) = match format {
-        ExportFormat::Csv => {
-            let mut csv = String::from('\u{FEFF}');
-            let mut header: Vec<String> = Vec::new();
-            for field in &schema.fields {
-                header.push(csv_escape(&field.name));
-                if is_timestamp_field(field) && options.include_decoded_timestamps {
-                    header.push(csv_escape(&format!("{}_decoded", field.name)));
-                }
-            }
-            csv.push_str(&header.join(","));
-            csv.push('\n');
+    let write_result = (|| -> Result<(), ServiceError> {
+        let file = fs::File::create(&tmp_path).map_err(|err| {
+            ServiceError::Io(format!(
+                "failed to create temporary export file {}: {err}",
+                tmp_path.display()
+            ))
+        })?;
+        let mut writer = BufWriter::new(file);
 
-            for row in exported_rows {
-                let mut cells: Vec<String> = Vec::new();
-                for (idx, field) in schema.fields.iter().enumerate() {
-                    let value = row.values.get(idx);
-                    let raw = render_csv_raw(value, &options.blob_mode, &read_blob)?;
-                    cells.push(csv_escape(&raw));
+        match format {
+            ExportFormat::Csv => {
+                let bom = "\u{FEFF}";
+                writer.write_all(bom.as_bytes())?;
+                bytes_written += bom.len() as u64;
+
+                let mut header: Vec<String> = Vec::new();
+                for field in &schema.fields {
+                    header.push(csv_escape(&field.name));
                     if is_timestamp_field(field) && options.include_decoded_timestamps {
-                        let decoded = decode_timestamp(value, field, provenance.tz_offset_secs)
-                            .unwrap_or_default();
-                        cells.push(csv_escape(&decoded));
+                        header.push(csv_escape(&format!("{}_decoded", field.name)));
                     }
                 }
-                csv.push_str(&cells.join(","));
-                csv.push('\n');
-            }
+                let header_line = format!("{}\n", header.join(","));
+                writer.write_all(header_line.as_bytes())?;
+                bytes_written += header_line.len() as u64;
 
-            let mut meta_os = output_path.as_os_str().to_os_string();
-            meta_os.push(".meta.json");
-            let meta_path = PathBuf::from(meta_os);
-            let mut meta_bytes = serde_json::to_vec_pretty(provenance)?;
-            meta_bytes.push(b'\n');
-            (csv.into_bytes(), Some((meta_path, meta_bytes)))
-        }
-        ExportFormat::JsonLines => {
-            let mut out = String::new();
-            let meta = serde_json::json!({ "_meta": provenance });
-            out.push_str(&serde_json::to_string(&meta)?);
-            out.push('\n');
-
-            for row in exported_rows {
-                let mut object = Map::new();
-                for (idx, field) in schema.fields.iter().enumerate() {
-                    let value = row.values.get(idx);
-                    let raw = render_json_raw(value, &options.blob_mode, &read_blob)?;
-                    object.insert(field.name.clone(), raw);
-                    if is_timestamp_field(field) && options.include_decoded_timestamps {
-                        let decoded = decode_timestamp(value, field, provenance.tz_offset_secs);
-                        let decoded_value = match decoded {
-                            Some(text) => Value::String(text),
-                            None => Value::Null,
-                        };
-                        object.insert(format!("{}_decoded", field.name), decoded_value);
+                'outer_csv: for page_res in pages {
+                    let page_rows = page_res?;
+                    for row in page_rows {
+                        if (row_count as usize) >= row_limit {
+                            break 'outer_csv;
+                        }
+                        let mut cells = Vec::with_capacity(header.len());
+                        for (idx, field) in schema.fields.iter().enumerate() {
+                            let value = row.values.get(idx);
+                            let raw = render_csv_raw(value, &options.blob_mode, &read_blob)?;
+                            cells.push(csv_escape(&raw));
+                            if is_timestamp_field(field) && options.include_decoded_timestamps {
+                                let decoded =
+                                    decode_timestamp(value, field, provenance.tz_offset_secs)
+                                        .unwrap_or_default();
+                                cells.push(csv_escape(&decoded));
+                            }
+                        }
+                        let line = format!("{}\n", cells.join(","));
+                        writer.write_all(line.as_bytes())?;
+                        bytes_written += line.len() as u64;
+                        row_count += 1;
                     }
                 }
-                out.push_str(&serde_json::to_string(&Value::Object(object))?);
-                out.push('\n');
             }
-            (out.into_bytes(), None)
-        }
-    };
+            ExportFormat::JsonLines => {
+                let meta = serde_json::json!({ "_meta": provenance });
+                let meta_line = format!("{}\n", serde_json::to_string(&meta)?);
+                writer.write_all(meta_line.as_bytes())?;
+                bytes_written += meta_line.len() as u64;
 
-    atomic_write_bytes(output_path, &bytes)?;
-    let meta_out = if let Some((meta_path, meta_bytes)) = meta_path {
+                'outer_jsonl: for page_res in pages {
+                    let page_rows = page_res?;
+                    for row in page_rows {
+                        if (row_count as usize) >= row_limit {
+                            break 'outer_jsonl;
+                        }
+                        let mut object = Map::new();
+                        for (idx, field) in schema.fields.iter().enumerate() {
+                            let value = row.values.get(idx);
+                            let raw = render_json_raw(value, &options.blob_mode, &read_blob)?;
+                            object.insert(field.name.clone(), raw);
+                            if is_timestamp_field(field) && options.include_decoded_timestamps {
+                                let decoded =
+                                    decode_timestamp(value, field, provenance.tz_offset_secs);
+                                let decoded_value = match decoded {
+                                    Some(text) => Value::String(text),
+                                    None => Value::Null,
+                                };
+                                object.insert(format!("{}_decoded", field.name), decoded_value);
+                            }
+                        }
+                        let line = format!("{}\n", serde_json::to_string(&Value::Object(object))?);
+                        writer.write_all(line.as_bytes())?;
+                        bytes_written += line.len() as u64;
+                        row_count += 1;
+                    }
+                }
+            }
+        }
+        writer.flush()?;
+        let _ = writer.get_ref().sync_all();
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    atomic_replace_file(&tmp_path, output_path)?;
+
+    let meta_out = if matches!(format, ExportFormat::Csv) {
+        let mut meta_os = output_path.as_os_str().to_os_string();
+        meta_os.push(".meta.json");
+        let meta_path = PathBuf::from(meta_os);
+        let mut final_prov = provenance.clone();
+        final_prov.row_count = row_count;
+        let mut meta_bytes = serde_json::to_vec_pretty(&final_prov)?;
+        meta_bytes.push(b'\n');
         atomic_write_bytes(&meta_path, &meta_bytes)?;
         Some(meta_path.to_string_lossy().to_string())
     } else {
         None
     };
-    let bytes_written = bytes.len() as u64;
 
     Ok(ExportResult {
         path: output_path.to_string_lossy().to_string(),
         format,
-        row_count: exported_rows.len() as u64,
+        row_count,
         bytes_written,
         sha256: None,
         meta_path: meta_out,
     })
 }
 
-fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+fn temp_export_path(target: &Path) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
@@ -327,11 +397,14 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = parent.join(format!(
+    parent.join(format!(
         ".{file_name}.fdbv-tmp-{}-{nanos}",
         std::process::id()
-    ));
+    ))
+}
 
+fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+    let tmp_path = temp_export_path(target);
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp_path)?;
         std::io::Write::write_all(&mut f, bytes)?;
@@ -345,24 +418,58 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
             tmp_path.display()
         )));
     }
+    atomic_replace_file(&tmp_path, target)
+}
 
-    if let Err(first_err) = fs::rename(&tmp_path, target) {
-        // On Windows, `rename` fails if destination already exists; retry after removing target.
-        if target.exists() && fs::remove_file(target).is_ok() {
-            if let Err(second_err) = fs::rename(&tmp_path, target) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(ServiceError::Io(format!(
-                    "failed to finalize export file {}: {second_err}",
-                    target.display()
-                )));
-            }
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(ServiceError::Io(format!(
-                "failed to finalize export file {}: {first_err}",
-                target.display()
-            )));
-        }
+#[cfg(windows)]
+fn atomic_replace_file(tmp_path: &Path, target: &Path) -> Result<(), ServiceError> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let src: Vec<u16> = tmp_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both pointers are valid NUL-terminated UTF-16 buffers for the call duration.
+    let ok = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(tmp_path);
+        return Err(ServiceError::Io(format!(
+            "failed to atomically replace export file {}: {err}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(tmp_path: &Path, target: &Path) -> Result<(), ServiceError> {
+    if let Err(err) = fs::rename(tmp_path, target) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(ServiceError::Io(format!(
+            "failed to finalize export file {}: {err}",
+            target.display()
+        )));
     }
     Ok(())
 }

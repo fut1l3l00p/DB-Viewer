@@ -171,6 +171,14 @@ export interface ViewerApi {
   rawReadBinary(target: RawTarget, offset: number, len: number): Promise<Uint8Array>;
   getSessionLog(sourceId: SourceId | null): Promise<SessionEvent[]>;
   byteSearch(target: RawTarget, mode: ByteSearchMode): Promise<string>;
+  startByteSearch(target: RawTarget, mode: ByteSearchMode): Promise<string>;
+  searchStatus(searchId: string): Promise<{
+    search_id: string;
+    state: 'running' | 'completed' | 'cancelled' | 'failed';
+    hit_count: number;
+    truncated: boolean;
+    error: string | null;
+  }>;
   searchHits(searchId: string, page: number, pageSize: number): Promise<PageResult<ByteSearchHit>>;
   cancelSearch(searchId: string): Promise<void>;
   exportDataset(
@@ -286,6 +294,8 @@ const electronApi: ViewerApi = {
   rawReadBinary: invokeRawReadBinary,
   getSessionLog: (sourceId) => call<SessionEvent[]>('get_session_log', { sourceId }),
   byteSearch: (target, mode) => call<string>('byte_search', { target, mode }),
+  startByteSearch: (target, mode) => call<string>('start_byte_search', { target, mode }),
+  searchStatus: (searchId) => call('search_status', { searchId }),
   searchHits: (searchId, page, pageSize) =>
     call<PageResult<ByteSearchHit>>('search_hits', { searchId, page, pageSize }),
   cancelSearch: async (searchId) => {
@@ -2012,6 +2022,17 @@ const demoApi: ViewerApi = {
     demoState.events
       .filter((event) => sourceId === null || event.source_id === sourceId)
       .map((event) => ({ ...event, meta: { ...event.meta } })),
+  startByteSearch: async (target, mode) => demoApi.byteSearch(target, mode),
+  searchStatus: async (searchId) => {
+    const entry = demoState.searches.get(searchId);
+    return {
+      search_id: searchId,
+      state: entry?.cancelled ? 'cancelled' : 'completed',
+      hit_count: entry?.hits.length ?? 0,
+      truncated: false,
+      error: null,
+    };
+  },
   byteSearch: async (target, mode) => {
     const bytes = demoBytesForTarget(target);
     const hits = demoFindHits(bytes, mode);

@@ -122,12 +122,32 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
     setNextPage(null);
     setResultTarget(null);
     try {
-      const searchId = await api.byteSearch(target, buildMode());
+      const searchId = await api.startByteSearch(target, buildMode());
       if (runTokenRef.current !== token) {
         void api.cancelSearch(searchId).catch(() => {});
         return;
       }
       activeSearchIdRef.current = searchId;
+
+      // Poll async background search status until completed/cancelled/failed.
+      while (runTokenRef.current === token) {
+        const st = await api.searchStatus(searchId);
+        if (runTokenRef.current !== token) {
+          void api.cancelSearch(searchId).catch(() => {});
+          return;
+        }
+        if (st.state === 'completed') {
+          break;
+        }
+        if (st.state === 'cancelled') {
+          return;
+        }
+        if (st.state === 'failed') {
+          throw new Error(st.error || '字节搜索失败');
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 100));
+      }
+
       const page = await api.searchHits(searchId, 0, HITS_PAGE_SIZE);
       if (runTokenRef.current !== token) {
         return;

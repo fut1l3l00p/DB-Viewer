@@ -510,15 +510,8 @@ fn run_command(
             max_results,
             ..
         } => {
-            let frags = service.recover_deleted(&info.id, *max_pages, *max_results)?;
-            Ok(Output::Json(serde_json::json!({
-                "source_id": info.id,
-                "max_pages_budget": max_pages,
-                "max_results_budget": max_results,
-                "recovered_count": frags.len(),
-                "truncated": frags.len() >= *max_results,
-                "fragments": frags,
-            })))
+            let report = service.recover_deleted_report(&info.id, *max_pages, *max_results)?;
+            Ok(Output::Json(serde_json::to_value(report)?))
         }
         Command::DecodeBlob { max_depth, .. } => {
             let nodes = service.decode_blob(&RawTarget::SourceMain(info.id.clone()), *max_depth)?;
