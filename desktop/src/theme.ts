@@ -93,6 +93,17 @@ const LAYOUT_STORAGE_KEY = 'fdbv.layout.v1';
 
 let localBgAvailable: boolean | null = null;
 
+function resolveLocalBackgroundUrl(): string {
+  if (typeof window !== 'undefined' && window.location?.href) {
+    try {
+      return new URL('./local-bg.jpg', window.location.href).href;
+    } catch {
+      // Fallback to relative path in non-standard environments.
+    }
+  }
+  return './local-bg.jpg';
+}
+
 function probeLocalBackground(onResolved: (exists: boolean) => void): void {
   if (localBgAvailable !== null) {
     onResolved(localBgAvailable);
@@ -112,7 +123,7 @@ function probeLocalBackground(onResolved: (exists: boolean) => void): void {
     localBgAvailable = false;
     onResolved(false);
   };
-  img.src = './local-bg.jpg';
+  img.src = resolveLocalBackgroundUrl();
 }
 
 function hexToRgbTuple(hex: string): string | null {
@@ -179,7 +190,8 @@ export function applyTheme(theme: ThemeDefinition): void {
   if (backgroundImage === 'auto-local') {
     probeLocalBackground((exists) => {
       if (root.dataset.theme === theme.id) {
-        setBackgroundCss(exists ? './local-bg.jpg' : null);
+        // Resolve against document URL (dist/index.html) instead of stylesheet URL (dist/assets/*.css).
+        setBackgroundCss(exists ? resolveLocalBackgroundUrl() : null);
       }
     });
   } else if (backgroundImage.trim().length > 0) {
