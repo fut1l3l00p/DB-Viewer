@@ -44,7 +44,13 @@ pub fn detect_file(path: &Path) -> io::Result<FormatDetectionResult> {
         .map(|name| path.with_file_name(format!("{name}-wal")).exists())
         .unwrap_or(false);
 
-    Ok(detect_bytes(&head, &tail, len, has_wal_companion, has_crc_companion))
+    Ok(detect_bytes(
+        &head,
+        &tail,
+        len,
+        has_wal_companion,
+        has_crc_companion,
+    ))
 }
 
 /// Pure detection pipeline over sampled head/tail bytes (ideal for unit tests and in-memory BLOBs).
@@ -60,8 +66,8 @@ pub fn detect_bytes(
     // 1. SQLite 3
     if head.len() >= 100 && &head[..16] == SQLITE_MAGIC {
         let page_size_raw = u16::from_be_bytes([head[16], head[17]]);
-        let page_size_valid = page_size_raw == 1
-            || (page_size_raw >= 512 && page_size_raw.is_power_of_two());
+        let page_size_valid =
+            page_size_raw == 1 || (page_size_raw >= 512 && page_size_raw.is_power_of_two());
         let confidence = if page_size_valid {
             Confidence::Certain
         } else {
@@ -100,6 +106,16 @@ pub fn detect_bytes(
         };
     }
 
+    // 3b. Windows Recycle Bin $I metadata (V1 fixed 544 bytes / V2 path-length prefixed)
+    if recycle_bin_version(head, total_len).is_some() {
+        return FormatDetectionResult {
+            format_id: "recycle_bin_i".to_string(),
+            confidence: Confidence::Certain,
+            encryption: None,
+            metadata: metadata_for("recycle_bin_i"),
+        };
+    }
+
     // 4. Realm database ("T-DB" magic at offset 16..20 in 24-byte header)
     if head.len() >= 24 && &head[16..20] == b"T-DB" {
         return FormatDetectionResult {
@@ -113,7 +129,10 @@ pub fn detect_bytes(
     // 5. XML plist / generic XML / JSON
     if let Ok(text) = std::str::from_utf8(head) {
         let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        if trimmed.starts_with("<?xml") || trimmed.starts_with("<!DOCTYPE plist") || trimmed.starts_with("<plist") {
+        if trimmed.starts_with("<?xml")
+            || trimmed.starts_with("<!DOCTYPE plist")
+            || trimmed.starts_with("<plist")
+        {
             if trimmed.contains("<plist") || trimmed.contains("DTD PLIST") {
                 return FormatDetectionResult {
                     format_id: "xml_plist".to_string(),
@@ -218,6 +237,65 @@ pub fn detect_bytes(
         encryption: None,
         metadata: metadata_for("unknown_binary"),
     }
+}
+
+fn recycle_bin_version(head: &[u8], total_len: u64) -> Option<u64> {
+    if head.len() < 8 {
+        return None;
+    }
+    let version = u64::from_le_bytes([
+        head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+    ]);
+    match version {
+        1 => {
+            if head.len() < 24 || total_len != 544 {
+                return None;
+            }
+            if utf16le_path_sane(&head[24..]) {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        2 => {
+            if head.len() < 28 {
+                return None;
+            }
+            let chars = u32::from_le_bytes([head[24], head[25], head[26], head[27]]) as u64;
+            if (1..=32768).contains(&chars)
+                && 28u64.saturating_add(chars.saturating_mul(2)) == total_len
+                && utf16le_path_sane(&head[28..])
+            {
+                Some(2)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn utf16le_path_sane(bytes: &[u8]) -> bool {
+    let usable = bytes.len() & !1;
+    if usable < 2 {
+        return false;
+    }
+    let mut units = Vec::new();
+    let (chunks, _) = bytes[..usable].as_chunks::<2>();
+    for chunk in chunks {
+        let unit = u16::from_le_bytes(*chunk);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    let Ok(decoded) = String::from_utf16(&units) else {
+        return false;
+    };
+    !decoded.is_empty()
+        && decoded
+            .chars()
+            .all(|character| !character.is_control() || character == '\t')
 }
 
 fn looks_like_json(trimmed: &str) -> bool {
@@ -344,6 +422,13 @@ pub fn metadata_for(format_id: &str) -> FormatMetadata {
             forensic_notes: "可读文本或日志流，支持编码查看、行级浏览与字节搜索。".to_string(),
             spec_url: None,
         },
+        "recycle_bin_i" => FormatMetadata {
+            format_id: "recycle_bin_i".to_string(),
+            display_name: "Windows 回收站 $I 元数据".to_string(),
+            platforms: vec!["Windows".into()],
+            forensic_notes: "记录被删除文件的原始路径、原始大小与删除时间（FILETIME），配合同目录 $R 数据文件可定位并还原被删文件。".to_string(),
+            spec_url: None,
+        },
         _ => FormatMetadata {
             format_id: "unknown_binary".to_string(),
             display_name: "未知二进制文件（Hex 视图）".to_string(),
@@ -388,7 +473,9 @@ mod tests {
         let mut data = vec![0u8; 4096];
         let mut state: u64 = 0x1234_5678_9abc_def0;
         for b in &mut data {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             *b = (state >> 56) as u8;
         }
         let res = detect_bytes(&data, &data[4032..], 4096, true, false);
@@ -408,5 +495,59 @@ mod tests {
         let res = detect_bytes(&sst, &sst, 64, false, false);
         assert_eq!(res.format_id, "leveldb");
         assert_eq!(res.confidence, Confidence::Certain);
+    }
+
+    #[test]
+    fn detects_recycle_bin_v1_and_v2() {
+        // V1: fixed 544-byte layout, version 1, path at offset 24 as UTF-16LE.
+        let mut v1 = vec![0u8; 544];
+        v1[..8].copy_from_slice(&1u64.to_le_bytes());
+        v1[8..16].copy_from_slice(&1234u64.to_le_bytes());
+        v1[16..24].copy_from_slice(&133_000_000_000_000_000u64.to_le_bytes());
+        let utf16: Vec<u16> = "C:\\Temp\\note.txt".encode_utf16().collect();
+        for (index, unit) in utf16.iter().enumerate() {
+            let offset = 24 + index * 2;
+            v1[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let res = detect_bytes(&v1, &v1, 544, false, false);
+        assert_eq!(res.format_id, "recycle_bin_i");
+        assert_eq!(res.confidence, Confidence::Certain);
+        assert_eq!(res.metadata.display_name, "Windows 回收站 $I 元数据");
+
+        // V2: version 2 with path char count at offset 24.
+        let path = "C:\\Users\\demo\\secret.txt";
+        let chars = path.encode_utf16().count() as u32;
+        let mut v2 = vec![0u8; 28 + chars as usize * 2];
+        v2[..8].copy_from_slice(&2u64.to_le_bytes());
+        v2[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        v2[16..24].copy_from_slice(&133_000_000_000_000_000u64.to_le_bytes());
+        v2[24..28].copy_from_slice(&chars.to_le_bytes());
+        for (index, unit) in path.encode_utf16().enumerate() {
+            let offset = 28 + index * 2;
+            v2[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let total = v2.len() as u64;
+        let res = detect_bytes(&v2, &v2, total, false, false);
+        assert_eq!(res.format_id, "recycle_bin_i");
+        assert_eq!(res.confidence, Confidence::Certain);
+
+        // Version 1 with a mismatched total length must not be misdetected.
+        let res = detect_bytes(&v1, &v1, 500, false, false);
+        assert_ne!(res.format_id, "recycle_bin_i");
+
+        // Version 2 with matching length but implausible UTF-16LE path bytes
+        // (control characters / invalid surrogates) must not be misdetected.
+        let chars = 8u32;
+        let mut bogus_v2 = vec![0u8; 28 + chars as usize * 2];
+        bogus_v2[..8].copy_from_slice(&2u64.to_le_bytes());
+        bogus_v2[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        bogus_v2[16..24].copy_from_slice(&0u64.to_le_bytes());
+        bogus_v2[24..28].copy_from_slice(&chars.to_le_bytes());
+        for offset in (28..28 + chars as usize * 2).step_by(2) {
+            bogus_v2[offset..offset + 2].copy_from_slice(&0x0001u16.to_le_bytes());
+        }
+        let total = bogus_v2.len() as u64;
+        let res = detect_bytes(&bogus_v2, &bogus_v2, total, false, false);
+        assert_ne!(res.format_id, "recycle_bin_i");
     }
 }

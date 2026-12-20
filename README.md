@@ -2,11 +2,11 @@
 
 本地、**只读**、可扩展的取证数据库类文件查看器（开源项目，主仓采用 `MIT OR Apache-2.0` 双许可，由 `cargo-deny` 强约束禁用 GPL/LGPL/AGPL 依赖）。
 
-采用 **Electron + `napi-rs` + Rust Core** 架构，本体聚焦**单文件/单数据库只读查看**，通过统一 `Record` 模型与独立进程 JSON-RPC 2.0 插件体系支持同软件多库关联、时间线聚合与许可证隔离格式扩展。
+采用 **纯 Rust `egui` 原生桌面端（`core/crates/desktop-egui`）+ Rust Core** 架构作为主桌面端，同时保留 **Electron + `napi-rs` + Rust Core** 的既有桌面实现（`desktop/`）作为兼容前端；本体聚焦**单文件/单数据库只读查看**，通过统一 `Record` 模型与独立进程 JSON-RPC 2.0 插件体系支持同软件多库关联、时间线聚合与许可证隔离格式扩展。
 
 ---
 
-## 当前状态（v0.3.3 — 跨实例副本租约、异步搜索进度、查询取消、WAL 提交校验与导出/解码预算闭环）
+## 当前状态（v0.3.4 — 纯 Rust `egui` 桌面端重构、审计 N-01～N-37 全量闭环与流式分页/恢复加固）
 
 - **分层只读与异步 SHA-256 导出门禁**：默认只读句柄 / `memmap2` 流式读取，SQLite「主库 + WAL」视图使用受控工作副本保护原件零写入；后台异步计算 SHA-256 并在校验完成前门禁导出；关键操作记录至 `sessions.jsonl`。
 - **3 阶段格式探测管线（不依赖扩展名）**：魔数匹配 → 头部校验 → 启发式与高熵加密检测（疑似 SQLCipher / 加密 MMKV / 加密 Realm 明确提示），附带中文格式元信息。
@@ -40,8 +40,9 @@
 - `core/crates/filter/`、`byte-search/`、`export/`：过滤 DSL、多编码字节搜索与 CSV/JSONL 导出
 - `core/crates/plugin-host/`：声明式 App 语义 Profile、JSON-RPC 2.0 进程插件宿主与离线翻译接口
 - `core/crates/service/`、`core-app/`、`cli/`：统一服务编排与 `fdbv` CLI
+- `core/crates/desktop-egui/`：纯 Rust `egui`/`eframe` 原生桌面端（二进制名 `forensic-db-viewer`）
 - `core/crates/napi-bridge/`：`napi-rs` 原生 Node/Electron 异步扩展（`.node`）
-- `desktop/`：Electron 35 主进程、Preload 安全桥、React + TypeScript + Vite 前端与 Windows 打包配置
+- `desktop/`：既有 Electron 35 主进程、Preload 安全桥、React + TypeScript + Vite 前端与 Windows 打包配置（兼容保留）
 - `plugins/`：首批 6 个独立进程取证插件与开发模板
 - `docs/`：[DSL 语法规范](docs/dsl-spec.md)
 
@@ -57,7 +58,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check licenses
 ```
 
-### 2. 编译 `napi-rs` 原生扩展与 Electron 桌面端
+### 2. 构建纯 Rust `egui` 桌面端（主前端）
+
+```bash
+cargo run --release -p forensic-db-desktop-egui
+```
+
+Linux 构建需安装 `libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev`。Windows Release 流水线同时产出 `forensic-db-viewer.exe` 与 `fdbv.exe`。
+
+### 3. 编译 `napi-rs` 原生扩展与既有 Electron 桌面端（兼容保留）
 
 ```powershell
 # 编译 Rust 原生扩展并复制到 desktop/native/
@@ -70,7 +79,7 @@ npm.cmd install
 npm.cmd run pack:dir
 ```
 
-打包产物位于 `desktop/release/win-unpacked/ForensicDB Viewer.exe`，可直接双击运行。
+Electron 打包产物位于 `desktop/release/win-unpacked/ForensicDB Viewer.exe`，可直接双击运行。
 
 - **已知边界说明**：
   - **工作副本生命周期与多实例隔离**：每个工作副本目录在打开期间持续持有 OS 级独占锁（`.owner.lock`）并记录 `.owner.json` 租约；启动孤儿清理仅在确认锁已释放且归属进程已退出（支持 Linux/Windows/macOS）并超过安全时限时才回收，存活外部进程或持锁目录绝不因时间阈值被误删；关闭数据源时先触发源级取消并等待在途查询/SQL 控制台/搜索释放句柄后再删除工作副本：若等待超时仍有活动句柄则返回 `ServiceError::Busy`，恢复 `closing_cancel`、活动 `QueryId` 与源注册状态以便继续使用或重试关闭（排空期间已被取消的在途字节搜索保持 `cancelled` 状态，可随时发起新搜索）；若删除副本失败则保留激活状态与锁，先校验工作副本主文件及 `-wal` 等伴随文件完整性后再按原参数重建后端（含 SQLCipher；若副本已部分删除或无法重开则剥离入延迟清理队列并报错，不降级为 `Raw` 也不重开缺失 WAL 的残缺视图）；若副本已删而仅后置原件校验/审计日志失败，则直接注销源而不产生僵尸条目；插件临时源（ephemeral）关闭超时或失败时隔离至内部待清理队列（不暴露于 `list_sources`）并记录审计日志等待重试；桌面端额外启用 `app.requestSingleInstanceLock()`。

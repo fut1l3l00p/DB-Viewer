@@ -2,12 +2,12 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 
 import { api } from '../api';
 import { t } from '../i18n';
-import type { ByteSearchHit, ByteSearchMode, RawTarget } from '../types';
+import type { ByteSearchHit, ByteSearchMode, HexHighlight, RawTarget } from '../types';
 
 interface ByteSearchModalProps {
   sourceId: string;
   onClose: () => void;
-  onJumpToHex: (target: RawTarget, offset: number) => void;
+  onJumpToHex: (target: RawTarget, offset: number, highlights?: HexHighlight[]) => void;
 }
 
 type TargetKind = 'main' | 'wal';
@@ -374,6 +374,23 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
             {total !== null ? (
               <span className="form-hint">{t('search.hitsCount', { count: total })}</span>
             ) : null}
+            {hits.length > 0 ? (
+              <button
+                type="button"
+                className="btn-accent mini-btn"
+                onClick={() => {
+                  const highlights: HexHighlight[] = hits.map((h) => ({
+                    offset: h.offset,
+                    len: Math.max(1, h.len),
+                    label: h.encoding ?? undefined,
+                  }));
+                  onJumpToHex(jumpTarget, hits[0].offset, highlights);
+                }}
+                title="跳转到首条命中并在 Hex 视图高亮全部已加载命中偏移"
+              >
+                在 Hex 中高亮全部（{hits.length}）
+              </button>
+            ) : null}
             {truncated ? (
               <span className="form-hint" style={{ color: 'var(--warn, #b45309)' }}>
                 {truncatedReason === 'max_hits'
@@ -395,6 +412,9 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
                 <thead>
                   <tr>
                     <th>{t('search.offset')}</th>
+                    {hits.some((h) => h.wal_frame != null || h.page_number != null || h.table_name) ? (
+                      <th>WAL 帧 / 页 / 表</th>
+                    ) : null}
                     <th>{t('search.length')}</th>
                     <th>{t('search.encoding')}</th>
                     <th>{t('search.preview')}</th>
@@ -402,30 +422,44 @@ export function ByteSearchModal({ sourceId, onClose, onJumpToHex }: ByteSearchMo
                   </tr>
                 </thead>
                 <tbody>
-                  {hits.map((hit, index) => (
-                    <tr
-                      key={`${hit.offset}-${hit.encoding ?? 'none'}-${index}`}
-                      className="search-hit-row"
-                      onClick={() => onJumpToHex(jumpTarget, hit.offset)}
-                    >
-                      <td className="mono">{formatOffset(hit.offset)}</td>
-                      <td className="mono">{hit.len}</td>
-                      <td className="mono">{hit.encoding ?? t('common.none')}</td>
-                      <td className="mono search-preview-cell">{hit.preview_hex}</td>
-                      <td>
-                        <button
-                          type="button"
-                          className="btn-soft"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            onJumpToHex(jumpTarget, hit.offset);
-                          }}
-                        >
-                          {t('search.jumpHex')}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {hits.map((hit, index) => {
+                    const showWalCol = hits.some(
+                      (h) => h.wal_frame != null || h.page_number != null || h.table_name,
+                    );
+                    const walParts: string[] = [];
+                    if (hit.wal_frame != null) walParts.push(`帧#${hit.wal_frame}`);
+                    if (hit.page_number != null) walParts.push(`P#${hit.page_number}`);
+                    if (hit.table_name) walParts.push(hit.table_name);
+                    return (
+                      <tr
+                        key={`${hit.offset}-${hit.encoding ?? 'none'}-${index}`}
+                        className="search-hit-row"
+                        onClick={() => onJumpToHex(jumpTarget, hit.offset)}
+                      >
+                        <td className="mono">{formatOffset(hit.offset)}</td>
+                        {showWalCol ? (
+                          <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                            {walParts.length > 0 ? walParts.join(' · ') : '-'}
+                          </td>
+                        ) : null}
+                        <td className="mono">{hit.len}</td>
+                        <td className="mono">{hit.encoding ?? t('common.none')}</td>
+                        <td className="mono search-preview-cell">{hit.preview_hex}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="btn-soft"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              onJumpToHex(jumpTarget, hit.offset);
+                            }}
+                          >
+                            {t('search.jumpHex')}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}

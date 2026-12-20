@@ -1,4 +1,4 @@
-import type { CountResult, DatasetId, PageResult, RowData, SourceId } from './types';
+import type { CountResult, DatasetId, PageResult, RowData, SortSpec, SourceId } from './types';
 
 export interface QueryControllerClient {
   startQuery(
@@ -7,6 +7,7 @@ export interface QueryControllerClient {
     filter: string | null,
     tzOffsetSecs: number | null,
     pageSize: number | null,
+    sort?: SortSpec[] | null,
   ): Promise<string>;
   fetchQueryPage(
     queryId: string,
@@ -26,6 +27,7 @@ export interface QueryController {
       filter: string | null;
       tzOffsetSecs: number | null;
       limit: number;
+      sort?: SortSpec[] | null;
     },
     callbacks: {
       onPage: (page: PageResult<RowData>) => void;
@@ -41,6 +43,7 @@ export interface QueryController {
       filter: string | null;
       tzOffsetSecs: number | null;
       limit: number;
+      sort?: SortSpec[] | null;
     },
     callbacks: {
       onPage: (page: PageResult<RowData>) => void;

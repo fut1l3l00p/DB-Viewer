@@ -263,3 +263,160 @@ fn flatten_rows_include_containers_and_leaves() {
     assert_eq!(row_texts(&rows[1]), vec!["/items", "Array", "[1 items]"]);
     assert_eq!(row_texts(&rows[2]), vec!["/items/0", "Integer", "9"]);
 }
+
+#[test]
+fn decodes_nskeyedarchiver_bplist_bytes_with_uid_resolution() {
+    let mut root_obj = Dictionary::new();
+    root_obj.insert("Size".to_string(), Value::Integer(12345.into()));
+    root_obj.insert(
+        "LastModified".to_string(),
+        Value::Integer(1700000000.into()),
+    );
+    root_obj.insert("RelativePath".to_string(), Value::Uid(Uid::new(2)));
+
+    let objects = vec![
+        Value::String("$null".to_string()),
+        Value::Dictionary(root_obj),
+        Value::String("Library/SMS/sms.db".to_string()),
+    ];
+
+    let mut top = Dictionary::new();
+    top.insert("root".to_string(), Value::Uid(Uid::new(1)));
+
+    let mut archive = Dictionary::new();
+    archive.insert(
+        "$archiver".to_string(),
+        Value::String("NSKeyedArchiver".to_string()),
+    );
+    archive.insert("$objects".to_string(), Value::Array(objects));
+    archive.insert("$top".to_string(), Value::Dictionary(top));
+
+    let mut buf = Vec::new();
+    Value::Dictionary(archive)
+        .to_writer_binary(&mut buf)
+        .expect("encode bplist");
+
+    let nodes = decode_bplist_bytes_to_nodes(&buf).expect("decode bplist");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].kind, "nskeyedarchiver");
+    let root = &nodes[0].children[0];
+    let size_node = root
+        .children
+        .iter()
+        .find(|n| n.label == "Size")
+        .expect("Size");
+    assert_eq!(size_node.value.as_deref(), Some("12345"));
+    let mtime_node = root
+        .children
+        .iter()
+        .find(|n| n.label == "LastModified")
+        .expect("LastModified");
+    assert_eq!(mtime_node.value.as_deref(), Some("1700000000"));
+    let rel_node = root
+        .children
+        .iter()
+        .find(|n| n.label == "RelativePath")
+        .expect("RelativePath");
+    assert_eq!(rel_node.value.as_deref(), Some("Library/SMS/sms.db"));
+}
+
+#[test]
+fn a14_decodes_nskeyedarchiver_ns_keys_and_ns_objects_pairing() {
+    // Synthetic NSKeyedArchiver MBFile archive where the root object stores
+    // its dictionary keys/values as parallel NS.keys / NS.objects UID arrays.
+    let mut mb_file_dict = Dictionary::new();
+    mb_file_dict.insert(
+        "NS.keys".to_string(),
+        Value::Array(vec![Value::Uid(Uid::new(2)), Value::Uid(Uid::new(3))]),
+    );
+    mb_file_dict.insert(
+        "NS.objects".to_string(),
+        Value::Array(vec![Value::Uid(Uid::new(4)), Value::Uid(Uid::new(5))]),
+    );
+    mb_file_dict.insert("$class".to_string(), Value::Uid(Uid::new(6)));
+
+    let mut class_dict = Dictionary::new();
+    class_dict.insert(
+        "$classname".to_string(),
+        Value::String("NSMutableDictionary".to_string()),
+    );
+
+    let objects = vec![
+        Value::String("$null".to_string()),
+        Value::Dictionary(mb_file_dict),
+        Value::String("Size".to_string()),
+        Value::String("LastModified".to_string()),
+        Value::Integer(12345.into()),
+        Value::Integer(1700000000.into()),
+        Value::Dictionary(class_dict),
+    ];
+
+    let mut top = Dictionary::new();
+    top.insert("MBFile".to_string(), Value::Uid(Uid::new(1)));
+
+    let mut archive = Dictionary::new();
+    archive.insert(
+        "$archiver".to_string(),
+        Value::String("NSKeyedArchiver".to_string()),
+    );
+    archive.insert("$objects".to_string(), Value::Array(objects));
+    archive.insert("$top".to_string(), Value::Dictionary(top));
+
+    let mut buf = Vec::new();
+    Value::Dictionary(archive)
+        .to_writer_binary(&mut buf)
+        .expect("encode bplist");
+
+    let nodes = decode_bplist_bytes_to_nodes(&buf).expect("decode bplist");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].kind, "nskeyedarchiver");
+    let mb_file = nodes[0]
+        .children
+        .iter()
+        .find(|n| n.label == "MBFile")
+        .expect("MBFile top child");
+    let size_node = mb_file
+        .children
+        .iter()
+        .find(|n| n.label == "Size")
+        .expect("paired Size child");
+    assert_eq!(size_node.value.as_deref(), Some("12345"));
+    let mtime_node = mb_file
+        .children
+        .iter()
+        .find(|n| n.label == "LastModified")
+        .expect("paired LastModified child");
+    assert_eq!(mtime_node.value.as_deref(), Some("1700000000"));
+}
+
+#[test]
+fn a10_long_decode_string_value_is_capped_with_marker() {
+    let long = "X".repeat(5000);
+    let nodes = decode_blist_string_helper(&long);
+    assert!(nodes.kind == "string");
+    let value = nodes.value.expect("value");
+    assert!(
+        value.ends_with("... (truncated)"),
+        "missing marker: {value}"
+    );
+    let prefix = value.strip_suffix("... (truncated)").expect("suffix");
+    assert_eq!(prefix.chars().count(), 4096);
+
+    let short = "ok".to_string();
+    let short_node = decode_blist_string_helper(&short);
+    assert_eq!(short_node.value.as_deref(), Some("ok"));
+}
+
+fn decode_blist_string_helper(text: &str) -> DecodeNode {
+    let mut budget = 16usize;
+    let mut visiting = Vec::new();
+    plist_value_to_decode_node(
+        "s",
+        &Value::String(text.to_string()),
+        None,
+        0,
+        4,
+        &mut budget,
+        &mut visiting,
+    )
+}

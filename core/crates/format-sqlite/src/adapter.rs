@@ -1,7 +1,7 @@
 //! SQLite dataset adapter: schema introspection, keyset pagination, counts
 //! and BLOB slice access.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +11,8 @@ use std::time::Instant;
 use forensic_db_filter::{CompiledWhere, SqlParam};
 use forensic_db_service::{
     BlobRefId, CellValue, CountResult, DatasetId, DatasetKind, DatasetSchema, DatasetSummary,
-    FieldSchema, PageResult, RowData, ServiceError, SortDir, SortSpec, SourceId, SqlCipherParams,
-    SqlQueryResult, ViewMode,
+    FieldSchema, FieldSemantic, PageResult, RowData, ServiceError, SortDir, SortSpec, SourceId,
+    SqlCipherParams, SqlQueryResult, ViewMode,
 };
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params_from_iter, Connection, OptionalExtension};
@@ -84,19 +84,18 @@ impl SqliteSource {
         view_mode: ViewMode,
         params: &SqlCipherParams,
     ) -> Result<Connection, ServiceError> {
-        let connection = crate::hardening::open_readonly_raw(path, view_mode)?;
+        let mut connection = crate::hardening::open_readonly_raw(path, view_mode)?;
         if params.key.contains('\0') {
             return Err(ServiceError::InvalidArgument(
                 "SQLCipher key must not contain NUL bytes".to_string(),
             ));
         }
         let key_sql = if params.key_is_raw_hex {
-            let clean = params.key.trim().trim_start_matches("0x").trim_start_matches("0X");
-            if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let Some(clean) = normalize_sqlcipher_raw_hex(&params.key) else {
                 return Err(ServiceError::InvalidArgument(
                     "SQLCipher raw hex key must contain only hex digits".to_string(),
                 ));
-            }
+            };
             format!("PRAGMA key = \"x'{clean}'\";")
         } else {
             let escaped = params.key.replace('\'', "''");
@@ -120,9 +119,17 @@ impl SqliteSource {
                 .execute_batch(&format!("PRAGMA kdf_iter = {iter};"))
                 .map_err(|e| map_sqlite_error("apply kdf_iter", e))?;
         }
-        if let Some(hmac) = params.hmac_algorithm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(hmac) = params
+            .hmac_algorithm
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let normalized = hmac.to_ascii_uppercase();
-            if !matches!(normalized.as_str(), "HMAC_SHA1" | "HMAC_SHA256" | "HMAC_SHA512") {
+            if !matches!(
+                normalized.as_str(),
+                "HMAC_SHA1" | "HMAC_SHA256" | "HMAC_SHA512"
+            ) {
                 return Err(ServiceError::InvalidArgument(format!(
                     "unsupported SQLCipher hmac_algorithm '{hmac}' (allowed: HMAC_SHA1, HMAC_SHA256, HMAC_SHA512)"
                 )));
@@ -131,7 +138,12 @@ impl SqliteSource {
                 .execute_batch(&format!("PRAGMA cipher_hmac_algorithm = {normalized};"))
                 .map_err(|e| map_sqlite_error("apply cipher_hmac_algorithm", e))?;
         }
-        if let Some(kdf) = params.kdf_algorithm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(kdf) = params
+            .kdf_algorithm
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let normalized = kdf.to_ascii_uppercase();
             if !matches!(
                 normalized.as_str(),
@@ -147,14 +159,16 @@ impl SqliteSource {
         }
         // Verify decryption succeeded by reading sqlite_master
         connection
-            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                r.get::<_, i64>(0)
+            })
             .map_err(|e| {
                 ServiceError::PermissionDenied(format!(
                     "SQLCipher 解密校验失败（密钥或参数可能不正确）: {e}"
                 ))
             })?;
         // Now lock down connection with full §4.3 read-only hardening + authorizer.
-        crate::hardening::apply_hardening(&connection)?;
+        crate::hardening::apply_hardening(&mut connection)?;
         Ok(connection)
     }
 
@@ -229,7 +243,13 @@ impl SqliteSource {
         max_blob_bytes: usize,
         deadline: Option<Instant>,
     ) -> Result<SqlQueryResult, ServiceError> {
-        self.execute_readonly_sql_with_cancel_and_deadline(sql, limit, max_blob_bytes, None, deadline)
+        self.execute_readonly_sql_with_cancel_and_deadline(
+            sql,
+            limit,
+            max_blob_bytes,
+            None,
+            deadline,
+        )
     }
 
     /// Execute a single read-only SQL query with both an optional `cancel` flag
@@ -242,13 +262,35 @@ impl SqliteSource {
         cancel: Option<Arc<AtomicBool>>,
         deadline: Option<Instant>,
     ) -> Result<SqlQueryResult, ServiceError> {
+        self.execute_readonly_sql_with_cancels_and_deadline(
+            sql,
+            limit,
+            max_blob_bytes,
+            cancel,
+            None,
+            deadline,
+        )
+    }
+
+    /// Execute a single read-only SQL query with two independent optional
+    /// cancellation flags (e.g. caller cancel plus source-close cancel) and an
+    /// optional wall-clock deadline.
+    pub fn execute_readonly_sql_with_cancels_and_deadline(
+        &self,
+        sql: &str,
+        limit: u32,
+        max_blob_bytes: usize,
+        cancel: Option<Arc<AtomicBool>>,
+        extra_cancel: Option<Arc<AtomicBool>>,
+        deadline: Option<Instant>,
+    ) -> Result<SqlQueryResult, ServiceError> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if trimmed.is_empty() {
             return Err(ServiceError::InvalidArgument(
                 "SQL 语句不能为空".to_string(),
             ));
         }
-        check_cancelled(&cancel)?;
+        check_cancelled_pair(&cancel, &extra_cancel)?;
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             return Err(ServiceError::Cancelled(
                 "readonly SQL query timed out before start".to_string(),
@@ -257,112 +299,129 @@ impl SqliteSource {
         let max_rows = limit.clamp(1, 50_000) as usize;
         let blob_cap = max_blob_bytes.min(1024 * 1024);
         let started = Instant::now();
-        let connection = self.lock_connection_with_cancel_and_deadline(&cancel, deadline)?;
-        check_cancelled(&cancel)?;
+        let mut connection =
+            self.lock_connection_with_cancel_and_deadline(&cancel, &extra_cancel, deadline)?;
+        check_cancelled_pair(&cancel, &extra_cancel)?;
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             return Err(ServiceError::Cancelled(
                 "readonly SQL query timed out before prepare".to_string(),
             ));
         }
-        if cancel.is_some() || deadline.is_some() {
+        if cancel.is_some() || extra_cancel.is_some() || deadline.is_some() {
             let cancel_cb = cancel.clone();
-            connection.progress_handler(
-                PROGRESS_OP_INTERVAL,
-                Some(move || {
-                    cancel_cb
-                        .as_ref()
-                        .is_some_and(|f| f.load(Ordering::Relaxed))
-                        || deadline.is_some_and(|dl| Instant::now() >= dl)
-                }),
-            );
+            let extra_cb = extra_cancel.clone();
+            connection
+                .progress_handler(
+                    PROGRESS_OP_INTERVAL,
+                    Some(move || {
+                        cancel_cb
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Relaxed))
+                            || extra_cb.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
+                            || deadline.is_some_and(|dl| Instant::now() >= dl)
+                    }),
+                )
+                .map_err(|e| map_sqlite_error("set progress handler", e))?;
         } else {
-            connection.progress_handler(PROGRESS_OP_INTERVAL, None::<fn() -> bool>);
+            connection
+                .progress_handler(PROGRESS_OP_INTERVAL, None::<fn() -> bool>)
+                .map_err(|e| map_sqlite_error("clear progress handler", e))?;
         }
-        struct ProgressHandlerGuard<'a>(&'a Connection);
-        impl Drop for ProgressHandlerGuard<'_> {
-            fn drop(&mut self) {
-                self.0
-                    .progress_handler(PROGRESS_OP_INTERVAL, None::<fn() -> bool>);
-            }
-        }
-        let _progress_guard = ProgressHandlerGuard(&connection);
 
-        let mut stmt = connection
-            .prepare(trimmed)
-            .map_err(|e| map_sqlite_error("prepare readonly sql", e))?;
-        check_cancelled(&cancel)?;
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
-            return Err(ServiceError::Cancelled(
-                "readonly SQL query timed out after prepare".to_string(),
-            ));
-        }
-        let columns: Vec<String> = stmt.column_names().iter().map(|s| (*s).to_string()).collect();
-        let col_count = columns.len();
-        let mut query_rows = stmt
-            .query([])
-            .map_err(|e| map_sqlite_error("execute readonly sql", e))?;
-        let mut rows = Vec::new();
-        let mut truncated = false;
-        while let Some(row) = query_rows
-            .next()
-            .map_err(|e| map_sqlite_error("fetch readonly sql row", e))?
-        {
-            check_cancelled(&cancel)?;
+        let query_result = (|| -> Result<SqlQueryResult, ServiceError> {
+            let mut stmt = connection
+                .prepare(trimmed)
+                .map_err(|e| map_sqlite_error("prepare readonly sql", e))?;
+            check_cancelled_pair(&cancel, &extra_cancel)?;
             if deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return Err(ServiceError::Cancelled(
-                    "readonly SQL query timed out while reading rows".to_string(),
+                    "readonly SQL query timed out after prepare".to_string(),
                 ));
             }
-            if rows.len() >= max_rows {
-                truncated = true;
-                break;
-            }
-            let mut values = Vec::with_capacity(col_count);
-            for i in 0..col_count {
-                let cell = match row
-                    .get_ref(i)
-                    .map_err(|e| map_sqlite_error("read sql cell", e))?
-                {
-                    ValueRef::Null => CellValue::Null,
-                    ValueRef::Integer(v) => CellValue::Int(v),
-                    ValueRef::Real(v) => CellValue::Float(v),
-                    ValueRef::Text(bytes) => {
-                        CellValue::Text(String::from_utf8_lossy(bytes).into_owned())
-                    }
-                    ValueRef::Blob(bytes) => {
-                        let preview_len = bytes.len().min(blob_cap);
-                        let mut hex = String::with_capacity(preview_len * 2);
-                        for b in &bytes[..preview_len] {
-                            use std::fmt::Write as _;
-                            let _ = write!(&mut hex, "{b:02x}");
+            let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
+            let col_count = columns.len();
+            let mut query_rows = stmt
+                .query([])
+                .map_err(|e| map_sqlite_error("execute readonly sql", e))?;
+            let mut rows = Vec::new();
+            let mut truncated = false;
+            while let Some(row) = query_rows
+                .next()
+                .map_err(|e| map_sqlite_error("fetch readonly sql row", e))?
+            {
+                check_cancelled_pair(&cancel, &extra_cancel)?;
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(ServiceError::Cancelled(
+                        "readonly SQL query timed out while reading rows".to_string(),
+                    ));
+                }
+                if rows.len() >= max_rows {
+                    truncated = true;
+                    break;
+                }
+                let mut values = Vec::with_capacity(col_count);
+                for i in 0..col_count {
+                    let cell = match row
+                        .get_ref(i)
+                        .map_err(|e| map_sqlite_error("read sql cell", e))?
+                    {
+                        ValueRef::Null => CellValue::Null,
+                        ValueRef::Integer(v) => CellValue::Int(v),
+                        ValueRef::Real(v) => CellValue::Float(v),
+                        ValueRef::Text(bytes) => {
+                            CellValue::Text(String::from_utf8_lossy(bytes).into_owned())
                         }
-                        CellValue::BlobRef {
-                            id: BlobRefId::new(format!("sql-blob-{}-{i}", rows.len())),
-                            len: bytes.len() as u64,
-                            preview_hex: hex,
+                        ValueRef::Blob(bytes) => {
+                            let preview_len = bytes.len().min(blob_cap);
+                            let mut hex = String::with_capacity(preview_len * 2);
+                            for b in &bytes[..preview_len] {
+                                use std::fmt::Write as _;
+                                let _ = write!(&mut hex, "{b:02x}");
+                            }
+                            CellValue::BlobRef {
+                                id: BlobRefId::new(format!("sql-blob-{}-{i}", rows.len())),
+                                len: bytes.len() as u64,
+                                preview_hex: hex,
+                            }
                         }
-                    }
-                };
-                values.push(cell);
+                    };
+                    values.push(cell);
+                }
+                rows.push(RowData {
+                    rowid: Some((rows.len() + 1) as i64),
+                    values,
+                });
             }
-            rows.push(RowData {
-                rowid: Some((rows.len() + 1) as i64),
-                values,
-            });
-        }
-        Ok(SqlQueryResult {
-            columns,
-            rows,
-            truncated,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        })
+            Ok(SqlQueryResult {
+                columns,
+                rows,
+                truncated,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            })
+        })();
+        let _ = connection.progress_handler(PROGRESS_OP_INTERVAL, None::<fn() -> bool>);
+        query_result
+    }
+
+    /// Return `table_name -> single INTEGER PRIMARY KEY column indices` using
+    /// the already-opened hardened connection (no new SQLite handle is opened).
+    pub fn integer_primary_key_columns(
+        &self,
+    ) -> Result<HashMap<String, HashSet<usize>>, ServiceError> {
+        let connection = self.lock_connection()?;
+        Ok(crate::recovery::query_integer_pk_columns_connection(
+            &connection,
+        ))
     }
 
     /// Map `sqlite_master.rootpage -> object name` for offset-to-table lookup.
     pub fn rootpage_table_map(&self) -> Result<HashMap<u32, String>, ServiceError> {
         let connection = self.lock_connection()?;
         let mut stmt = connection
-            .prepare("SELECT rootpage, name FROM sqlite_master WHERE rootpage IS NOT NULL AND rootpage > 0")
+            .prepare(
+                "SELECT rootpage, name FROM sqlite_master \
+                 WHERE type = 'table' AND rootpage IS NOT NULL AND rootpage > 0",
+            )
             .map_err(|e| map_sqlite_error("query rootpage map", e))?;
         let mut map = HashMap::new();
         let mut rows = stmt
@@ -397,13 +456,14 @@ impl SqliteSource {
     fn lock_connection_with_cancel_and_deadline(
         &self,
         cancel: &Option<Arc<AtomicBool>>,
+        extra_cancel: &Option<Arc<AtomicBool>>,
         deadline: Option<Instant>,
     ) -> Result<std::sync::MutexGuard<'_, Connection>, ServiceError> {
-        if cancel.is_none() && deadline.is_none() {
+        if cancel.is_none() && extra_cancel.is_none() && deadline.is_none() {
             return self.lock_connection();
         }
         loop {
-            check_cancelled(cancel)?;
+            check_cancelled_pair(cancel, extra_cancel)?;
             match self.connection.try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(std::sync::TryLockError::Poisoned(_)) => {
@@ -503,9 +563,9 @@ impl SqliteSource {
         compiled_where: Option<&CompiledWhere>,
     ) -> Result<PageResult<RowData>, ServiceError> {
         check_cancelled(&cancel_flag)?;
-        let connection = self.lock_connection()?;
+        let mut connection = self.lock_connection()?;
         Self::fetch_page_on_conn(
-            &connection,
+            &mut connection,
             dataset,
             cursor,
             limit,
@@ -529,14 +589,14 @@ impl SqliteSource {
         compiled_where: Option<&CompiledWhere>,
     ) -> Result<PageResult<RowData>, ServiceError> {
         check_cancelled(&cancel_flag)?;
-        let connection = match &self.count_connection {
+        let mut connection = match &self.count_connection {
             Some(c) => c.lock().map_err(|_| {
                 ServiceError::Internal("sqlite count connection poisoned".to_string())
             })?,
             None => self.lock_connection()?,
         };
         Self::fetch_page_on_conn(
-            &connection,
+            &mut connection,
             dataset,
             cursor,
             limit,
@@ -547,7 +607,7 @@ impl SqliteSource {
     }
 
     fn fetch_page_on_conn(
-        connection: &Connection,
+        connection: &mut Connection,
         dataset: &DatasetId,
         cursor: Option<&str>,
         limit: usize,
@@ -567,8 +627,29 @@ impl SqliteSource {
             .map_err(|_| ServiceError::InvalidArgument("limit is too large".to_string()))?;
 
         check_cancelled(&cancel_flag)?;
-        install_progress_handler(connection, &cancel_flag);
+        install_progress_handler(connection, &cancel_flag)?;
+        let result = Self::fetch_page_on_conn_inner(
+            connection,
+            dataset,
+            cursor,
+            limit,
+            fetch_limit_i64,
+            sort,
+            compiled_where,
+        );
+        clear_progress_handler(connection);
+        result
+    }
 
+    fn fetch_page_on_conn_inner(
+        connection: &Connection,
+        dataset: &DatasetId,
+        cursor: Option<&str>,
+        limit: usize,
+        fetch_limit_i64: i64,
+        sort: &[SortSpec],
+        compiled_where: Option<&CompiledWhere>,
+    ) -> Result<PageResult<RowData>, ServiceError> {
         let meta = load_meta(connection, dataset)?;
         for spec in sort {
             if !meta.fields.iter().any(|field| field.name == spec.field) {
@@ -638,14 +719,7 @@ impl SqliteSource {
                     "SELECT {select_clause} FROM {from_clause}{where_clause} \
                      ORDER BY _rowid_ ASC LIMIT ?"
                 );
-                let mut extracted = run_select(
-                    connection,
-                    &sql,
-                    parameters,
-                    &meta,
-                    has_rowid,
-                    0,
-                )?;
+                let mut extracted = run_select(connection, &sql, parameters, &meta, has_rowid, 0)?;
                 let has_more = extracted.len() > limit;
                 if has_more {
                     extracted.truncate(limit);
@@ -695,14 +769,7 @@ impl SqliteSource {
                     "SELECT {select_clause} FROM {from_clause}{where_clause} \
                      ORDER BY {quoted_pk} ASC LIMIT ?"
                 );
-                let mut extracted = run_select(
-                    connection,
-                    &sql,
-                    parameters,
-                    &meta,
-                    has_rowid,
-                    0,
-                )?;
+                let mut extracted = run_select(connection, &sql, parameters, &meta, has_rowid, 0)?;
                 let has_more = extracted.len() > limit;
                 if has_more {
                     extracted.truncate(limit);
@@ -783,14 +850,8 @@ impl SqliteSource {
                     "SELECT {select_clause} FROM {from_clause}{where_clause}{order_clause} \
                      LIMIT ? OFFSET ?"
                 );
-                let mut extracted = run_select(
-                    connection,
-                    &sql,
-                    parameters,
-                    &meta,
-                    has_rowid,
-                    offset,
-                )?;
+                let mut extracted =
+                    run_select(connection, &sql, parameters, &meta, has_rowid, offset)?;
                 let has_more = extracted.len() > limit;
                 if has_more {
                     extracted.truncate(limit);
@@ -826,24 +887,27 @@ impl SqliteSource {
         compiled_where: Option<&CompiledWhere>,
     ) -> Result<CountResult, ServiceError> {
         check_cancelled(&cancel_flag)?;
-        let connection = match &self.count_connection {
-            Some(c) => c
-                .lock()
-                .map_err(|_| ServiceError::Internal("sqlite count connection poisoned".to_string()))?,
+        let mut connection = match &self.count_connection {
+            Some(c) => c.lock().map_err(|_| {
+                ServiceError::Internal("sqlite count connection poisoned".to_string())
+            })?,
             None => self.lock_connection()?,
         };
-        install_progress_handler(&connection, &cancel_flag);
-        let meta = load_meta(&connection, dataset)?;
-        let mut sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&meta.name));
-        let mut parameters: Vec<SqlValue> = Vec::new();
-        if let Some(compiled) = compiled_where {
-            sql.push_str(&format!(" WHERE ({})", compiled.sql));
-            parameters.extend(compiled.params.iter().map(sql_param_to_value));
-        }
-        let count: i64 = connection
-            .query_row(&sql, params_from_iter(parameters), |row| row.get(0))
-            .map_err(|error| map_sqlite_error("count rows", error))?;
-        let count = u64::try_from(count).unwrap_or(0);
+        install_progress_handler(&mut connection, &cancel_flag)?;
+        let count_result = (|| -> Result<i64, ServiceError> {
+            let meta = load_meta(&connection, dataset)?;
+            let mut sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&meta.name));
+            let mut parameters: Vec<SqlValue> = Vec::new();
+            if let Some(compiled) = compiled_where {
+                sql.push_str(&format!(" WHERE ({})", compiled.sql));
+                parameters.extend(compiled.params.iter().map(sql_param_to_value));
+            }
+            connection
+                .query_row(&sql, params_from_iter(parameters), |row| row.get(0))
+                .map_err(|error| map_sqlite_error("count rows", error))
+        })();
+        clear_progress_handler(&mut connection);
+        let count = u64::try_from(count_result?).unwrap_or(0);
         Ok(CountResult {
             exact: Some(count),
             estimate: count,
@@ -861,11 +925,12 @@ impl SqliteSource {
         let offset_i64 = i64::try_from(offset).map_err(|_| {
             ServiceError::InvalidArgument("blob offset is out of range".to_string())
         })?;
-        let start_i64 = offset_i64
-            .checked_add(1)
-            .ok_or_else(|| ServiceError::InvalidArgument("blob offset is out of range".to_string()))?;
-        let len_i64 = i64::try_from(len)
-            .map_err(|_| ServiceError::InvalidArgument("blob length is out of range".to_string()))?;
+        let start_i64 = offset_i64.checked_add(1).ok_or_else(|| {
+            ServiceError::InvalidArgument("blob offset is out of range".to_string())
+        })?;
+        let len_i64 = i64::try_from(len).map_err(|_| {
+            ServiceError::InvalidArgument("blob length is out of range".to_string())
+        })?;
 
         let connection = self.lock_connection()?;
         let (meta, row_key, column) = resolve_blob_target(&connection, blob_id.as_str())?;
@@ -929,8 +994,7 @@ impl SqliteSource {
             .get(0)
             .map_err(|error| map_sqlite_error("read blob length", error))?;
         let size = size.ok_or_else(|| ServiceError::NotFound("blob cell is NULL".to_string()))?;
-        u64::try_from(size)
-            .map_err(|_| ServiceError::Internal("negative blob length".to_string()))
+        u64::try_from(size).map_err(|_| ServiceError::Internal("negative blob length".to_string()))
     }
 }
 
@@ -1006,9 +1070,8 @@ fn load_meta(connection: &Connection, dataset: &DatasetId) -> Result<DatasetMeta
         )
         .optional()
         .map_err(|error| map_sqlite_error("lookup dataset", error))?;
-    let (object_type, sql) = row.ok_or_else(|| {
-        ServiceError::NotFound(format!("dataset not found: {}", dataset.0))
-    })?;
+    let (object_type, sql) =
+        row.ok_or_else(|| ServiceError::NotFound(format!("dataset not found: {}", dataset.0)))?;
 
     let kind = match object_type.as_str() {
         "view" => DatasetKind::View,
@@ -1058,6 +1121,7 @@ fn load_columns(
         .query([])
         .map_err(|error| map_sqlite_error("query table_xinfo", error))?;
     let mut fields = Vec::new();
+    let mut lower_column_names: Vec<String> = Vec::new();
     let mut pk_entries: Vec<(i64, String)> = Vec::new();
     while let Some(row) = rows
         .next()
@@ -1076,6 +1140,7 @@ fn load_columns(
         if pk_order > 0 {
             pk_entries.push((pk_order, name.clone()));
         }
+        lower_column_names.push(name.to_ascii_lowercase());
         fields.push(FieldSchema {
             storage_affinity: storage_affinity(&declared_type),
             name,
@@ -1084,9 +1149,65 @@ fn load_columns(
             pushdown: true,
         });
     }
+    infer_chromium_semantics(table_name, &lower_column_names, &mut fields);
     pk_entries.sort_by_key(|(order, _)| *order);
     let primary_key = pk_entries.into_iter().map(|(_, name)| name).collect();
     Ok((fields, primary_key))
+}
+
+/// Best-effort semantic annotation for Chromium/Electron SQLite tables.
+/// Detection relies on table name plus sibling-column signatures so renamed
+/// database files still get timestamp decoding hints.
+fn infer_chromium_semantics(
+    table_name: &str,
+    lower_columns: &[String],
+    fields: &mut [FieldSchema],
+) {
+    let table = table_name.to_ascii_lowercase();
+    let has = |name: &str| lower_columns.iter().any(|column| column == name);
+    for field in fields.iter_mut() {
+        let column = field.name.to_ascii_lowercase();
+        let epoch = match table.as_str() {
+            "urls" if has("visit_count") || has("url") => {
+                (column == "last_visit_time").then_some("webkit_us")
+            }
+            "visits" if has("transition") || has("url") => {
+                (column == "visit_time").then_some("webkit_us")
+            }
+            "downloads" if has("received_bytes") || has("target_path") => matches!(
+                column.as_str(),
+                "start_time" | "end_time" | "last_access_time" | "last_modified"
+            )
+            .then_some("webkit_us"),
+            "logins" if has("origin_url") || has("password_value") => matches!(
+                column.as_str(),
+                "date_created" | "date_last_used" | "date_password_modified" | "date_received"
+            )
+            .then_some("webkit_us"),
+            "autofill" if has("name") && has("value") => {
+                matches!(column.as_str(), "date_created" | "date_last_used").then_some("unix_s")
+            }
+            "credit_cards" | "addresses"
+                if has("guid")
+                    || has("origin")
+                    || has("use_count")
+                    || has("card_number_encrypted")
+                    || has("billing_address_id")
+                    || has("full_name")
+                    || has("street_address") =>
+            {
+                matches!(column.as_str(), "use_date" | "date_modified").then_some("unix_s")
+            }
+            _ => None,
+        };
+        if let Some(epoch) = epoch {
+            field.semantic = Some(FieldSemantic {
+                kind: "timestamp".to_string(),
+                epoch: Some(epoch.to_string()),
+                translatable: false,
+            });
+        }
+    }
 }
 
 fn run_select(
@@ -1181,17 +1302,12 @@ fn extract_row(
             ValueRef::Null => CellValue::Null,
             ValueRef::Integer(value) => CellValue::Int(value),
             ValueRef::Real(value) => CellValue::Float(value),
-            ValueRef::Text(bytes) => {
-                CellValue::Text(String::from_utf8_lossy(bytes).into_owned())
-            }
+            ValueRef::Text(bytes) => CellValue::Text(String::from_utf8_lossy(bytes).into_owned()),
             ValueRef::Blob(bytes) => {
                 let row_key = row_key_for_blob(rowid)?;
                 let preview_len = bytes.len().min(BLOB_PREVIEW_BYTES);
                 CellValue::BlobRef {
-                    id: BlobRefId::new(format!(
-                        "sqlite:{}:{}:{}",
-                        meta.name, row_key, field.name
-                    )),
+                    id: BlobRefId::new(format!("sqlite:{}:{}:{}", meta.name, row_key, field.name)),
                     len: bytes.len() as u64,
                     preview_hex: encode_hex(&bytes[..preview_len]),
                 }
@@ -1201,18 +1317,19 @@ fn extract_row(
     }
 
     let single_key = if meta.kind == DatasetKind::WithoutRowidTable {
-        without_rowid_keys
-            .as_ref()
-            .and_then(|keys| if keys.len() == 1 { Some(keys[0].clone()) } else { None })
+        without_rowid_keys.as_ref().and_then(|keys| {
+            if keys.len() == 1 {
+                Some(keys[0].clone())
+            } else {
+                None
+            }
+        })
     } else {
         None
     };
 
     Ok(ExtractedRow {
-        data: RowData {
-            rowid,
-            values,
-        },
+        data: RowData { rowid, values },
         single_key,
     })
 }
@@ -1245,6 +1362,28 @@ fn where_clause(conditions: &[String]) -> String {
     }
 }
 
+#[cfg(feature = "sqlcipher")]
+fn normalize_sqlcipher_raw_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = if let Some(inner) = trimmed
+        .strip_prefix("x'")
+        .or_else(|| trimmed.strip_prefix("X'"))
+    {
+        inner.strip_suffix('\'')?
+    } else if let Some(inner) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        inner
+    } else {
+        trimmed
+    };
+    if stripped.is_empty() || !stripped.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
 fn check_cancelled(cancel_flag: &Option<Arc<AtomicBool>>) -> Result<(), ServiceError> {
     if cancel_flag
         .as_ref()
@@ -1255,22 +1394,57 @@ fn check_cancelled(cancel_flag: &Option<Arc<AtomicBool>>) -> Result<(), ServiceE
     Ok(())
 }
 
-fn install_progress_handler(connection: &Connection, cancel_flag: &Option<Arc<AtomicBool>>) {
+fn check_cancelled_pair(
+    cancel_flag: &Option<Arc<AtomicBool>>,
+    extra_flag: &Option<Arc<AtomicBool>>,
+) -> Result<(), ServiceError> {
+    check_cancelled(cancel_flag)?;
+    check_cancelled(extra_flag)
+}
+
+fn install_progress_handler(
+    connection: &mut Connection,
+    cancel_flag: &Option<Arc<AtomicBool>>,
+) -> Result<(), ServiceError> {
     match cancel_flag {
         Some(flag) => {
             let flag = Arc::clone(flag);
-            connection.progress_handler(PROGRESS_OP_INTERVAL, Some(move || flag.load(Ordering::Relaxed)));
+            connection
+                .progress_handler(
+                    PROGRESS_OP_INTERVAL,
+                    Some(move || flag.load(Ordering::Relaxed)),
+                )
+                .map_err(|error| map_sqlite_error("set progress handler", error))
         }
-        None => {
-            connection.progress_handler(0, None::<fn() -> bool>);
+        None => connection
+            .progress_handler(0, None::<fn() -> bool>)
+            .map_err(|error| map_sqlite_error("clear progress handler", error)),
+    }
+}
+
+fn clear_progress_handler(connection: &mut Connection) {
+    let _ = connection.progress_handler(0, None::<fn() -> bool>);
+}
+
+/// Strip an optional CoreService source-scope prefix (`{source_id}::`) from a
+/// blob reference so the underlying SQLite-relative locator can be resolved.
+fn strip_source_scope(blob_id: &str) -> &str {
+    if blob_id.starts_with("sqlite:") {
+        return blob_id;
+    }
+    if let Some((_source_id, rest)) = blob_id.split_once("::") {
+        if rest.starts_with("sqlite:") {
+            return rest;
         }
     }
+    blob_id
 }
 
 fn resolve_blob_target(
     connection: &Connection,
     blob_id: &str,
 ) -> Result<(DatasetMeta, String, String), ServiceError> {
+    let blob_id = strip_source_scope(blob_id);
     let rest = blob_id.strip_prefix("sqlite:").ok_or_else(|| {
         ServiceError::InvalidArgument(format!("invalid blob reference: {blob_id}"))
     })?;
@@ -1382,9 +1556,9 @@ fn encode_without_rowid_key(keys: &[KeyValue]) -> Result<String, ServiceError> {
 }
 
 fn decode_without_rowid_key(row_key: &str) -> Result<Vec<KeyValue>, ServiceError> {
-    let hex = row_key.strip_prefix('w').ok_or_else(|| {
-        ServiceError::InvalidArgument("invalid without-rowid key".to_string())
-    })?;
+    let hex = row_key
+        .strip_prefix('w')
+        .ok_or_else(|| ServiceError::InvalidArgument("invalid without-rowid key".to_string()))?;
     let bytes = decode_hex(hex)
         .ok_or_else(|| ServiceError::InvalidArgument("invalid without-rowid key".to_string()))?;
     serde_json::from_slice(&bytes)
@@ -1555,4 +1729,166 @@ fn table_options_tail(sql: &str) -> Option<&str> {
         }
     }
     last_close.and_then(|end| sql.get(end..))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn semantic_epochs(connection: &Connection, table: &str) -> HashMap<String, Option<String>> {
+        let (fields, _) = load_columns(connection, table).expect("load columns");
+        fields
+            .into_iter()
+            .map(|field| {
+                (
+                    field.name,
+                    field.semantic.and_then(|semantic| {
+                        assert_eq!(semantic.kind, "timestamp");
+                        assert!(!semantic.translatable);
+                        semantic.epoch
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn infers_chromium_webkit_and_unix_timestamp_semantics() {
+        let connection = Connection::open_in_memory().expect("open in-memory sqlite");
+        connection
+            .execute_batch(
+                "CREATE TABLE URLs (
+                    id INTEGER PRIMARY KEY,
+                    url TEXT,
+                    visit_count INTEGER,
+                    last_visit_time INTEGER
+                 );
+                 CREATE TABLE autofill (
+                    name TEXT,
+                    value TEXT,
+                    date_created INTEGER,
+                    date_last_used INTEGER
+                 );
+                 CREATE TABLE unknown_table (
+                    name TEXT,
+                    last_visit_time INTEGER
+                 );",
+            )
+            .expect("create synthetic tables");
+
+        let urls = semantic_epochs(&connection, "URLs");
+        assert_eq!(
+            urls.get("last_visit_time").cloned().flatten().as_deref(),
+            Some("webkit_us")
+        );
+        assert_eq!(urls.get("visit_count").cloned().flatten(), None);
+
+        let autofill = semantic_epochs(&connection, "autofill");
+        assert_eq!(
+            autofill.get("date_created").cloned().flatten().as_deref(),
+            Some("unix_s")
+        );
+        assert_eq!(
+            autofill.get("date_last_used").cloned().flatten().as_deref(),
+            Some("unix_s")
+        );
+        assert_eq!(autofill.get("name").cloned().flatten(), None);
+
+        let unknown = semantic_epochs(&connection, "unknown_table");
+        assert_eq!(unknown.get("last_visit_time").cloned().flatten(), None);
+
+        // Renamed database files still infer from table + sibling columns.
+        let visits = Connection::open_in_memory().expect("open second in-memory sqlite");
+        visits
+            .execute_batch(
+                "CREATE TABLE visits (
+                    id INTEGER PRIMARY KEY,
+                    url INTEGER,
+                    transition INTEGER,
+                    visit_time INTEGER
+                 );
+                 CREATE TABLE downloads (
+                    id INTEGER PRIMARY KEY,
+                    received_bytes INTEGER,
+                    start_time INTEGER,
+                    end_time INTEGER
+                 );
+                 CREATE TABLE addresses (
+                    id INTEGER PRIMARY KEY,
+                    guid TEXT,
+                    use_date INTEGER,
+                    date_modified INTEGER
+                 );
+                 CREATE TABLE addresses_without_signature (
+                    id INTEGER PRIMARY KEY,
+                    use_date INTEGER,
+                    date_modified INTEGER
+                 );",
+            )
+            .expect("create more tables");
+        assert_eq!(
+            semantic_epochs(&visits, "visits")
+                .get("visit_time")
+                .cloned()
+                .flatten()
+                .as_deref(),
+            Some("webkit_us")
+        );
+        let downloads = semantic_epochs(&visits, "downloads");
+        assert_eq!(
+            downloads.get("start_time").cloned().flatten().as_deref(),
+            Some("webkit_us")
+        );
+        assert_eq!(
+            downloads.get("end_time").cloned().flatten().as_deref(),
+            Some("webkit_us")
+        );
+        let addresses = semantic_epochs(&visits, "addresses");
+        assert_eq!(
+            addresses.get("use_date").cloned().flatten().as_deref(),
+            Some("unix_s")
+        );
+        assert_eq!(
+            addresses.get("date_modified").cloned().flatten().as_deref(),
+            Some("unix_s")
+        );
+        let without_signature = semantic_epochs(&visits, "addresses_without_signature");
+        assert_eq!(
+            without_signature.get("use_date").cloned().flatten(),
+            None,
+            "credit_cards/addresses timestamps require sibling signature columns"
+        );
+        assert_eq!(
+            without_signature.get("date_modified").cloned().flatten(),
+            None
+        );
+    }
+
+    #[cfg(feature = "sqlcipher")]
+    #[test]
+    fn normalizes_sqlcipher_raw_hex_key_prefixes() {
+        assert_eq!(
+            normalize_sqlcipher_raw_hex("0xabcdef"),
+            Some("abcdef".to_string())
+        );
+        assert_eq!(
+            normalize_sqlcipher_raw_hex("0XABCDEF"),
+            Some("ABCDEF".to_string())
+        );
+        assert_eq!(
+            normalize_sqlcipher_raw_hex("x'abcdef'"),
+            Some("abcdef".to_string())
+        );
+        assert_eq!(
+            normalize_sqlcipher_raw_hex("X'ABCDEF'"),
+            Some("ABCDEF".to_string())
+        );
+        assert_eq!(
+            normalize_sqlcipher_raw_hex("0123abcdef"),
+            Some("0123abcdef".to_string())
+        );
+        assert_eq!(normalize_sqlcipher_raw_hex("x'zz'"), None);
+        assert_eq!(normalize_sqlcipher_raw_hex("0x"), None);
+    }
 }

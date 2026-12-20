@@ -88,6 +88,9 @@ export interface SourceInfo {
   capabilities: Capabilities;
   detection?: FormatDetectionResult | null;
   parser_capabilities?: ParserCapabilities | null;
+  companions?: string[];
+  wal_size_bytes?: number | null;
+  sibling_dbs?: string[];
 }
 
 export interface VerifyReport {
@@ -226,6 +229,9 @@ export interface ByteSearchHit {
   encoding: string | null;
   preview_hex: string;
   region: string | null;
+  wal_frame?: number | null;
+  page_number?: number | null;
+  table_name?: string | null;
 }
 
 export type ExportFormat = 'Csv' | 'JsonLines';
@@ -323,6 +329,23 @@ export interface RecoveredFragment {
   region_kind: string;
   text_preview: string;
   raw_hex: string;
+  table_name?: string | null;
+  wal_frame_index?: number | null;
+}
+
+export interface RecoveredRecordField {
+  name: string;
+  value: string;
+}
+
+export interface RecoveredRecord {
+  page_number: number;
+  wal_frame_index?: number | null;
+  file_offset: number;
+  table_name?: string | null;
+  rowid: number;
+  region_kind: string;
+  fields: RecoveredRecordField[];
 }
 
 export interface RecoveryReport {
@@ -337,8 +360,37 @@ export interface RecoveryReport {
   truncated_pages: boolean;
   truncated_results: boolean;
   fragments: RecoveredFragment[];
+  records?: RecoveredRecord[];
 }
 
 export interface BuildCapabilities {
   supports_sqlcipher: boolean;
+}
+
+export interface LogSearchMatch {
+  line_no: number;
+  byte_offset: number;
+  preview: string;
+}
+
+export interface LogSearchResult {
+  total_matches: number;
+  lines_scanned: number;
+  truncated: boolean;
+  truncated_lines?: number;
+  matches: LogSearchMatch[];
+}
+
+export interface ExtractedString {
+  offset: number;
+  len: number;
+  encoding: string;
+  text: string;
+  truncated?: boolean;
+}
+
+export interface HexHighlight {
+  offset: number;
+  len: number;
+  label?: string;
 }

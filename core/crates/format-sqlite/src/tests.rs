@@ -9,7 +9,11 @@ use forensic_db_service::{
 use rusqlite::Connection;
 use tempfile::{tempdir, TempDir};
 
-use crate::{build_immutable_uri, is_sqlite_header, open_hardened, SqliteSource};
+use crate::{
+    build_immutable_uri, build_page_table_map, build_page_table_map_with_pk, is_sqlite_header,
+    open_hardened, recover_deleted_report_filtered,
+    recover_deleted_report_filtered_with_pk_columns, recover_deleted_report_targeted, SqliteSource,
+};
 
 fn build_db(setup: impl FnOnce(&Connection)) -> (TempDir, PathBuf) {
     let temp = tempdir().expect("tempdir");
@@ -128,15 +132,11 @@ fn hardening_blocks_writes_attach_and_extension_loading() {
     assert!(connection
         .execute_batch("UPDATE items SET name = 'mutated';")
         .is_err());
-    assert!(connection
-        .execute_batch("DELETE FROM items;")
-        .is_err());
+    assert!(connection.execute_batch("DELETE FROM items;").is_err());
     assert!(connection
         .execute_batch("CREATE TABLE extra (x INTEGER);")
         .is_err());
-    assert!(connection
-        .execute_batch("DROP TABLE items;")
-        .is_err());
+    assert!(connection.execute_batch("DROP TABLE items;").is_err());
     assert!(connection
         .execute_batch("ATTACH DATABASE ':memory:' AS aux;")
         .is_err());
@@ -159,9 +159,7 @@ fn hardening_blocks_writes_attach_and_extension_loading() {
 fn keyset_pagination_walks_all_pages_with_accurate_has_more() {
     let (_temp, path) = build_db(|connection| {
         connection
-            .execute_batch(
-                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
-            )
+            .execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);")
             .expect("create table");
         for index in 1..=25i64 {
             connection
@@ -231,8 +229,10 @@ fn keyset_pagination_walks_all_pages_with_accurate_has_more() {
             break;
         }
     }
-    let mut expected_labels: Vec<String> =
-        (1..=25i64).filter(|id| *id != 3 && *id != 11).map(|id| format!("item-{id:02}")).collect();
+    let mut expected_labels: Vec<String> = (1..=25i64)
+        .filter(|id| *id != 3 && *id != 11)
+        .map(|id| format!("item-{id:02}"))
+        .collect();
     expected_labels.sort();
     expected_labels.reverse();
     assert_eq!(sorted, expected_labels);
@@ -250,7 +250,9 @@ fn without_rowid_tables_are_detected_and_paginated_by_single_pk() {
                  CREATE VIEW kv_view AS SELECT k, v FROM kv_single;",
             )
             .expect("create tables");
-        let keys = ["k10", "k02", "k12", "k01", "k07", "k05", "k11", "k03", "k09", "k04", "k08", "k06"];
+        let keys = [
+            "k10", "k02", "k12", "k01", "k07", "k05", "k11", "k03", "k09", "k04", "k08", "k06",
+        ];
         for key in keys {
             connection
                 .execute(
@@ -268,16 +270,16 @@ fn without_rowid_tables_are_detected_and_paginated_by_single_pk() {
                 .expect("insert kv_composite");
         }
         connection
-            .execute(
-                "INSERT INTO normal_t (id, v) VALUES (1, 'row')",
-                [],
-            )
+            .execute("INSERT INTO normal_t (id, v) VALUES (1, 'row')", [])
             .expect("insert normal_t");
     });
     let source = source_for(&path, ViewMode::MainWithWal);
     let datasets = source.list_datasets().expect("list datasets");
 
-    assert_eq!(dataset_kind(&datasets, "kv_single"), DatasetKind::WithoutRowidTable);
+    assert_eq!(
+        dataset_kind(&datasets, "kv_single"),
+        DatasetKind::WithoutRowidTable
+    );
     assert_eq!(
         dataset_kind(&datasets, "kv_composite"),
         DatasetKind::WithoutRowidTable
@@ -388,9 +390,16 @@ fn blob_columns_produce_blob_refs_and_support_sliced_reads() {
         .expect("fetch blob page");
     assert_eq!(page.rows.len(), 1);
     let row = &page.rows[0];
-    let preview: String = bytes[..32].iter().map(|byte| format!("{byte:02x}")).collect();
+    let preview: String = bytes[..32]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     match &row.values[1] {
-        CellValue::BlobRef { id, len, preview_hex } => {
+        CellValue::BlobRef {
+            id,
+            len,
+            preview_hex,
+        } => {
             assert_eq!(id.as_str(), "sqlite:blobs:1:data");
             assert_eq!(*len, 200);
             assert_eq!(preview_hex, &preview);
@@ -399,7 +408,10 @@ fn blob_columns_produce_blob_refs_and_support_sliced_reads() {
                 source.read_blob(id, 10, 25).expect("read slice"),
                 bytes[10..35]
             );
-            assert_eq!(source.read_blob(id, 0, 0).expect("zero len"), Vec::<u8>::new());
+            assert_eq!(
+                source.read_blob(id, 0, 0).expect("zero len"),
+                Vec::<u8>::new()
+            );
             assert_eq!(
                 source.read_blob(id, 190, 32).expect("tail slice"),
                 bytes[190..200]
@@ -460,11 +472,12 @@ fn unicode_and_quoted_identifiers_are_validated_not_interpolated() {
 
     let dataset = DatasetId::new("用户 表\"x");
     let schema = source.schema(&dataset).expect("quoted schema");
-    let field_names: Vec<&str> = schema.fields.iter().map(|field| field.name.as_str()).collect();
-    assert_eq!(
-        field_names,
-        vec!["发送 时间", "引号\"列", "blob; --"]
-    );
+    let field_names: Vec<&str> = schema
+        .fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect();
+    assert_eq!(field_names, vec!["发送 时间", "引号\"列", "blob; --"]);
     assert_eq!(schema.fields[0].storage_affinity, "TEXT");
     assert_eq!(schema.fields[1].storage_affinity, "INTEGER");
     assert_eq!(schema.fields[2].storage_affinity, "BLOB");
@@ -480,7 +493,9 @@ fn unicode_and_quoted_identifiers_are_validated_not_interpolated() {
         other => panic!("expected BlobRef, got {other:?}"),
     };
     assert_eq!(
-        source.read_blob(&blob_id, 0, payload.len()).expect("read quoted blob"),
+        source
+            .read_blob(&blob_id, 0, payload.len())
+            .expect("read quoted blob"),
         payload
     );
 
@@ -511,7 +526,13 @@ fn unicode_and_quoted_identifiers_are_validated_not_interpolated() {
         Err(ServiceError::InvalidArgument(_))
     ));
 
-    assert_eq!(source.count_rows(&dataset, None, None).expect("count").exact, Some(1));
+    assert_eq!(
+        source
+            .count_rows(&dataset, None, None)
+            .expect("count")
+            .exact,
+        Some(1)
+    );
     let after = source
         .fetch_page(&dataset, None, 10, &[], None, None)
         .expect("table still intact");
@@ -527,9 +548,7 @@ fn immutable_uri_encodes_special_characters_and_opens_unicode_paths() {
     );
 
     let temp = tempdir().expect("tempdir");
-    let path = temp
-        .path()
-        .join("b%25 #中文.db");
+    let path = temp.path().join("b%25 #中文.db");
     let writer = Connection::open(&path).expect("open special path");
     writer
         .execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1), (2);")
@@ -537,7 +556,10 @@ fn immutable_uri_encodes_special_characters_and_opens_unicode_paths() {
     drop(writer);
     let source = source_for(&path, ViewMode::MainOnly);
     assert_eq!(
-        source.count_rows(&DatasetId::new("t"), None, None).expect("count").exact,
+        source
+            .count_rows(&DatasetId::new("t"), None, None)
+            .expect("count")
+            .exact,
         Some(2)
     );
 }
@@ -688,7 +710,10 @@ fn sqlcipher_open_decrypts_read_only_and_rejects_wrong_key() {
 
     // Write statement must be denied by read-only authorizer installed after decryption.
     let write_err = source.execute_readonly_sql("DELETE FROM vault", 10);
-    assert!(write_err.is_err(), "write must be denied on decrypted SQLCipher source");
+    assert!(
+        write_err.is_err(),
+        "write must be denied on decrypted SQLCipher source"
+    );
 
     drop(source);
     assert_eq!(
@@ -783,4 +808,752 @@ fn v3_05_readonly_sql_deadline_interrupts_slow_recursive_query_and_lock_wait() {
         .execute_readonly_sql("SELECT id FROM t", 10)
         .expect("subsequent normal query must succeed after lock release");
     assert_eq!(after.rows.len(), 1);
+}
+
+#[test]
+fn progress_handler_cleared_after_fetch_does_not_interrupt_subsequent_schema() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("switch_table.db");
+    {
+        let conn = Connection::open(&db_path).expect("create db");
+        conn.execute_batch(
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v TEXT);
+             CREATE TABLE t2 (id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO t1 VALUES (1, 'a'), (2, 'b');
+             INSERT INTO t2 VALUES (1, 'x');",
+        )
+        .expect("seed");
+    }
+
+    let source =
+        SqliteSource::open(SourceId::new("switch"), &db_path, ViewMode::MainWithWal).expect("open");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let page = source
+        .fetch_page(
+            &DatasetId::new("t1"),
+            None,
+            10,
+            &[],
+            Some(Arc::clone(&cancel)),
+            None,
+        )
+        .expect("fetch t1");
+    assert_eq!(page.rows.len(), 2);
+
+    // Simulates queryController cancelling the previous QueryId when user switches datasets.
+    cancel.store(true, Ordering::Relaxed);
+
+    // Switching to another table must NOT be interrupted by the finished query's cancel flag.
+    let schema = source
+        .schema(&DatasetId::new("t2"))
+        .expect("schema(t2) must not be interrupted by previous query cancel flag");
+    assert_eq!(schema.fields.len(), 2);
+}
+
+#[test]
+fn n02_wal_only_table_schema_overlay_recovers_columns_in_main_only_mode() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("wal_new_overlay.db");
+    let writer = Connection::open(&path).expect("open writer");
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL; \
+             PRAGMA wal_autocheckpoint = 0; \
+             PRAGMA secure_delete = OFF; \
+             CREATE TABLE base (id INTEGER PRIMARY KEY, body TEXT); \
+             INSERT INTO base (id, body) VALUES (1, 'BASE_ROW'); \
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .expect("base setup");
+    writer
+        .execute_batch(
+            "CREATE TABLE wal_new (id INTEGER PRIMARY KEY, secret TEXT, note TEXT); \
+             INSERT INTO wal_new (id, secret, note) VALUES (1, 'WAL_NEW_OLD_AAAA', 'old-note'); \
+             UPDATE wal_new SET secret = 'WAL_NEW_LIVE_BBBB' WHERE id = 1;",
+        )
+        .expect("wal-only setup");
+
+    // Zero-copy MainOnly cannot see WAL-only tables through SQLite SQL.
+    let source = source_for(&path, ViewMode::MainOnly);
+    let (table_map, pk_columns) = build_page_table_map_with_pk(&path, &source, None);
+    let (_, (name, columns)) = table_map
+        .iter()
+        .find(|(_, (name, _))| name == "wal_new")
+        .unwrap_or_else(|| panic!("wal_new not discovered in table map: {table_map:?}"));
+    assert_eq!(name, "wal_new");
+    assert_eq!(
+        columns.as_slice(),
+        &["id".to_string(), "secret".to_string(), "note".to_string()]
+    );
+    assert!(
+        pk_columns
+            .get("wal_new")
+            .is_some_and(|cols| cols.contains(&0)),
+        "payload parser must discover INTEGER PRIMARY KEY column: {pk_columns:?}"
+    );
+
+    let report = recover_deleted_report_filtered_with_pk_columns(
+        &path,
+        64,
+        10,
+        Some("WAL_NEW_OLD_AAAA"),
+        Some(&table_map),
+        Some(&pk_columns),
+        None,
+    )
+    .expect("recover wal-only record");
+    let record = report
+        .records
+        .iter()
+        .find(|record| {
+            record
+                .fields
+                .iter()
+                .any(|field| field.value.contains("WAL_NEW_OLD_AAAA"))
+        })
+        .unwrap_or_else(|| panic!("expected WAL-only record, got {:?}", report.records));
+    assert_eq!(record.table_name.as_deref(), Some("wal_new"));
+    let field_names: Vec<&str> = record
+        .fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect();
+    assert_eq!(field_names, vec!["id", "secret", "note"]);
+    assert!(!field_names.iter().any(|name| name.starts_with("col_")));
+    assert!(
+        table_map
+            .get(&record.page_number)
+            .is_some_and(|(name, _)| name == "wal_new"),
+        "record page must be mapped to wal_new: {table_map:?}"
+    );
+    drop(writer);
+}
+
+#[test]
+fn n03_checkpointed_freeblock_recovers_structured_record_with_table_name() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("freeblock_structured.db");
+    {
+        let conn = Connection::open(&path).expect("open writer");
+        conn.execute_batch(
+            "PRAGMA page_size = 4096; \
+             PRAGMA secure_delete = OFF; \
+             CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); \
+             INSERT INTO notes (id, body) VALUES (1, 'DELETED_ROW_ONE_XYZred'); \
+             INSERT INTO notes (id, body) VALUES (2, 'KEPT_ROW_TWO'); \
+             INSERT INTO notes (id, body) VALUES (3, 'DELETED_ROW_TWO_XYZblue'); \
+             DELETE FROM notes WHERE id IN (1, 3);",
+        )
+        .expect("setup freeblocks");
+    }
+    let source = source_for(&path, ViewMode::MainWithWal);
+    let table_map = build_page_table_map(&path, &source, None);
+    assert!(table_map.values().any(|(name, _)| name == "notes"));
+    let pk_columns = source.integer_primary_key_columns().unwrap_or_default();
+    let report = recover_deleted_report_filtered_with_pk_columns(
+        &path,
+        64,
+        100,
+        Some("DELETED_ROW_ONE_XYZred"),
+        Some(&table_map),
+        Some(&pk_columns),
+        None,
+    )
+    .expect("recover freeblock records");
+    assert!(
+        report.records.iter().any(|record| {
+            record.region_kind == "Freeblock"
+                && record.table_name.as_deref() == Some("notes")
+                && record
+                    .fields
+                    .iter()
+                    .any(|field| field.value.contains("DELETED_ROW_ONE_XYZred"))
+        }),
+        "expected structured Freeblock record for notes, got {:?}",
+        report.records
+    );
+}
+
+#[test]
+fn n06_sqlite_master_old_wal_frame_is_not_emitted_as_structured_record() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("master_old_frame.db");
+    let writer = Connection::open(&path).expect("open writer");
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL; \
+             PRAGMA wal_autocheckpoint = 0; \
+             CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); \
+             PRAGMA wal_checkpoint(TRUNCATE); \
+             CREATE TABLE old_tbl (id INTEGER PRIMARY KEY, body TEXT); \
+             INSERT INTO old_tbl (id, body) VALUES (1, 'OLD_TABLE_ROW_AAAA'); \
+             CREATE TABLE second_tbl (id INTEGER PRIMARY KEY, body TEXT); \
+             INSERT INTO second_tbl (id, body) VALUES (1, 'SECOND_TABLE_ROW_BBBB');",
+        )
+        .expect("setup superseded schema frame");
+    let source = source_for(&path, ViewMode::MainWithWal);
+    let table_map = build_page_table_map(&path, &source, None);
+    assert!(table_map.values().any(|(name, _)| name == "t"));
+    assert!(table_map.values().any(|(name, _)| name == "old_tbl"));
+    assert!(table_map.values().any(|(name, _)| name == "second_tbl"));
+    let pk_columns = source.integer_primary_key_columns().unwrap_or_default();
+    let report = recover_deleted_report_filtered_with_pk_columns(
+        &path,
+        64,
+        100,
+        None,
+        Some(&table_map),
+        Some(&pk_columns),
+        None,
+    )
+    .expect("recover old WAL frames");
+    assert!(
+        report.wal_old_frames_scanned >= 1,
+        "expected at least one superseded WAL frame"
+    );
+    assert!(
+        report
+            .records
+            .iter()
+            .all(|record| record.page_number != 1 && record.table_name.is_some()),
+        "sqlite_master page 1 old frame must not emit structured records: {:?}",
+        report.records
+    );
+    drop(writer);
+}
+
+#[test]
+fn n05_targeted_recovery_finds_table_and_rowid_despite_unrelated_noise() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("targeted_lookup.db");
+    let writer = Connection::open(&path).expect("open writer");
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL; \
+             PRAGMA wal_autocheckpoint = 0; \
+             CREATE TABLE noise (id INTEGER PRIMARY KEY, body TEXT); \
+             CREATE TABLE ZASSET (id INTEGER PRIMARY KEY, body TEXT); \
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .expect("schema setup");
+    for index in 0..4 {
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO noise (id, body) VALUES (1, ?1)",
+                [format!("NOISE_OLD_FRAME_{index}")],
+            )
+            .expect("insert noise");
+    }
+    writer
+        .execute(
+            "INSERT INTO ZASSET (id, body) VALUES (42, 'TARGET_OLD_ZASSET_42')",
+            [],
+        )
+        .expect("insert target old frame");
+    writer
+        .execute(
+            "UPDATE ZASSET SET body = 'TARGET_LIVE_ZASSET_42' WHERE id = 42",
+            [],
+        )
+        .expect("supersede target frame");
+
+    let source = source_for(&path, ViewMode::MainWithWal);
+    let (table_map, pk_columns) = build_page_table_map_with_pk(&path, &source, None);
+    let report = recover_deleted_report_targeted(
+        &path,
+        64,
+        1,
+        None,
+        Some("zasset"),
+        Some(42),
+        Some(&table_map),
+        Some(&pk_columns),
+        None,
+    )
+    .expect("targeted recovery");
+    assert_eq!(
+        report.records.len(),
+        1,
+        "expected exactly one targeted record, got {:?}",
+        report.records
+    );
+    let record = &report.records[0];
+    assert_eq!(record.table_name.as_deref(), Some("ZASSET"));
+    assert_eq!(record.rowid, 42);
+    assert_eq!(record.region_kind, "WalOldFrame");
+    assert!(
+        record
+            .fields
+            .iter()
+            .any(|field| field.value.contains("TARGET_OLD_ZASSET_42")),
+        "target record must contain old body: {:?}",
+        record.fields
+    );
+    // The public untargeted filtered entry point stays compatible.
+    let _ = recover_deleted_report_filtered(&path, 1, 1, None, Some(&table_map));
+    drop(writer);
+}
+
+#[test]
+fn n13_merged_freeblock_recovers_adjacent_two_column_rows() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("n13_merged_two.db");
+    {
+        let conn = Connection::open(&path).expect("open writer");
+        conn.execute_batch(
+            "PRAGMA page_size = 4096; \
+             PRAGMA secure_delete = OFF; \
+             CREATE TABLE merged_two (id INTEGER PRIMARY KEY, body TEXT); \
+             INSERT INTO merged_two (id, body) VALUES \
+               (1, 'N13_TWO_KEEP_ONE'), \
+               (2, 'N13_TWO_ADJ_ROW_TWO'), \
+               (3, 'N13_TWO_ADJ_ROW_THREE'), \
+               (4, 'N13_TWO_KEEP_FOUR'); \
+             DELETE FROM merged_two WHERE id IN (2, 3);",
+        )
+        .expect("setup merged two");
+    }
+    let source = source_for(&path, ViewMode::MainWithWal);
+    let (table_map, pk_columns) = build_page_table_map_with_pk(&path, &source, None);
+    let report = recover_deleted_report_filtered_with_pk_columns(
+        &path,
+        64,
+        100,
+        None,
+        Some(&table_map),
+        Some(&pk_columns),
+        None,
+    )
+    .expect("recover merged two");
+    let records: Vec<_> = report
+        .records
+        .iter()
+        .filter(|record| {
+            record.table_name.as_deref() == Some("merged_two") && record.region_kind == "Freeblock"
+        })
+        .collect();
+    let row_two = records
+        .iter()
+        .find(|record| {
+            record
+                .fields
+                .iter()
+                .any(|field| field.name == "body" && field.value == "N13_TWO_ADJ_ROW_TWO")
+        })
+        .unwrap_or_else(|| panic!("missing row two, got {records:?}"));
+    assert!(
+        row_two.rowid == 2 || row_two.rowid == -1,
+        "row two rowid must be true 2 or overwritten -1, got {}",
+        row_two.rowid
+    );
+    let row_three = records
+        .iter()
+        .find(|record| {
+            record
+                .fields
+                .iter()
+                .any(|field| field.name == "body" && field.value == "N13_TWO_ADJ_ROW_THREE")
+        })
+        .unwrap_or_else(|| panic!("missing row three, got {records:?}"));
+    assert!(
+        row_three.rowid == 3 || row_three.rowid == -1,
+        "row three rowid must be true 3 or overwritten -1, got {}",
+        row_three.rowid
+    );
+    assert!(
+        records.len() >= 2,
+        "merged two-cell freeblock must recover both rows: {records:?}"
+    );
+    for record in &records {
+        for field in &record.fields {
+            assert!(
+                !field.value.contains('\0'),
+                "garbled NUL in recovered field: {:?}",
+                record.fields
+            );
+            assert!(
+                !(field.value.contains("N13_TWO_ADJ_ROW_TWO")
+                    && field.value.contains("N13_TWO_ADJ_ROW_THREE")),
+                "cross-row concatenation in recovered field: {:?}",
+                record.fields
+            );
+        }
+    }
+}
+
+#[test]
+fn n13_merged_freeblock_recovers_adjacent_three_column_rows() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("n13_merged_three.db");
+    {
+        let conn = Connection::open(&path).expect("open writer");
+        conn.execute_batch(
+            "PRAGMA page_size = 4096; \
+             PRAGMA secure_delete = OFF; \
+             CREATE TABLE merged_three (id INTEGER PRIMARY KEY, body TEXT, tag TEXT); \
+             INSERT INTO merged_three (id, body, tag) VALUES \
+               (1, 'N13_THREE_KEEP_ONE', 'KEEP_TAG'), \
+               (2, 'N13_THREE_ROW_TWO', 'TAG_TWO'), \
+               (3, 'N13_THREE_ROW_THREE', 'TAG_THREE'), \
+               (4, 'N13_THREE_ROW_FOUR', 'TAG_FOUR'), \
+               (5, 'N13_THREE_KEEP_FIVE', 'KEEP_TAG'); \
+             DELETE FROM merged_three WHERE id IN (2, 3, 4);",
+        )
+        .expect("setup merged three");
+    }
+    let source = source_for(&path, ViewMode::MainWithWal);
+    let (table_map, pk_columns) = build_page_table_map_with_pk(&path, &source, None);
+    let report = recover_deleted_report_filtered_with_pk_columns(
+        &path,
+        64,
+        100,
+        None,
+        Some(&table_map),
+        Some(&pk_columns),
+        None,
+    )
+    .expect("recover merged three");
+    let records: Vec<_> = report
+        .records
+        .iter()
+        .filter(|record| {
+            record.table_name.as_deref() == Some("merged_three")
+                && record.region_kind == "Freeblock"
+        })
+        .collect();
+    let expected = [
+        (2i64, "N13_THREE_ROW_TWO", "TAG_TWO"),
+        (3i64, "N13_THREE_ROW_THREE", "TAG_THREE"),
+        (4i64, "N13_THREE_ROW_FOUR", "TAG_FOUR"),
+    ];
+    for (rowid, body, tag) in expected {
+        let record = records
+            .iter()
+            .find(|record| {
+                record
+                    .fields
+                    .iter()
+                    .any(|field| field.name == "body" && field.value == body)
+            })
+            .unwrap_or_else(|| panic!("missing row {body} in {records:?}"));
+        assert!(
+            record.rowid == rowid || record.rowid == -1,
+            "row {rowid} rowid must be true rowid or overwritten -1, got {}",
+            record.rowid
+        );
+        let field = |name: &str| {
+            record
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .map(|field| field.value.as_str())
+        };
+        assert_eq!(field("body"), Some(body));
+        assert_eq!(field("tag"), Some(tag));
+        for recovered in &record.fields {
+            assert!(
+                !recovered.value.contains('\0'),
+                "garbled NUL in recovered field: {recovered:?}"
+            );
+            assert!(
+                !recovered.value.contains("N13_THREE_ROW_TWO") || body == "N13_THREE_ROW_TWO",
+                "cross-row concatenation in recovered field: {recovered:?}"
+            );
+        }
+    }
+    assert!(
+        records.iter().all(|record| record
+            .fields
+            .iter()
+            .all(|field| !field.value.contains('\0'))),
+        "no NUL concatenation allowed: {records:?}"
+    );
+}
+
+#[test]
+fn n13_single_column_merged_freeblock_rejects_concatenated_pseudo_record() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("n13_single_col.db");
+    {
+        let conn = Connection::open(&path).expect("open writer");
+        conn.execute_batch(
+            "PRAGMA page_size = 4096; \
+             PRAGMA secure_delete = OFF; \
+             CREATE TABLE single_col (val TEXT); \
+             INSERT INTO single_col (val) VALUES \
+               ('N13_SINGLE_KEEP'), \
+               ('N13_SINGLE_ALPHA'), \
+               ('N13_SINGLE_BETA'); \
+             DELETE FROM single_col WHERE rowid IN (2, 3);",
+        )
+        .expect("setup single col");
+    }
+    let source = source_for(&path, ViewMode::MainWithWal);
+    let (table_map, pk_columns) = build_page_table_map_with_pk(&path, &source, None);
+    let report = recover_deleted_report_filtered_with_pk_columns(
+        &path,
+        64,
+        100,
+        None,
+        Some(&table_map),
+        Some(&pk_columns),
+        None,
+    )
+    .expect("recover single col");
+    let records: Vec<_> = report
+        .records
+        .iter()
+        .filter(|record| record.table_name.as_deref() == Some("single_col"))
+        .collect();
+    let has_clean_single = records.iter().any(|record| {
+        record.fields.len() == 1
+            && record.fields[0].value == "N13_SINGLE_BETA"
+            && record.rowid == 3
+            && record.region_kind == "UnallocatedGap"
+    });
+    assert!(
+        has_clean_single,
+        "expected intact single-column row with real rowid, got {records:?}"
+    );
+    for record in &records {
+        for field in &record.fields {
+            assert!(
+                !field.value.contains('\0'),
+                "NUL byte leaked into recovered text: {record:?}"
+            );
+            assert!(
+                !field.value.contains('\u{11}'),
+                "control byte leaked into recovered text: {record:?}"
+            );
+            assert!(
+                !(field.value.contains("N13_SINGLE_ALPHA")
+                    && field.value.contains("N13_SINGLE_BETA")),
+                "concatenated pseudo-record leaked: {record:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn n13_unallocated_gap_recovers_intact_rows_with_real_rowids() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("n13_gap.db");
+    {
+        let conn = Connection::open(&path).expect("open writer");
+        conn.execute_batch(
+            "PRAGMA page_size = 4096; \
+             PRAGMA secure_delete = OFF; \
+             CREATE TABLE gap_rows (id INTEGER PRIMARY KEY, body TEXT);",
+        )
+        .expect("create gap table");
+        for id in 1..=20i64 {
+            conn.execute(
+                "INSERT INTO gap_rows (id, body) VALUES (?1, ?2)",
+                rusqlite::params![
+                    id,
+                    format!("N13_GAP_ROW_{id:02}_PADDING_{}", "X".repeat(100))
+                ],
+            )
+            .expect("insert gap row");
+        }
+        conn.execute("DELETE FROM gap_rows WHERE id IN (19, 20)", [])
+            .expect("delete last rows into unallocated gap");
+    }
+    let source = source_for(&path, ViewMode::MainWithWal);
+    let (table_map, pk_columns) = build_page_table_map_with_pk(&path, &source, None);
+    let report = recover_deleted_report_filtered_with_pk_columns(
+        &path,
+        64,
+        100,
+        None,
+        Some(&table_map),
+        Some(&pk_columns),
+        None,
+    )
+    .expect("recover gap rows");
+    for rowid in [19i64, 20i64] {
+        let marker = format!("N13_GAP_ROW_{rowid:02}_PADDING_");
+        let record = report
+            .records
+            .iter()
+            .find(|record| {
+                record.table_name.as_deref() == Some("gap_rows")
+                    && record.region_kind == "UnallocatedGap"
+                    && record
+                        .fields
+                        .iter()
+                        .any(|field| field.value.contains(&marker))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing UnallocatedGap row {rowid}, got {:?}",
+                    report.records
+                )
+            });
+        assert!(
+            record.rowid == rowid || record.rowid == -1,
+            "UnallocatedGap row {rowid} rowid must be true or overwritten -1, got {}",
+            record.rowid
+        );
+        assert_eq!(record.wal_frame_index, None);
+    }
+}
+
+#[test]
+fn n13_single_column_real_record_is_non_trivial() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("n13_real.db");
+    {
+        let conn = Connection::open(&path).expect("open writer");
+        conn.execute_batch(
+            "PRAGMA page_size = 4096; \
+             PRAGMA secure_delete = OFF; \
+             CREATE TABLE real_rows (v REAL); \
+             INSERT INTO real_rows (v) VALUES (1.5), (7.25); \
+             DELETE FROM real_rows WHERE rowid = 2;",
+        )
+        .expect("setup real rows");
+    }
+    let source = source_for(&path, ViewMode::MainWithWal);
+    let (table_map, pk_columns) = build_page_table_map_with_pk(&path, &source, None);
+    let report = recover_deleted_report_filtered_with_pk_columns(
+        &path,
+        64,
+        100,
+        None,
+        Some(&table_map),
+        Some(&pk_columns),
+        None,
+    )
+    .expect("recover real row");
+    let record = report
+        .records
+        .iter()
+        .find(|record| {
+            record.table_name.as_deref() == Some("real_rows")
+                && record
+                    .fields
+                    .iter()
+                    .any(|field| field.name == "v" && field.value == "7.25")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected recovered nonzero finite REAL value, got {:?}",
+                report.records
+            )
+        });
+    assert_eq!(record.fields[0].name, "v");
+    assert_eq!(record.fields[0].value, "7.25");
+}
+
+#[test]
+fn n14_parse_create_table_schema_handles_table_level_primary_key_aliases() {
+    let simple = crate::parse_create_table_schema(
+        "CREATE TABLE wal_complex (id2 INTEGER, note TEXT, PRIMARY KEY(id2))",
+    )
+    .expect("parse table-level pk");
+    assert_eq!(simple.integer_pk, Some(0));
+    assert_eq!(simple.columns, vec!["id2", "note"]);
+
+    let named = crate::parse_create_table_schema(
+        "CREATE TABLE t (a INT, b INTEGER, CONSTRAINT pk_t PRIMARY KEY (\"b\" ASC), c TEXT)",
+    )
+    .expect("parse named constraint pk");
+    assert_eq!(named.integer_pk, Some(1));
+
+    let composite = crate::parse_create_table_schema(
+        "CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY KEY (a, b))",
+    )
+    .expect("parse composite pk");
+    assert_eq!(composite.integer_pk, None);
+
+    let desc = crate::parse_create_table_schema(
+        "CREATE TABLE t (a INTEGER, b TEXT, PRIMARY KEY (a DESC))",
+    )
+    .expect("parse desc pk");
+    assert_eq!(desc.integer_pk, None);
+
+    let without_rowid = crate::parse_create_table_schema(
+        "CREATE TABLE t (a INTEGER, b TEXT, PRIMARY KEY (a)) WITHOUT ROWID",
+    )
+    .expect("parse without rowid pk");
+    assert_eq!(without_rowid.integer_pk, None);
+
+    let not_integer =
+        crate::parse_create_table_schema("CREATE TABLE t (a INT, b TEXT, PRIMARY KEY (a))")
+            .expect("parse INT type pk");
+    assert_eq!(not_integer.integer_pk, None);
+}
+
+#[test]
+fn n14_wal_table_level_primary_key_alias_matches_zero_copy_and_working_copy() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("n14_wal_complex.db");
+    let writer = Connection::open(&path).expect("open writer");
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL; \
+             PRAGMA wal_autocheckpoint = 0; \
+             PRAGMA secure_delete = OFF; \
+             CREATE TABLE base (id INTEGER PRIMARY KEY, body TEXT); \
+             INSERT INTO base (id, body) VALUES (1, 'BASE_ROW'); \
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .expect("base setup");
+    writer
+        .execute_batch(
+            "CREATE TABLE wal_complex (id2 INTEGER, note TEXT, PRIMARY KEY(id2)); \
+             INSERT INTO wal_complex (id2, note) VALUES (1, 'N14_WAL_COMPLEX_OLD_AAAA'); \
+             UPDATE wal_complex SET note = 'N14_WAL_COMPLEX_LIVE_BBBB' WHERE id2 = 1;",
+        )
+        .expect("wal complex setup");
+
+    let modes = [ViewMode::MainOnly, ViewMode::MainWithWal];
+    for mode in modes {
+        let source = source_for(&path, mode.clone());
+        let (table_map, pk_columns) = build_page_table_map_with_pk(&path, &source, None);
+        assert!(
+            pk_columns
+                .get("wal_complex")
+                .is_some_and(|columns| columns.contains(&0)),
+            "mode {mode:?} must discover table-level INTEGER PRIMARY KEY alias: {pk_columns:?}"
+        );
+        let report = recover_deleted_report_filtered_with_pk_columns(
+            &path,
+            64,
+            10,
+            Some("N14_WAL_COMPLEX_OLD_AAAA"),
+            Some(&table_map),
+            Some(&pk_columns),
+            None,
+        )
+        .expect("recover wal_complex old frame");
+        let record = report
+            .records
+            .iter()
+            .find(|record| {
+                record
+                    .fields
+                    .iter()
+                    .any(|field| field.value.contains("N14_WAL_COMPLEX_OLD_AAAA"))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "mode {mode:?} expected wal_complex old record, got {:?}",
+                    report.records
+                )
+            });
+        let id2 = record
+            .fields
+            .iter()
+            .find(|field| field.name == "id2")
+            .map(|field| field.value.as_str());
+        assert_eq!(
+            id2,
+            Some("1"),
+            "mode {mode:?} must recover id2 rowid alias for NULL storage, got {:?}",
+            record.fields
+        );
+    }
+    drop(writer);
 }

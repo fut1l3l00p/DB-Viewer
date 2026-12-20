@@ -154,7 +154,10 @@ pub fn decode_protobuf_wire_budgeted(
                 let (preview, value) = if !children.is_empty() {
                     let suffix = if child_truncated { " [已截断]" } else { "" };
                     (
-                        Some(format!("nested message ({} fields){suffix}", children.len())),
+                        Some(format!(
+                            "nested message ({} fields){suffix}",
+                            children.len()
+                        )),
                         None,
                     )
                 } else if let Ok(s) = std::str::from_utf8(slice) {
@@ -260,7 +263,11 @@ pub fn protobuf_to_tree(data: &[u8]) -> Option<TreeNode> {
         }
     }
     let mut children: Vec<TreeNode> = nodes.iter().map(convert).collect();
-    let suffix = if truncated { " [节点/文本预算已截断]" } else { "" };
+    let suffix = if truncated {
+        " [节点/文本预算已截断]"
+    } else {
+        ""
+    };
     if truncated {
         children.push(TreeNode {
             key: "[truncated]".to_string(),
@@ -345,10 +352,18 @@ fn decode_blob_chain_budgeted(
             } else {
                 decode_blob_chain_budgeted(&inflated, max_depth - 1, node_budget)
             };
-            let suffix = if truncated { " [已达解压预算上限，已截断]" } else { "" };
+            let suffix = if truncated {
+                " [已达解压预算上限，已截断]"
+            } else {
+                ""
+            };
             out.push(DecodeNode {
                 kind: "gzip".to_string(),
-                label: format!("Gzip 解压 ({} B → {} B){suffix}", data.len(), inflated.len()),
+                label: format!(
+                    "Gzip 解压 ({} B → {} B){suffix}",
+                    data.len(),
+                    inflated.len()
+                ),
                 offset: 0,
                 len: data.len() as u64,
                 preview: Some(format!("{} bytes{suffix}", inflated.len())),
@@ -361,16 +376,25 @@ fn decode_blob_chain_budgeted(
 
     // 2. Zlib (bounded against zip bombs)
     if data.len() >= 2 && data[0] == 0x78 && matches!(data[1], 0x01 | 0x5e | 0x9c | 0xda) {
-        if let Some((inflated, truncated)) = bounded_decompress(ZlibDecoder::new(data), data.len()) {
+        if let Some((inflated, truncated)) = bounded_decompress(ZlibDecoder::new(data), data.len())
+        {
             let children = if truncated {
                 Vec::new()
             } else {
                 decode_blob_chain_budgeted(&inflated, max_depth - 1, node_budget)
             };
-            let suffix = if truncated { " [已达解压预算上限，已截断]" } else { "" };
+            let suffix = if truncated {
+                " [已达解压预算上限，已截断]"
+            } else {
+                ""
+            };
             out.push(DecodeNode {
                 kind: "zlib".to_string(),
-                label: format!("Zlib 解压 ({} B → {} B){suffix}", data.len(), inflated.len()),
+                label: format!(
+                    "Zlib 解压 ({} B → {} B){suffix}",
+                    data.len(),
+                    inflated.len()
+                ),
                 offset: 0,
                 len: data.len() as u64,
                 preview: Some(format!("{} bytes{suffix}", inflated.len())),
@@ -420,8 +444,7 @@ fn decode_blob_chain_budgeted(
         {
             if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
                 if !decoded.is_empty() && decoded.len() <= MAX_DECOMPRESSED_BYTES {
-                    let children =
-                        decode_blob_chain_budgeted(&decoded, max_depth - 1, node_budget);
+                    let children = decode_blob_chain_budgeted(&decoded, max_depth - 1, node_budget);
                     out.push(DecodeNode {
                         kind: "base64".to_string(),
                         label: format!("Base64 解码 ({} B → {} B)", data.len(), decoded.len()),
@@ -444,7 +467,11 @@ fn decode_blob_chain_budgeted(
     if let Some((pb_nodes, truncated)) =
         decode_protobuf_wire_budgeted(data, max_depth, node_budget, &mut pb_text_budget)
     {
-        let suffix = if truncated { " [节点/文本预算已截断]" } else { "" };
+        let suffix = if truncated {
+            " [节点/文本预算已截断]"
+        } else {
+            ""
+        };
         out.push(DecodeNode {
             kind: "protobuf".to_string(),
             label: format!("Protobuf 消息 ({} 个字段){suffix}", pb_nodes.len()),
@@ -459,7 +486,10 @@ fn decode_blob_chain_budgeted(
 
     // 6. Plain UTF-8 text
     if let Ok(text) = std::str::from_utf8(data) {
-        if !text.bytes().any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t') {
+        if !text
+            .bytes()
+            .any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
+        {
             out.push(DecodeNode {
                 kind: "utf8".to_string(),
                 label: format!("UTF-8 文本 ({} B)", data.len()),
@@ -500,7 +530,10 @@ mod tests {
         assert_eq!(chain[0].children.len(), 1);
         assert_eq!(chain[0].children[0].kind, "protobuf");
         assert_eq!(chain[0].children[0].children.len(), 2);
-        assert_eq!(chain[0].children[0].children[0].value.as_deref(), Some("hello"));
+        assert_eq!(
+            chain[0].children[0].children[0].value.as_deref(),
+            Some("hello")
+        );
     }
 
     #[test]
@@ -522,10 +555,7 @@ mod tests {
     }
 
     fn count_all_nodes(nodes: &[DecodeNode]) -> usize {
-        nodes
-            .iter()
-            .map(|n| 1 + count_all_nodes(&n.children))
-            .sum()
+        nodes.iter().map(|n| 1 + count_all_nodes(&n.children)).sum()
     }
 
     #[test]
@@ -572,7 +602,7 @@ mod tests {
         // '#' (0x23) has wire_type=3 so it will never be misparsed as a nested protobuf message.
         let big = vec![b'#'; 50_000];
         let mut pb = vec![0x0a]; // field #1 len-delim
-        // varint encode 50_000 = 0xC350 -> 0xd0, 0x86, 0x03
+                                 // varint encode 50_000 = 0xC350 -> 0xd0, 0x86, 0x03
         pb.extend_from_slice(&[0xd0, 0x86, 0x03]);
         pb.extend_from_slice(&big);
 
@@ -585,7 +615,11 @@ mod tests {
 
         // V3-08: protobuf_to_tree must also surface truncation metadata.
         let tree = protobuf_to_tree(&pb).expect("protobuf_to_tree");
-        assert!(tree.display_value.contains("已截断"), "got: {}", tree.display_value);
+        assert!(
+            tree.display_value.contains("已截断"),
+            "got: {}",
+            tree.display_value
+        );
         assert!(tree.children.iter().any(|c| c.value_type == "truncated"));
     }
 }

@@ -1,12 +1,12 @@
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use forensic_db_core::CoreService;
 use forensic_db_service::{
-    CellValue, DatasetId, DatasetKind, HashState, OpenMode, QueryRequest, RawTarget, Service,
-    ViewMode,
+    BlobExportMode, CellValue, DatasetId, DatasetKind, ExportFormat, ExportOptions, HashState,
+    OpenMode, QueryRequest, RawTarget, Service, SortDir, SortSpec, ViewMode,
 };
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
@@ -491,10 +491,8 @@ fn filter_query_on_wal_sqlite_pushdown_and_validation() {
     assert_eq!(ids, vec![11, 12, 13, 14, 15]);
 
     let session = service.session_log(Some(&info.id)).expect("session log");
-    assert!(session
-        .iter()
-        .any(|event| event.kind == "filter"
-            && event.meta.get("expr").map(String::as_str) == Some("id >= 11")));
+    assert!(session.iter().any(|event| event.kind == "filter"
+        && event.meta.get("expr").map(String::as_str) == Some("id >= 11")));
 
     let invalid_query = service.query(QueryRequest {
         source_id: info.id.clone(),
@@ -522,7 +520,9 @@ fn filter_query_on_wal_sqlite_pushdown_and_validation() {
             tz_offset_secs: None,
         })
         .expect("query filtered main-only");
-    let count_main = service.count(&query_main).expect("count filtered main-only");
+    let count_main = service
+        .count(&query_main)
+        .expect("count filtered main-only");
     assert_eq!(count_main.exact, Some(0));
     let page_main = service
         .fetch(&query_main, None, 20)
@@ -612,7 +612,6 @@ fn filter_query_on_plist_streams_and_counts_type_mismatches() {
     service.close(&info.id).expect("close");
     assert_unchanged(&path, &before);
 }
-
 
 mod m3_wiring_tests {
     use std::fs;
@@ -876,4 +875,706 @@ mod m3_wiring_tests {
         assert_eq!(sha256_file(&evidence), before_hash);
         assert_eq!(mtime(&evidence), before_mtime);
     }
+}
+
+#[test]
+fn n02_zero_copy_wal_only_table_recovery_resolves_table_and_real_columns() {
+    let work = tempdir().expect("workdir");
+    let sidecar = tempdir().expect("sidecar");
+    let db_path = work.path().join("n02_wal_only.sqlite");
+    let _writer = Connection::open(&db_path).expect("open writer");
+    _writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             PRAGMA secure_delete = OFF;
+             CREATE TABLE base (id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO base (id, body) VALUES (1, 'BASE_SEED');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .expect("seed base db");
+    // Create and mutate a table entirely in the WAL so it is absent from the main DB.
+    _writer
+        .execute_batch(
+            "CREATE TABLE wal_new (id INTEGER PRIMARY KEY, tombstone TEXT);
+             INSERT INTO wal_new (id, tombstone) VALUES (1, 'ZERO_COPY_OLD_WAL_NEW_MARKER');
+             UPDATE wal_new SET tombstone = 'ZERO_COPY_LIVE_VALUE' WHERE id = 1;",
+        )
+        .expect("seed wal-only table");
+    let wal_path = work.path().join("n02_wal_only.sqlite-wal");
+    assert!(
+        wal_path.is_file() && fs::metadata(&wal_path).expect("wal meta").len() > 0,
+        "expected non-empty uncheckpointed -wal companion"
+    );
+
+    let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+    let info = service
+        .open(&db_path.to_string_lossy(), OpenMode::ZeroCopyImmutable)
+        .expect("open zero-copy immutable");
+
+    let report = service
+        .recover_deleted_report_filtered(&info.id, 64, 10, Some("zero_copy_old_wal_new_marker"))
+        .expect("recover filtered report");
+    let record = report
+        .records
+        .iter()
+        .find(|record| {
+            record.table_name.as_deref() == Some("wal_new")
+                && record
+                    .fields
+                    .iter()
+                    .any(|field| field.value == "ZERO_COPY_OLD_WAL_NEW_MARKER")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected WAL-only table record with table_name=wal_new, got {:?}",
+                report.records
+            )
+        });
+    let field_names: Vec<&str> = record.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        field_names,
+        vec!["id", "tombstone"],
+        "WAL-only table must resolve real column names"
+    );
+    assert!(
+        !field_names
+            .iter()
+            .any(|name| name.is_empty() || name.starts_with("col_")),
+        "columns must not fall back to null/col_N: {field_names:?}"
+    );
+    let id_value = record
+        .fields
+        .iter()
+        .find(|field| field.name == "id")
+        .map(|field| field.value.as_str());
+    assert_eq!(
+        id_value,
+        Some("1"),
+        "overlay-discovered INTEGER PRIMARY KEY column must be merged for recovery"
+    );
+
+    service
+        .close_with_report(&info.id)
+        .expect("close zero-copy source");
+    drop(_writer);
+}
+
+#[test]
+fn n05_targeted_recovery_finds_exact_row_amid_noise_frames() {
+    let work = tempdir().expect("workdir");
+    let sidecar = tempdir().expect("sidecar");
+    let db_path = work.path().join("n05_targeted.sqlite");
+    let _writer = Connection::open(&db_path).expect("open writer");
+    _writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             PRAGMA secure_delete = OFF;
+             CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZNAME TEXT);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO ZASSET (Z_PK, ZNAME) VALUES (1, 'UNRELATED_NOISE_1');
+             UPDATE ZASSET SET ZNAME = 'UNRELATED_NOISE_2' WHERE Z_PK = 1;
+             INSERT INTO ZASSET (Z_PK, ZNAME) VALUES (42, 'ALICE_PHONE_NUMBER');
+             UPDATE ZASSET SET ZNAME = 'ALICE_CURRENT_NUMBER' WHERE Z_PK = 42;
+             UPDATE ZASSET SET ZNAME = 'UNRELATED_NOISE_3' WHERE Z_PK = 1;",
+        )
+        .expect("seed targeted wal history");
+
+    let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+    let info = service
+        .open(
+            &db_path.to_string_lossy(),
+            OpenMode::WorkingCopy { copy_dir: None },
+        )
+        .expect("open source");
+    let report = service
+        .recover_deleted_report_targeted(&info.id, 64, 5, None, Some("ZASSET"), Some(42))
+        .expect("targeted recover");
+    assert!(
+        report.records.iter().all(|record| record.rowid == 42
+            && record
+                .table_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("ZASSET"))),
+        "targeted recovery must only return table=ZASSET rowid=42 records: {:?}",
+        report.records
+    );
+    let target = report
+        .records
+        .iter()
+        .find(|record| {
+            record
+                .fields
+                .iter()
+                .any(|field| field.name == "ZNAME" && field.value == "ALICE_PHONE_NUMBER")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected exact row 42 with ALICE_PHONE_NUMBER, got {:?}",
+                report.records
+            )
+        });
+    assert_eq!(target.rowid, 42);
+    assert_eq!(target.table_name.as_deref(), Some("ZASSET"));
+    assert_eq!(
+        target
+            .fields
+            .iter()
+            .find(|field| field.name == "Z_PK")
+            .map(|field| field.value.as_str()),
+        Some("42")
+    );
+
+    service.close_with_report(&info.id).expect("close source");
+    drop(_writer);
+}
+
+#[test]
+fn n04_large_text_stream_reports_real_row_count_and_pages_final_line() {
+    let work = tempdir().expect("workdir");
+    let sidecar = tempdir().expect("sidecar");
+    let path = work.path().join("n04_large.log");
+    let line_count: u64 = 140_000;
+    let width = 250usize;
+    {
+        let file = File::create(&path).expect("create large log");
+        let mut writer = std::io::BufWriter::new(file);
+        let pad = [b'x'; 250];
+        for idx in 0..line_count {
+            let prefix = format!("LINE_{idx:07}_");
+            writer.write_all(prefix.as_bytes()).expect("write prefix");
+            writer
+                .write_all(&pad[..width - prefix.len()])
+                .expect("write pad");
+            writer.write_all(b"\n").expect("write newline");
+        }
+        writer.flush().expect("flush log");
+    }
+    let file_size = fs::metadata(&path).expect("stat log").len();
+    assert!(
+        file_size > 32 * 1024 * 1024,
+        "fixture must exceed legacy 32 MiB text cap, got {file_size} bytes"
+    );
+
+    let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+    let info = service
+        .open(&path.to_string_lossy(), OpenMode::ZeroCopyImmutable)
+        .expect("open large text source");
+    let datasets = service.list_datasets(&info.id).expect("list datasets");
+    assert_eq!(datasets.len(), 1);
+    assert_eq!(
+        datasets[0].row_count_estimate,
+        Some(line_count),
+        "datasets() must report the real line count instead of the legacy 112598-ish cap"
+    );
+
+    let query_id = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id: datasets[0].id.clone(),
+            filter: None,
+            sort: Vec::new(),
+            page_size: Some(10),
+            tz_offset_secs: None,
+        })
+        .expect("query large text");
+    let final_page = service
+        .fetch(&query_id, Some((line_count - 3).to_string()), 10)
+        .expect("fetch final page");
+    assert_eq!(final_page.rows.len(), 3);
+    assert!(!final_page.has_more);
+    assert_eq!(
+        final_page.total_estimate,
+        Some(line_count),
+        "complete index should expose exact total estimate"
+    );
+    assert_eq!(
+        final_page.rows.last().and_then(|row| row.rowid),
+        Some(line_count as i64)
+    );
+    assert_eq!(
+        final_page.rows.last().and_then(|row| row.values.first()),
+        Some(&CellValue::Int(line_count as i64))
+    );
+    match final_page.rows.last().and_then(|row| row.values.get(1)) {
+        Some(CellValue::Text(text)) => {
+            assert!(
+                text.starts_with("LINE_0139999_"),
+                "unexpected last line: {text}"
+            );
+            assert_eq!(text.len(), width);
+        }
+        other => panic!("unexpected last line cell: {other:?}"),
+    }
+
+    // Fast descending pagination should also start from the true last line.
+    let desc_query = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id: datasets[0].id.clone(),
+            filter: None,
+            sort: vec![SortSpec {
+                field: "line_no".to_string(),
+                dir: SortDir::Desc,
+            }],
+            page_size: Some(2),
+            tz_offset_secs: None,
+        })
+        .expect("descending text query");
+    let desc_page = service
+        .fetch(&desc_query, None, 2)
+        .expect("fetch descending page");
+    assert_eq!(desc_page.rows.len(), 2);
+    assert!(desc_page.has_more);
+    assert_eq!(desc_page.rows[0].rowid, Some(line_count as i64));
+    assert_eq!(desc_page.rows[1].rowid, Some((line_count - 1) as i64));
+
+    // Streaming filter over the >32 MiB file must not drop tail lines.
+    let filter_query = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id: datasets[0].id.clone(),
+            filter: Some("line_no >= 139998".to_string()),
+            sort: Vec::new(),
+            page_size: Some(2),
+            tz_offset_secs: None,
+        })
+        .expect("filtered text query");
+    let filtered_count = service.count(&filter_query).expect("count filtered text");
+    assert_eq!(filtered_count.exact, Some(3));
+    let filtered_first = service
+        .fetch(&filter_query, None, 2)
+        .expect("fetch filtered page 1");
+    assert_eq!(filtered_first.rows.len(), 2);
+    assert!(filtered_first.has_more);
+    let filtered_second = service
+        .fetch(&filter_query, filtered_first.next_cursor.clone(), 2)
+        .expect("fetch filtered page 2");
+    assert_eq!(filtered_second.rows.len(), 1);
+    assert!(!filtered_second.has_more);
+    assert_eq!(filtered_second.rows[0].rowid, Some(line_count as i64));
+
+    // Export must page through the TextStream backend without the legacy text caps.
+    service.wait_hash(&info.id).expect("wait evidence hash");
+    let export_path = work.path().join("n04_export.jsonl");
+    let export_result = service
+        .export(
+            &query_id,
+            ExportFormat::JsonLines,
+            ExportOptions {
+                output_path: Some(export_path.to_string_lossy().into_owned()),
+                include_metadata_header: false,
+                include_decoded_timestamps: false,
+                timezone: "UTC+8".to_string(),
+                blob_mode: BlobExportMode::Skip,
+                limit: Some(3),
+            },
+        )
+        .expect("export text stream page");
+    assert_eq!(export_result.row_count, 3);
+    let exported = fs::read_to_string(&export_path).expect("read text export");
+    // JSON Lines always writes the `_meta` provenance object as its first line.
+    assert_eq!(exported.lines().count(), 4);
+    assert!(exported.contains("LINE_0000000_"));
+
+    service
+        .close_with_report(&info.id)
+        .expect("close large text source");
+    assert_eq!(
+        fs::metadata(&path).expect("stat log after close").len(),
+        file_size,
+        "original text evidence must remain unchanged"
+    );
+}
+
+#[test]
+fn n15_text_stream_content_sort_pagination_and_single_pass_export() {
+    let work = tempdir().expect("workdir");
+    let sidecar = tempdir().expect("sidecar");
+    let path = work.path().join("n15_sort_export.log");
+    {
+        let file = File::create(&path).expect("create sort log");
+        let mut writer = std::io::BufWriter::new(file);
+        for idx in 0..1500usize {
+            let value = (idx * 37) % 1500;
+            writeln!(writer, "N15_VALUE_{value:04}").expect("write log line");
+        }
+        writer.flush().expect("flush log");
+    }
+    let file_size_before = fs::metadata(&path).expect("stat log").len();
+    let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+    let info = service
+        .open(&path.to_string_lossy(), OpenMode::ZeroCopyImmutable)
+        .expect("open sort log");
+    let datasets = service.list_datasets(&info.id).expect("list datasets");
+    assert_eq!(datasets.len(), 1);
+    let dataset_id = datasets[0].id.clone();
+
+    // Repeated pagination over a content-sorted TextStream must stay correct
+    // and reuse the materialized cache without rescanning/resorting per page.
+    let sorted_query = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id: dataset_id.clone(),
+            filter: None,
+            sort: vec![SortSpec {
+                field: "content".to_string(),
+                dir: SortDir::Asc,
+            }],
+            page_size: Some(137),
+            tz_offset_secs: None,
+        })
+        .expect("content sort query");
+    let mut cursor: Option<String> = None;
+    let mut sorted_values: Vec<String> = Vec::new();
+    let first_page = service
+        .fetch(&sorted_query, None, 137)
+        .expect("fetch first sorted page");
+    let first_page_repeat = service
+        .fetch(&sorted_query, None, 137)
+        .expect("refetch first sorted page from cache");
+    assert_eq!(
+        first_page.rows, first_page_repeat.rows,
+        "cached page must be deterministic"
+    );
+    let mut page_count = 0usize;
+    loop {
+        let page = if cursor.is_none() && page_count == 0 {
+            first_page.clone()
+        } else {
+            service
+                .fetch(&sorted_query, cursor.clone(), 137)
+                .expect("fetch next sorted page")
+        };
+        page_count += 1;
+        assert!(page_count <= 20, "sorted pagination did not terminate");
+        for row in &page.rows {
+            match row.values.get(1) {
+                Some(CellValue::Text(text)) => sorted_values.push(text.clone()),
+                other => panic!("expected text content, got {other:?}"),
+            }
+        }
+        if page.has_more {
+            cursor = page.next_cursor.clone();
+        } else {
+            break;
+        }
+    }
+    let mut expected_values: Vec<String> = (0..1500)
+        .map(|value| format!("N15_VALUE_{value:04}"))
+        .collect();
+    expected_values.sort();
+    assert_eq!(sorted_values, expected_values);
+    assert_eq!(page_count, 11);
+
+    // Single-pass filtered export (JSON Lines and CSV) must include every
+    // matching row without O(pages x N) pagination rescans.
+    service.wait_hash(&info.id).expect("wait evidence hash");
+    let filtered_query = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id: dataset_id.clone(),
+            filter: Some("line_no > 1400".to_string()),
+            sort: Vec::new(),
+            page_size: None,
+            tz_offset_secs: None,
+        })
+        .expect("filtered text query");
+    let jsonl_path = work.path().join("n15_export.jsonl");
+    let jsonl_result = service
+        .export(
+            &filtered_query,
+            ExportFormat::JsonLines,
+            ExportOptions {
+                output_path: Some(jsonl_path.to_string_lossy().into_owned()),
+                include_metadata_header: false,
+                include_decoded_timestamps: false,
+                timezone: "UTC+8".to_string(),
+                blob_mode: BlobExportMode::Skip,
+                limit: None,
+            },
+        )
+        .expect("export filtered jsonl");
+    assert_eq!(jsonl_result.row_count, 100);
+    let jsonl_text = fs::read_to_string(&jsonl_path).expect("read jsonl export");
+    let jsonl_lines: Vec<&str> = jsonl_text.lines().collect();
+    assert_eq!(jsonl_lines.len(), 101, "meta line plus 100 data rows");
+    let first_exported: serde_json::Value =
+        serde_json::from_str(jsonl_lines[1]).expect("parse exported row");
+    assert_eq!(first_exported["line_no"], 1401);
+    assert!(first_exported["content"]
+        .as_str()
+        .is_some_and(|value| value.starts_with("N15_VALUE_")));
+    let last_exported: serde_json::Value =
+        serde_json::from_str(jsonl_lines[100]).expect("parse last exported row");
+    assert_eq!(last_exported["line_no"], 1500);
+
+    let csv_path = work.path().join("n15_export.csv");
+    let csv_result = service
+        .export(
+            &filtered_query,
+            ExportFormat::Csv,
+            ExportOptions {
+                output_path: Some(csv_path.to_string_lossy().into_owned()),
+                include_metadata_header: false,
+                include_decoded_timestamps: false,
+                timezone: "UTC+8".to_string(),
+                blob_mode: BlobExportMode::Skip,
+                limit: None,
+            },
+        )
+        .expect("export filtered csv");
+    assert_eq!(csv_result.row_count, 100);
+    let csv_text = fs::read_to_string(&csv_path).expect("read csv export");
+    assert_eq!(csv_text.lines().count(), 101);
+    assert!(csv_text
+        .lines()
+        .any(|line| line.starts_with("1401,N15_VALUE_")));
+    assert!(csv_text
+        .lines()
+        .any(|line| line.starts_with("1500,N15_VALUE_")));
+
+    service
+        .close_with_report(&info.id)
+        .expect("close sort log source");
+    assert_eq!(
+        fs::metadata(&path).expect("stat log after close").len(),
+        file_size_before
+    );
+}
+
+#[test]
+fn n26_over_budget_filtered_text_stream_resume_cursor_scans_forward_once() {
+    let work = tempdir().expect("workdir");
+    let sidecar = tempdir().expect("sidecar");
+    let path = work.path().join("n26_large_filtered.log");
+    let mut expected_lines: Vec<i64> = Vec::new();
+    {
+        let file = File::create(&path).expect("create n26 log");
+        let mut writer = std::io::BufWriter::new(file);
+        for idx in 0..500_050usize {
+            if idx % 700 == 10 {
+                expected_lines.push((idx + 1) as i64);
+                writeln!(writer, "MATCH_{idx:06}").expect("write match line");
+            } else {
+                writeln!(writer, "plain_{idx:06}").expect("write plain line");
+            }
+        }
+        writer.flush().expect("flush n26 log");
+    }
+    assert!(expected_lines.len() > 100);
+    let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+    let info = service
+        .open(&path.to_string_lossy(), OpenMode::ZeroCopyImmutable)
+        .expect("open n26 log");
+    let datasets = service.list_datasets(&info.id).expect("list datasets");
+    let dataset_id = datasets[0].id.clone();
+    let query = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id,
+            filter: Some("content contains \"MATCH_\"".to_string()),
+            sort: Vec::new(),
+            page_size: Some(50),
+            tz_offset_secs: None,
+        })
+        .expect("filtered over-budget query");
+
+    let first = service.fetch(&query, None, 50).expect("fetch first page");
+    assert_eq!(first.rows.len(), 50);
+    assert!(first.has_more);
+    let resume_cursor = first
+        .next_cursor
+        .clone()
+        .expect("first page must expose a resume cursor");
+    assert!(
+        resume_cursor.starts_with("line:"),
+        "over-budget filtered line_no:asc cursor must encode resume line, got {resume_cursor}"
+    );
+
+    let second = service
+        .fetch(&query, Some(resume_cursor.clone()), 50)
+        .expect("fetch second page with resume cursor");
+    let second_legacy = service
+        .fetch(&query, Some("50".to_string()), 50)
+        .expect("fetch second page with legacy integer cursor");
+    assert_eq!(
+        second.rows, second_legacy.rows,
+        "resume cursor output must match legacy integer cursor offset output"
+    );
+    assert!(second.next_cursor.is_some());
+
+    let mut actual_lines: Vec<i64> = Vec::new();
+    let mut collect = |rows: &[forensic_db_service::RowData]| {
+        for row in rows {
+            match row.values.first() {
+                Some(CellValue::Int(line_no)) => actual_lines.push(*line_no),
+                other => panic!("expected line_no integer cell, got {other:?}"),
+            }
+            assert_eq!(
+                row.values.first().and_then(|value| match value {
+                    CellValue::Int(line_no) => Some(*line_no),
+                    _ => None,
+                }),
+                row.rowid
+            );
+        }
+    };
+    collect(&first.rows);
+    collect(&second.rows);
+    let mut cursor = second.next_cursor.clone();
+    while let Some(next_cursor) = cursor {
+        let page = service
+            .fetch(&query, Some(next_cursor), 50)
+            .expect("fetch resumed page");
+        assert!(!page.rows.is_empty());
+        collect(&page.rows);
+        let next_cursor = page.next_cursor.clone();
+        assert!(
+            next_cursor
+                .as_deref()
+                .is_none_or(|value| value.starts_with("line:")),
+            "all subsequent over-budget filtered cursors must use resume-line format"
+        );
+        cursor = if page.has_more { next_cursor } else { None };
+    }
+    assert_eq!(actual_lines, expected_lines);
+    service.close(&info.id).expect("close n26 source");
+}
+
+#[test]
+fn n07_close_fast_on_exit_removes_working_copy_and_skips_rehash() {
+    let work = tempdir().expect("workdir");
+    let sidecar = tempdir().expect("sidecar");
+    let db_path = work.path().join("n07_exit.sqlite");
+    {
+        let conn = Connection::open(&db_path).expect("create db");
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO t VALUES (1, 'fast-exit');",
+        )
+        .expect("seed db");
+    }
+    let original_bytes = fs::read(&db_path).expect("read original db");
+
+    let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+    let info = service
+        .open(
+            &db_path.to_string_lossy(),
+            OpenMode::WorkingCopy { copy_dir: None },
+        )
+        .expect("open working copy");
+    let copy_dir = PathBuf::from(info.working_copy_dir.clone().expect("working copy dir"));
+    assert!(copy_dir.exists(), "working copy must exist while open");
+
+    service
+        .close_fast_on_exit(&info.id)
+        .expect("fast close on exit must succeed");
+    assert!(
+        !copy_dir.exists(),
+        "fast exit close must remove the working copy directory"
+    );
+    assert!(
+        service.list_sources().expect("list sources").is_empty(),
+        "fast exit close must detach the source"
+    );
+    let events = service.session_log(Some(&info.id)).expect("session log");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "close_fast_skip_rehash"),
+        "fast exit close must log that rehash was skipped: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.kind == "close" && event.meta.get("fast").map(String::as_str) == Some("true")
+        }),
+        "working copy cleanup must be logged as fast close: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            event.kind == "verify" && event.meta.get("rehash").map(String::as_str) == Some("true")
+        }),
+        "fast exit close must not synchronously rehash the original: {events:?}"
+    );
+    assert_eq!(
+        fs::read(&db_path).expect("re-read original db"),
+        original_bytes,
+        "original evidence bytes must remain unchanged"
+    );
+}
+
+#[test]
+fn n27_over_budget_text_stream_filter_desc_uses_reverse_resume_cursor() {
+    use std::io::Write;
+
+    let dir = tempdir().expect("tempdir");
+    let log_path = dir.path().join("desc_resume.log");
+    let mut file = fs::File::create(&log_path).expect("create log");
+    // Write 500_002 lines (> 500_000 row materialization budget) so filtered queries take streaming path.
+    for i in 1..=500_002u64 {
+        writeln!(file, "L{i:06} ok").expect("write line");
+    }
+    file.flush().expect("flush");
+    drop(file);
+
+    let service = CoreService::new(None).expect("service");
+    let info = service
+        .open(&log_path.to_string_lossy(), OpenMode::ZeroCopyImmutable)
+        .expect("open log");
+    let ds = DatasetId::new("text:lines");
+    let qid = service
+        .query(QueryRequest {
+            source_id: info.id.clone(),
+            dataset_id: ds,
+            filter: Some("line_no >= 499995".to_string()),
+            sort: vec![SortSpec {
+                field: "line_no".to_string(),
+                dir: SortDir::Desc,
+            }],
+            page_size: Some(2),
+            tz_offset_secs: None,
+        })
+        .expect("query desc");
+
+    let p1 = service.fetch(&qid, None, 2).expect("page 1");
+    let line_nos = |page: &forensic_db_service::PageResult<forensic_db_service::RowData>| {
+        page.rows
+            .iter()
+            .map(|r| match r.values.first() {
+                Some(CellValue::Int(v)) => *v,
+                other => panic!("expected Int line_no, got {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(line_nos(&p1), vec![500_002, 500_001]);
+    assert!(p1.has_more);
+    assert_eq!(p1.total_estimate, None);
+    let c1 = p1.next_cursor.clone().expect("next cursor");
+    assert!(
+        c1.starts_with("rline:"),
+        "expected reverse resume cursor, got {c1}"
+    );
+
+    let p2 = service.fetch(&qid, Some(c1), 2).expect("page 2");
+    assert_eq!(line_nos(&p2), vec![500_000, 499_999]);
+    assert!(p2.has_more);
+
+    // Legacy plain integer offset remains backward-compatible.
+    let p2_legacy = service
+        .fetch(&qid, Some("2".to_string()), 2)
+        .expect("page 2 legacy");
+    assert_eq!(line_nos(&p2_legacy), vec![500_000, 499_999]);
+
+    // Invalid cursors return InvalidArgument.
+    assert!(service.fetch(&qid, Some("rline:1".to_string()), 2).is_err());
+    assert!(service
+        .fetch(&qid, Some("line:1:0".to_string()), 2)
+        .is_err());
+    assert!(service
+        .fetch(&qid, Some("rline:1:2:3".to_string()), 2)
+        .is_err());
+
+    service.close(&info.id).expect("close");
 }

@@ -7,9 +7,9 @@ use crate::dto::{
     RawTarget, RowData, SearchId, SessionEvent, SourceId, SourceInfo, SqlCipherParams,
     SqlQueryResult, TreeNode, VerifyReport, ViewMode,
 };
+use crate::error::ServiceError;
 use forensic_db_model::{PageData, PageSummary, TimestampCandidate};
 use forensic_db_timestamp::EpochInfo;
-use crate::error::ServiceError;
 
 /// Core service contract shared by Tauri IPC, the optional HTTP adapter and CLI.
 ///
@@ -180,8 +180,12 @@ pub trait Service {
         if let Some(epoch_name) = manual_epoch {
             if let Some(epoch) = forensic_db_timestamp::TimestampEpoch::from_name(epoch_name) {
                 let decoded = match raw {
-                    CellValue::Int(v) => forensic_db_timestamp::decode_i64(*v, epoch, tz_offset_secs),
-                    CellValue::Float(v) => forensic_db_timestamp::decode_f64(*v, epoch, tz_offset_secs),
+                    CellValue::Int(v) => {
+                        forensic_db_timestamp::decode_i64(*v, epoch, tz_offset_secs)
+                    }
+                    CellValue::Float(v) => {
+                        forensic_db_timestamp::decode_f64(*v, epoch, tz_offset_secs)
+                    }
                     CellValue::Text(s) => s
                         .trim()
                         .parse::<i64>()
@@ -216,7 +220,8 @@ pub trait Service {
                 forensic_db_timestamp::interpret_f64(*v, field_hint, format_hint, tz_offset_secs)
             }
             CellValue::Text(s) => {
-                if let Some(cand) = forensic_db_timestamp::decode_uuid_timestamp(s, tz_offset_secs) {
+                if let Some(cand) = forensic_db_timestamp::decode_uuid_timestamp(s, tz_offset_secs)
+                {
                     return vec![cand];
                 }
                 if let Ok(v) = s.trim().parse::<i64>() {

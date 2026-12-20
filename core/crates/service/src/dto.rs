@@ -138,6 +138,15 @@ pub struct SourceInfo {
     pub detection: Option<FormatDetectionResult>,
     #[serde(default)]
     pub parser_capabilities: Option<ParserCapabilities>,
+    /// Companion files automatically linked alongside the main source (e.g. `-wal`, `-shm`, `-journal`).
+    #[serde(default)]
+    pub companions: Vec<String>,
+    /// Size in bytes of the sibling `<original>-wal` (or copied `-wal`) file when non-empty.
+    #[serde(default)]
+    pub wal_size_bytes: Option<u64>,
+    /// Full paths of known companion forensic databases found next to the opened evidence.
+    #[serde(default)]
+    pub sibling_dbs: Vec<String>,
 }
 
 /// Result of re-verifying the original evidence when closing or on demand.
@@ -326,6 +335,12 @@ pub struct ByteSearchHit {
     pub encoding: Option<String>,
     pub preview_hex: String,
     pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_frame: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<String>,
 }
 
 /// Export file format.
@@ -442,4 +457,37 @@ pub struct SqlQueryResult {
     pub rows: Vec<RowData>,
     pub truncated: bool,
     pub elapsed_ms: u64,
+}
+
+/// One line-level match from a streaming text/log search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LogSearchMatch {
+    pub line_no: u64,
+    pub byte_offset: u64,
+    pub preview: String,
+}
+
+/// Result of streaming a text/log file for matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LogSearchResult {
+    pub total_matches: u64,
+    pub lines_scanned: u64,
+    pub truncated: bool,
+    /// Number of lines that exceeded the bounded per-line scan limit and were
+    /// scanned in overlapping chunks.
+    #[serde(default)]
+    pub truncated_lines: u64,
+    pub matches: Vec<LogSearchMatch>,
+}
+
+/// One printable string run extracted from raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExtractedString {
+    pub offset: u64,
+    pub len: usize,
+    pub encoding: String,
+    pub text: String,
+    /// True when the run exceeded the display character cap and `text` was truncated.
+    #[serde(default)]
+    pub truncated: bool,
 }

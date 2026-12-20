@@ -109,17 +109,31 @@ impl TimestampEpoch {
 
     pub const fn description_zh(self) -> &'static str {
         match self {
-            TimestampEpoch::UnixSec => "自 1970-01-01 UTC 起的秒数，常见于 Linux/Android/通用数据库",
-            TimestampEpoch::UnixMs => "自 1970-01-01 UTC 起的毫秒数，常见于 Android/JS/微信/WhatsApp",
+            TimestampEpoch::UnixSec => {
+                "自 1970-01-01 UTC 起的秒数，常见于 Linux/Android/通用数据库"
+            }
+            TimestampEpoch::UnixMs => {
+                "自 1970-01-01 UTC 起的毫秒数，常见于 Android/JS/微信/WhatsApp"
+            }
             TimestampEpoch::UnixUs => "自 1970-01-01 UTC 起的微秒数，常见于部分浏览器与日志",
             TimestampEpoch::UnixNs => "自 1970-01-01 UTC 起的纳秒数，常见于 Go/系统日志",
-            TimestampEpoch::CocoaSec => "自 2001-01-01 UTC 起的秒数（可含小数），常见于 iOS/macOS/Safari/CoreData",
-            TimestampEpoch::WebKitUs => "自 1601-01-01 UTC 起的微秒数，常见于 Chrome/Edge/Electron History",
-            TimestampEpoch::WindowsFiletime => "自 1601-01-01 UTC 起的 100 纳秒间隔，常见于 Windows 系统与 NTFS",
-            TimestampEpoch::DotNetTicks => "自 0001-01-01 UTC 起的 100 纳秒间隔，常见于 C#/.NET 应用",
+            TimestampEpoch::CocoaSec => {
+                "自 2001-01-01 UTC 起的秒数（可含小数），常见于 iOS/macOS/Safari/CoreData"
+            }
+            TimestampEpoch::WebKitUs => {
+                "自 1601-01-01 UTC 起的微秒数，常见于 Chrome/Edge/Electron History"
+            }
+            TimestampEpoch::WindowsFiletime => {
+                "自 1601-01-01 UTC 起的 100 纳秒间隔，常见于 Windows 系统与 NTFS"
+            }
+            TimestampEpoch::DotNetTicks => {
+                "自 0001-01-01 UTC 起的 100 纳秒间隔，常见于 C#/.NET 应用"
+            }
             TimestampEpoch::HfsPlusSec => "自 1904-01-01 UTC 起的秒数，常见于旧版 macOS/HFS+",
             TimestampEpoch::SqliteJulianDay => "SQLite julianday() 返回的浮点儒略日数",
-            TimestampEpoch::OleAutomationDate => "自 1899-12-30 起的浮点天数，常见于 Office/Windows OLE",
+            TimestampEpoch::OleAutomationDate => {
+                "自 1899-12-30 起的浮点天数，常见于 Office/Windows OLE"
+            }
         }
     }
 
@@ -149,12 +163,8 @@ impl TimestampEpoch {
                 Some(TimestampEpoch::CocoaSec)
             }
             "webkit_us" | "webkit" | "chrome_us" | "chrome" => Some(TimestampEpoch::WebKitUs),
-            "windows_filetime" | "filetime" | "windows_ft" => {
-                Some(TimestampEpoch::WindowsFiletime)
-            }
-            "dotnet_ticks" | "dotnet" | "net_ticks" | "ticks" => {
-                Some(TimestampEpoch::DotNetTicks)
-            }
+            "windows_filetime" | "filetime" | "windows_ft" => Some(TimestampEpoch::WindowsFiletime),
+            "dotnet_ticks" | "dotnet" | "net_ticks" | "ticks" => Some(TimestampEpoch::DotNetTicks),
             "hfs_plus_s" | "hfs_plus" | "hfsplus" | "hfs" | "mac_hfs_s" => {
                 Some(TimestampEpoch::HfsPlusSec)
             }
@@ -190,7 +200,9 @@ impl TimestampEpoch {
             | TimestampEpoch::UnixUs
             | TimestampEpoch::UnixNs => Some(0),
             TimestampEpoch::CocoaSec => Some(COCOA_OFFSET_NS),
-            TimestampEpoch::WebKitUs | TimestampEpoch::WindowsFiletime => Some(EPOCH_1601_OFFSET_NS),
+            TimestampEpoch::WebKitUs | TimestampEpoch::WindowsFiletime => {
+                Some(EPOCH_1601_OFFSET_NS)
+            }
             TimestampEpoch::DotNetTicks => Some(DOTNET_OFFSET_NS),
             TimestampEpoch::HfsPlusSec => Some(HFS_OFFSET_NS),
             TimestampEpoch::SqliteJulianDay | TimestampEpoch::OleAutomationDate => None,
@@ -329,8 +341,7 @@ impl TimestampLiteral {
 
     pub fn resolve_utc_nanos(&self, default_tz_offset_secs: i32) -> Option<i128> {
         let date = NaiveDate::from_ymd_opt(self.year, self.month, self.day)?;
-        let _ =
-            NaiveTime::from_hms_nano_opt(self.hour, self.minute, self.second, self.nanosecond)?;
+        let _ = NaiveTime::from_hms_nano_opt(self.hour, self.minute, self.second, self.nanosecond)?;
         let naive = NaiveDateTime::new(
             date,
             NaiveTime::from_hms_opt(self.hour, self.minute, self.second)?,
@@ -474,11 +485,11 @@ pub fn decode_f64(
 }
 
 /// Extract timestamp from a UUIDv1 or UUIDv7 string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
-pub fn decode_uuid_timestamp(uuid_str: &str, tz_offset_secs: i32) -> Option<ModelTimestampCandidate> {
-    let hex: String = uuid_str
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect();
+pub fn decode_uuid_timestamp(
+    uuid_str: &str,
+    tz_offset_secs: i32,
+) -> Option<ModelTimestampCandidate> {
+    let hex: String = uuid_str.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if hex.len() != 32 {
         return None;
     }
@@ -487,7 +498,11 @@ pub fn decode_uuid_timestamp(uuid_str: &str, tz_offset_secs: i32) -> Option<Mode
     let (epoch_name, label_zh, utc_nanos) = match version {
         7 => {
             let unix_ms = (raw >> 80) as i128;
-            ("uuid_v7", "UUIDv7 时间戳", unix_ms.checked_mul(NANOS_PER_MILLI)?)
+            (
+                "uuid_v7",
+                "UUIDv7 时间戳",
+                unix_ms.checked_mul(NANOS_PER_MILLI)?,
+            )
         }
         1 => {
             let time_low = (raw >> 96) & 0xffff_ffff;
@@ -664,7 +679,12 @@ mod tests {
 
     #[test]
     fn interpret_unix_and_cocoa() {
-        let cands = interpret_i64(1_700_000_000, Some("created_at"), None, DEFAULT_TZ_OFFSET_SECS);
+        let cands = interpret_i64(
+            1_700_000_000,
+            Some("created_at"),
+            None,
+            DEFAULT_TZ_OFFSET_SECS,
+        );
         assert!(!cands.is_empty());
         assert_eq!(cands[0].epoch, "unix_s");
         assert!(cands[0].display_utc.starts_with("2023-11-14T22:13:20"));

@@ -1033,7 +1033,10 @@ impl EvidenceManager {
 
     /// Open a streaming read-only view (`memmap2` with paged fallback) over the
     /// active source's readable path without mutating the original evidence.
-    pub fn open_readonly_view(&self, source_id: &SourceId) -> Result<ReadOnlyFileView, ServiceError> {
+    pub fn open_readonly_view(
+        &self,
+        source_id: &SourceId,
+    ) -> Result<ReadOnlyFileView, ServiceError> {
         let active = self.lookup_active(source_id)?;
         let target = active
             .entry
@@ -1097,17 +1100,33 @@ impl EvidenceManager {
     /// releases `.owner.lock`, and removes the working copy cleanly. On
     /// removal failure the active entry remains registered for retry.
     pub fn close_evidence_fast(&self, source_id: &SourceId) -> Result<(), ServiceError> {
+        self.close_evidence_fast_with_timeout(source_id, Duration::from_secs(2))
+    }
+
+    /// Lightweight close with an explicit bounded wait for any cancelled
+    /// background hash worker. A zero timeout cancels the worker and skips
+    /// waiting entirely, attempting only an immediate best-effort working-copy
+    /// removal and preserving the active entry for retry if a handle remains busy.
+    pub fn close_evidence_fast_with_timeout(
+        &self,
+        source_id: &SourceId,
+        hash_wait_timeout: Duration,
+    ) -> Result<(), ServiceError> {
         let active = self.lookup_active(source_id)?;
         let working_copy_dir = active.entry.working_copy_dir.clone();
         let original_path = active.entry.original_path.clone();
         active.hash_cancel.store(true, Ordering::Relaxed);
         let hash_done = active.hash_done.clone();
 
-        // Wait briefly for cancelled background hash thread to drop its file handle.
-        if let Ok(guard) = hash_done.0.lock() {
-            let _ = hash_done
-                .1
-                .wait_timeout_while(guard, Duration::from_secs(2), |done| !*done);
+        // Wait up to the caller's remaining budget for the cancelled background
+        // hash thread to drop its file handle. A zero wait skips waiting and
+        // falls back to best-effort cleanup below.
+        if !hash_wait_timeout.is_zero() {
+            if let Ok(guard) = hash_done.0.lock() {
+                let _ = hash_done
+                    .1
+                    .wait_timeout_while(guard, hash_wait_timeout, |done| !*done);
+            }
         }
 
         // Temporarily release the lock handle without unregistering the source.
@@ -1271,41 +1290,41 @@ fn run_working_copy_hash(
     done: &(Mutex<bool>, Condvar),
 ) {
     slot.update_progress(0.0);
-    match hash_file_cancellable(original, Some(cancel), |progress| slot.update_progress(progress)) {
-        Ok(original_sha) => {
-            match hash_file_cancellable(copy, Some(cancel), |_| {}) {
-                Ok(copy_sha) => {
-                    let mut meta = BTreeMap::new();
-                    meta.insert("original_sha256".to_string(), original_sha.clone());
-                    meta.insert("copy_sha256".to_string(), copy_sha.clone());
-                    if original_sha == copy_sha {
-                        meta.insert("match".to_string(), "true".to_string());
-                        let _ = logger.log(Some(source_id.clone()), "copy_verified", meta);
-                        slot.set(HashState::Ready {
-                            sha256: original_sha,
-                        });
-                    } else {
-                        meta.insert("code".to_string(), "copy_hash_mismatch".to_string());
-                        meta.insert("match".to_string(), "false".to_string());
-                        let _ = logger.log(Some(source_id.clone()), "warning", meta);
-                        slot.set(HashState::Failed {
+    match hash_file_cancellable(original, Some(cancel), |progress| {
+        slot.update_progress(progress)
+    }) {
+        Ok(original_sha) => match hash_file_cancellable(copy, Some(cancel), |_| {}) {
+            Ok(copy_sha) => {
+                let mut meta = BTreeMap::new();
+                meta.insert("original_sha256".to_string(), original_sha.clone());
+                meta.insert("copy_sha256".to_string(), copy_sha.clone());
+                if original_sha == copy_sha {
+                    meta.insert("match".to_string(), "true".to_string());
+                    let _ = logger.log(Some(source_id.clone()), "copy_verified", meta);
+                    slot.set(HashState::Ready {
+                        sha256: original_sha,
+                    });
+                } else {
+                    meta.insert("code".to_string(), "copy_hash_mismatch".to_string());
+                    meta.insert("match".to_string(), "false".to_string());
+                    let _ = logger.log(Some(source_id.clone()), "warning", meta);
+                    slot.set(HashState::Failed {
                             error: format!(
                                 "working copy SHA-256 mismatch (original={original_sha}, copy={copy_sha})"
                             ),
                         });
-                    }
-                }
-                Err(error) => {
-                    let mut meta = BTreeMap::new();
-                    meta.insert("code".to_string(), "copy_hash_failed".to_string());
-                    meta.insert("error".to_string(), error.to_string());
-                    let _ = logger.log(Some(source_id.clone()), "warning", meta);
-                    slot.set(HashState::Failed {
-                        error: format!("working copy SHA-256 failed: {error}"),
-                    });
                 }
             }
-        }
+            Err(error) => {
+                let mut meta = BTreeMap::new();
+                meta.insert("code".to_string(), "copy_hash_failed".to_string());
+                meta.insert("error".to_string(), error.to_string());
+                let _ = logger.log(Some(source_id.clone()), "warning", meta);
+                slot.set(HashState::Failed {
+                    error: format!("working copy SHA-256 failed: {error}"),
+                });
+            }
+        },
         Err(error) => {
             let mut meta = BTreeMap::new();
             meta.insert("code".to_string(), "original_hash_failed".to_string());
@@ -1328,7 +1347,9 @@ fn run_zero_copy_hash(
     done: &(Mutex<bool>, Condvar),
 ) {
     slot.update_progress(0.0);
-    match hash_file_cancellable(original, Some(cancel), |progress| slot.update_progress(progress)) {
+    match hash_file_cancellable(original, Some(cancel), |progress| {
+        slot.update_progress(progress)
+    }) {
         Ok(sha256) => slot.set(HashState::Ready { sha256 }),
         Err(error) => {
             let mut meta = BTreeMap::new();

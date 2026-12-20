@@ -6,7 +6,8 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Mutex;
 
 use forensic_db_model::{PageAccess, PageData, PageSummary};
 
@@ -19,6 +20,7 @@ pub struct SqliteHeaderInfo {
     pub page_count: u64,
     pub freelist_trunk_page: u32,
     pub freelist_page_count: u32,
+    pub reserved_bytes: u8,
     pub text_encoding: u32,
     pub user_version: u32,
     pub application_id: u32,
@@ -35,16 +37,18 @@ pub struct WalFrameSummary {
 }
 
 /// Pure-Rust read-only page reader over a SQLite main database file.
+///
+/// Keeps a single open read-only [`File`] handle (guarded by a [`Mutex`]) so
+/// repeated `read_page` calls never reopen the file.
 pub struct SqlitePageReader {
-    path: PathBuf,
+    file: Mutex<File>,
     file_len: u64,
     header: SqliteHeaderInfo,
 }
 
 impl SqlitePageReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
-        let path = path.as_ref().to_path_buf();
-        let mut file = File::open(&path)
+        let mut file = File::open(path.as_ref())
             .map_err(|e| format!("failed to open sqlite file for page access: {e}"))?;
         let file_len = file
             .metadata()
@@ -76,18 +80,20 @@ impl SqlitePageReader {
         };
         let freelist_trunk_page = u32::from_be_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
         let freelist_page_count = u32::from_be_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]);
+        let reserved_bytes = hdr[20];
         let text_encoding = u32::from_be_bytes([hdr[56], hdr[57], hdr[58], hdr[59]]);
         let user_version = u32::from_be_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
         let application_id = u32::from_be_bytes([hdr[68], hdr[69], hdr[70], hdr[71]]);
 
         Ok(Self {
-            path,
+            file: Mutex::new(file),
             file_len,
             header: SqliteHeaderInfo {
                 page_size,
                 page_count,
                 freelist_trunk_page,
                 freelist_page_count,
+                reserved_bytes,
                 text_encoding,
                 user_version,
                 application_id,
@@ -101,7 +107,11 @@ impl SqlitePageReader {
 
     /// Walk a SQLite Table B-Tree starting from `root_page` to locate the exact
     /// physical `(page_number, file_byte_offset)` of the cell for `target_rowid`.
-    pub fn locate_rowid(&self, root_page: u32, target_rowid: i64) -> Result<Option<(u32, u64)>, String> {
+    pub fn locate_rowid(
+        &self,
+        root_page: u32,
+        target_rowid: i64,
+    ) -> Result<Option<(u32, u64)>, String> {
         if root_page == 0 || u64::from(root_page) > self.header.page_count {
             return Ok(None);
         }
@@ -126,14 +136,16 @@ impl SqlitePageReader {
                         if ptr_pos + 2 > buf.len() {
                             break;
                         }
-                        let cell_off = u16::from_be_bytes([buf[ptr_pos], buf[ptr_pos + 1]]) as usize;
+                        let cell_off =
+                            u16::from_be_bytes([buf[ptr_pos], buf[ptr_pos + 1]]) as usize;
                         if cell_off >= buf.len() {
                             continue;
                         }
                         let Some((_payload_len, n1)) = read_sqlite_varint(&buf[cell_off..]) else {
                             continue;
                         };
-                        let Some((rowid_u64, _n2)) = read_sqlite_varint(&buf[cell_off + n1..]) else {
+                        let Some((rowid_u64, _n2)) = read_sqlite_varint(&buf[cell_off + n1..])
+                        else {
                             continue;
                         };
                         if (rowid_u64 as i64) == target_rowid {
@@ -161,7 +173,8 @@ impl SqlitePageReader {
                         if ptr_pos + 2 > buf.len() {
                             break;
                         }
-                        let cell_off = u16::from_be_bytes([buf[ptr_pos], buf[ptr_pos + 1]]) as usize;
+                        let cell_off =
+                            u16::from_be_bytes([buf[ptr_pos], buf[ptr_pos + 1]]) as usize;
                         if cell_off + 4 >= buf.len() {
                             continue;
                         }
@@ -192,8 +205,7 @@ impl SqlitePageReader {
 
     /// Read WAL frame summaries from a companion `-wal` file if present.
     pub fn list_wal_frames(wal_path: &Path, limit: usize) -> Result<Vec<WalFrameSummary>, String> {
-        let mut file =
-            File::open(wal_path).map_err(|e| format!("failed to open WAL file: {e}"))?;
+        let mut file = File::open(wal_path).map_err(|e| format!("failed to open WAL file: {e}"))?;
         let len = file
             .metadata()
             .map_err(|e| format!("failed to stat WAL file: {e}"))?
@@ -270,9 +282,17 @@ impl SqlitePageReader {
             let cells = u16::from_be_bytes([raw[hdr_off + 3], raw[hdr_off + 4]]) as u32;
             let cell_content_start = {
                 let v = u16::from_be_bytes([raw[hdr_off + 5], raw[hdr_off + 6]]);
-                if v == 0 { 65536u32 } else { u32::from(v) }
+                if v == 0 {
+                    65536u32
+                } else {
+                    u32::from(v)
+                }
             };
-            let btree_hdr_len: u32 = if page_type == 0x02 || page_type == 0x05 { 12 } else { 8 };
+            let btree_hdr_len: u32 = if page_type == 0x02 || page_type == 0x05 {
+                12
+            } else {
+                8
+            };
             let ptr_array_end = (hdr_off as u32) + btree_hdr_len + cells * 2;
             let unalloc_gap = cell_content_start.saturating_sub(ptr_array_end);
             let frag = u32::from(raw[hdr_off + 7]);
@@ -320,8 +340,10 @@ impl PageAccess for SqlitePageReader {
             return Ok(Vec::new());
         }
         let end = start.saturating_add(limit.saturating_sub(1)).min(max_page);
-        let mut file = File::open(&self.path)
-            .map_err(|e| format!("failed to open sqlite file for page listing: {e}"))?;
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| "sqlite page reader lock poisoned".to_string())?;
         let mut out = Vec::with_capacity((end - start + 1) as usize);
         let ps = self.header.page_size as usize;
         let mut buf = vec![0u8; ps];
@@ -352,20 +374,23 @@ impl PageAccess for SqlitePageReader {
             .file_len
             .saturating_sub(offset)
             .min(u64::from(self.header.page_size)) as usize;
-        let mut file = File::open(&self.path)
-            .map_err(|e| format!("failed to open sqlite file for page read: {e}"))?;
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| "sqlite page reader lock poisoned".to_string())?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| format!("seek failed for page {page_number}: {e}"))?;
         let mut raw_bytes = vec![0u8; to_read];
         file.read_exact(&mut raw_bytes)
             .map_err(|e| format!("read failed for page {page_number}: {e}"))?;
+        drop(file);
         let summary = self.summarize_page(page_number, &raw_bytes);
         Ok(PageData { summary, raw_bytes })
     }
 }
 
 /// Decode a SQLite Huffman-style big-endian varint (1 to 9 bytes).
-fn read_sqlite_varint(buf: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn read_sqlite_varint(buf: &[u8]) -> Option<(u64, usize)> {
     if buf.is_empty() {
         return None;
     }

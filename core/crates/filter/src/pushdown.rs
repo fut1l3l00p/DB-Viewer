@@ -1,12 +1,11 @@
 //! Parameterized SQLite `WHERE` compilation with strict `typeof()` guards.
 
 use forensic_db_service::DatasetSchema;
-use rusqlite::types::{ToSql, ToSqlOutput, Value as SqliteValue};
+use rusqlite::types::{Assign, ToSql};
 
 use crate::ast::{CompOp, Expr, Literal};
 use crate::schema_util::{
-    field_affinity_compatible, field_is_pushdown, field_schema, field_timestamp_epoch,
-    LiteralKind,
+    field_affinity_compatible, field_is_pushdown, field_schema, field_timestamp_epoch, LiteralKind,
 };
 use crate::timestamp::utc_nanos_to_native;
 
@@ -22,13 +21,13 @@ pub enum SqlParam {
 }
 
 impl ToSql for SqlParam {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(match self {
-            SqlParam::Null => ToSqlOutput::Owned(SqliteValue::Null),
-            SqlParam::Int(v) => ToSqlOutput::Owned(SqliteValue::Integer(*v)),
-            SqlParam::Float(v) => ToSqlOutput::Owned(SqliteValue::Real(*v)),
-            SqlParam::Text(v) => ToSqlOutput::Owned(SqliteValue::Text(v.clone())),
-        })
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        match self {
+            SqlParam::Null => a.assign_null(),
+            SqlParam::Int(v) => a.assign_int(*v),
+            SqlParam::Float(v) => a.assign_real(*v),
+            SqlParam::Text(v) => a.assign_transient_text(v),
+        }
     }
 }
 
@@ -137,9 +136,7 @@ impl<'a> Compiler<'a> {
 
         if left_ts_literal || right_ts_literal || left_ts_function || right_ts_function {
             let (field_expr, literal, effective_op) = match (left, right) {
-                (operand, Expr::Literal(Literal::Timestamp { value, .. })) => {
-                    (operand, value, op)
-                }
+                (operand, Expr::Literal(Literal::Timestamp { value, .. })) => (operand, value, op),
                 (Expr::Literal(Literal::Timestamp { value, .. }), operand) => {
                     (operand, value, op.flip())
                 }
@@ -151,9 +148,8 @@ impl<'a> Compiler<'a> {
             let sql_op = sql_comp_op(effective_op)?;
             let ident = quote_ident(&field_name);
             self.params.push(SqlParam::Int(native));
-            self.mismatches.push(format!(
-                "typeof({ident}) NOT IN ('null','integer','real')"
-            ));
+            self.mismatches
+                .push(format!("typeof({ident}) NOT IN ('null','integer','real')"));
             return Some(format!(
                 "((typeof({ident}) IN ('integer','real')) AND ({ident} {sql_op} ?))"
             ));
@@ -187,10 +183,7 @@ impl<'a> Compiler<'a> {
         let Expr::Field { name, .. } = left else {
             return None;
         };
-        let Expr::Literal(Literal::String {
-            value: pattern, ..
-        }) = right
-        else {
+        let Expr::Literal(Literal::String { value: pattern, .. }) = right else {
             return None;
         };
         if !field_is_pushdown(self.schema, name) {
@@ -211,9 +204,7 @@ impl<'a> Compiler<'a> {
             CompOp::Matches => format!("fdbv_regex(?, {ident}) = 1"),
             _ => return None,
         };
-        Some(format!(
-            "((typeof({ident}) = 'text') AND ({condition}))"
-        ))
+        Some(format!("((typeof({ident}) = 'text') AND ({condition}))"))
     }
 
     fn compile_in_set(&mut self, expr: &Expr, values: &[Literal]) -> Option<String> {

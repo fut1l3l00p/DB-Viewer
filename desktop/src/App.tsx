@@ -8,11 +8,13 @@ import {
 
 import { api, isTauriRuntime } from './api';
 import { createQueryController } from './queryController.mjs';
+import { AliasDrawer } from './components/AliasDrawer';
 import { AppearanceModal } from './components/AppearanceModal';
 import { ByteSearchModal } from './components/ByteSearchModal';
 import { ExportModal } from './components/ExportModal';
 import { HexView, HEX_PAGE_SIZE } from './components/HexView';
 import { InspectorPanel, type InspectorSelection } from './components/InspectorPanel';
+import { LogSearchBar } from './components/LogSearchBar';
 import { PageExplorerModal } from './components/PageExplorerModal';
 import { PluginModal } from './components/PluginModal';
 import { SessionLogModal } from './components/SessionLogModal';
@@ -37,9 +39,11 @@ import type {
   DatasetSummary,
   FilterValidation,
   HashState,
+  HexHighlight,
   RawTarget,
   RowData,
   SessionEvent,
+  SortSpec,
   SourceInfo,
   TreeNode,
   VerifyReport,
@@ -98,6 +102,17 @@ function countLabel(count: CountResult | null): string {
   return t('table.countEstimate', { count: count.estimate });
 }
 
+function formatSizeMb(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function baseName(filePath: string): string {
+  const parts = filePath.split(/[\\/]/);
+  return parts[parts.length - 1] || filePath;
+}
+
 export default function App() {
   const [sources, setSources] = useState<SourceInfo[]>([]);
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
@@ -120,6 +135,7 @@ export default function App() {
   const [filterValidation, setFilterValidation] = useState<FilterValidation | null>(null);
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
   const [filterHistory, setFilterHistory] = useState<string[]>(() => loadFilterHistory());
+  const [sort, setSort] = useState<SortSpec[]>([]);
   const [tzOffsetSecs, setTzOffsetSecs] = useState(DEFAULT_TZ_OFFSET_SECS);
   const [typeMismatchCount, setTypeMismatchCount] = useState(0);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
@@ -131,9 +147,14 @@ export default function App() {
   const [hexSize, setHexSize] = useState(0);
   const [hexBytes, setHexBytes] = useState<Uint8Array>(new Uint8Array(0));
   const [hexLoading, setHexLoading] = useState(false);
+  const [hexHighlights, setHexHighlights] = useState<HexHighlight[]>([]);
+
+  const [aliases, setAliases] = useState<Record<string, string>>({});
+  const [aliasDrawerOpen, setAliasDrawerOpen] = useState(false);
 
   const [pathInput, setPathInput] = useState('');
   const [zeroCopy, setZeroCopy] = useState(false);
+  const [autoLinkCompanions, setAutoLinkCompanions] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -342,6 +363,7 @@ export default function App() {
     setHexOffset(0);
     setHexSize(0);
     setHexBytes(new Uint8Array(0));
+    setHexHighlights([]);
     setView('table');
 
     const load = async () => {
@@ -366,13 +388,14 @@ export default function App() {
     };
   }, [activeSourceId, reloadToken]);
 
-  // Reset filter state whenever the active source or dataset changes.
+  // Reset filter & sort state whenever the active source or dataset changes.
   useEffect(() => {
     setFilterInput('');
     setAppliedFilter(null);
     setFilterValidation(null);
     setFilterMenuOpen(false);
     setTypeMismatchCount(0);
+    setSort([]);
   }, [activeSourceId, activeDatasetId]);
 
   // Load schema and tree for the active dataset.
@@ -461,6 +484,7 @@ export default function App() {
         filter: appliedFilter,
         tzOffsetSecs,
         limit: PAGE_ROWS,
+        sort,
       },
       {
         onPage: (page) => {
@@ -482,7 +506,7 @@ export default function App() {
     return () => {
       controller.dispose();
     };
-  }, [activeSourceId, activeDatasetId, reloadToken, appliedFilter, tzOffsetSecs, schemaReady]);
+  }, [activeSourceId, activeDatasetId, reloadToken, appliedFilter, tzOffsetSecs, schemaReady, sort]);
 
   // Live debounced filter validation (250ms).
   useEffect(() => {
@@ -638,11 +662,20 @@ export default function App() {
     setError(null);
     setNotice(null);
     try {
-      const info = await api.openSource(trimmed, zeroCopy, null);
+      const info = await api.openSource(trimmed, zeroCopy, null, autoLinkCompanions);
       const list = await api.listSources();
       setSources(list);
       setActiveSourceId(info.id);
       setPathInput(info.path);
+      const companions = info.companions ?? [];
+      if (companions.length > 0) {
+        const redirected = info.path.toLowerCase() !== trimmed.toLowerCase();
+        setNotice(
+          redirected
+            ? `检测到 SQLite 伴随文件，已自动关联主库 ${info.name} 并合并加载：${companions.join('、')}`
+            : `已自动关联伴随文件（主库 + WAL 视图）：${companions.join('、')}`,
+        );
+      }
     } catch (openError) {
       setError(t('error.openFailed', { message: errorMessage(openError) }));
     } finally {
@@ -799,6 +832,7 @@ export default function App() {
         filter: effectiveFilter,
         tzOffsetSecs,
         limit: PAGE_ROWS,
+        sort,
       },
       {
         onPage: (page) => {
@@ -944,11 +978,27 @@ export default function App() {
     setView('hex');
   };
 
-  const handleJumpToHex = (target: RawTarget, offset: number) => {
+  const handleJumpToHex = (target: RawTarget, offset: number, highlights?: HexHighlight[]) => {
     setByteSearchOpen(false);
     setHexTarget(target);
     setHexOffset(offset);
+    if (highlights !== undefined) {
+      setHexHighlights(highlights);
+    }
     setView('hex');
+  };
+
+  const handleSetAlias = (key: string, label: string) => {
+    setAliases((prev) => ({ ...prev, [key]: label }));
+    setNotice(`已标记跨库别名：${key} → ${label}（仅当前窗口生效）`);
+  };
+
+  const handleRemoveAlias = (key: string) => {
+    setAliases((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
   };
 
   const resolveRowOffset = async (
@@ -1008,14 +1058,57 @@ export default function App() {
     setActiveDatasetId(datasetId);
   };
 
-  const inspectorSelection: InspectorSelection | null =
-    selectedCell && schema && schema.fields[selectedCell.colIndex]
-      ? {
-          rowid: selectedCell.rowid,
-          column: schema.fields[selectedCell.colIndex],
-          value: selectedCell.value,
-        }
-      : null;
+  const inspectorSelection: InspectorSelection | null = (() => {
+    if (!selectedCell || !schema || !Array.isArray(schema.fields) || !schema.fields[selectedCell.colIndex]) {
+      return null;
+    }
+    let tombstoneContext: InspectorSelection['tombstoneContext'] = null;
+    if (
+      activeSource &&
+      activeSource.format === 'sqlite' &&
+      activeDatasetId === 'ACHANGE' &&
+      rows[selectedCell.rowIndex]
+    ) {
+      const row = rows[selectedCell.rowIndex];
+      const findNum = (colName: string): number | null => {
+        const idx = schema.fields.findIndex((f) => f.name.toUpperCase() === colName);
+        if (idx < 0) return null;
+        const c = row.values[idx];
+        return c && (c.kind === 'Int' || c.kind === 'Float') ? Number(c.value) : null;
+      };
+      const entityPk = findNum('ZENTITYPK');
+      const changeType = findNum('ZCHANGETYPE');
+      const entityId = findNum('ZENTITY') ?? findNum('ZCHANGEDENTITY');
+      if (entityPk !== null && (changeType === 2 || schema.fields.some((f) => f.name.toUpperCase().startsWith('ZTOMBSTONE')))) {
+        const tombstoneValues: Array<{ name: string; value: string }> = [];
+        schema.fields.forEach((f, idx) => {
+          if (f.name.toUpperCase().startsWith('ZTOMBSTONE')) {
+            const c = row.values[idx];
+            if (c && c.kind !== 'Null') {
+              const valStr =
+                c.kind === 'BlobRef'
+                  ? c.value.preview_hex
+                  : String(c.value);
+              tombstoneValues.push({ name: f.name, value: valStr });
+            }
+          }
+        });
+        tombstoneContext = {
+          sourceId: activeSource.id,
+          entityId,
+          entityPk,
+          changeType,
+          tombstoneValues,
+        };
+      }
+    }
+    return {
+      rowid: selectedCell.rowid,
+      column: schema.fields[selectedCell.colIndex],
+      value: selectedCell.value,
+      tombstoneContext,
+    };
+  })();
 
   const hexTargetLabel =
     hexTarget && 'Blob' in hexTarget
@@ -1030,15 +1123,16 @@ export default function App() {
     !filterValidation.valid;
   const lastFilterTokenMatch = /([A-Za-z_][A-Za-z0-9_]*)?$/.exec(filterInput);
   const lastFilterToken = lastFilterTokenMatch?.[0] ?? '';
-  const fieldSuggestions = schema
-    ? schema.fields
-        .filter((item) =>
-          lastFilterToken.length === 0
-            ? true
-            : item.name.toLowerCase().startsWith(lastFilterToken.toLowerCase()),
-        )
-        .slice(0, 12)
-    : [];
+  const fieldSuggestions =
+    schema && Array.isArray(schema.fields)
+      ? schema.fields
+          .filter((item) =>
+            lastFilterToken.length === 0
+              ? true
+              : item.name.toLowerCase().startsWith(lastFilterToken.toLowerCase()),
+          )
+          .slice(0, 12)
+      : [];
 
   return (
     <div
@@ -1057,11 +1151,31 @@ export default function App() {
         setDragOverFile(false);
         if (isTauriRuntime && window.forensicApi) {
           const files = Array.from(event.dataTransfer.files);
-          for (const file of files) {
-            const filePath = window.forensicApi.getPathForFile(file);
-            if (filePath) {
-              void openPathRef.current(filePath);
+          const rawPaths = files
+            .map((file) => window.forensicApi!.getPathForFile(file))
+            .filter((p): p is string => Boolean(p));
+          // Deduplicate SQLite `-wal`/`-shm`/`-journal` companions only when autoLinkCompanions is enabled.
+          const dedupedPaths: string[] = [];
+          if (autoLinkCompanions) {
+            const normalizedSet = new Set(rawPaths.map((p) => p.toLowerCase()));
+            const seen = new Set<string>();
+            for (const filePath of rawPaths) {
+              const stripped = filePath.replace(/-(wal|shm|journal)$/i, '');
+              const target =
+                stripped !== filePath && normalizedSet.has(stripped.toLowerCase())
+                  ? stripped
+                  : filePath;
+              const key = target.toLowerCase();
+              if (!seen.has(key)) {
+                seen.add(key);
+                dedupedPaths.push(target);
+              }
             }
+          } else {
+            dedupedPaths.push(...rawPaths);
+          }
+          for (const filePath of dedupedPaths) {
+            void openPathRef.current(filePath);
           }
         } else {
           setNotice(t('drop.browserFallback'));
@@ -1122,6 +1236,17 @@ export default function App() {
           />
           <span>{t('top.zeroCopy')}</span>
         </label>
+        <label
+          className="checkbox-label"
+          title="开启时打开/拖入 -wal/-shm/-journal 会自动关联同目录主库合并查看；取消勾选后可单独只看单个 -wal 或 -shm 原文件"
+        >
+          <input
+            type="checkbox"
+            checked={autoLinkCompanions}
+            onChange={(event) => setAutoLinkCompanions(event.target.checked)}
+          />
+          <span>自动关联 WAL/SHM</span>
+        </label>
         <span className="topbar-divider" aria-hidden="true" />
         <label className="viewmode-label">
           <span>{t('top.viewModeLabel')}</span>
@@ -1173,6 +1298,14 @@ export default function App() {
           disabled={!activeSource}
         >
           插件/时间线
+        </button>
+        <button
+          type="button"
+          className={`btn-soft${Object.keys(aliases).length > 0 ? ' active' : ''}`}
+          onClick={() => setAliasDrawerOpen(true)}
+          title="查看与管理当前窗口的跨库别名便签（如 @lid → 人名）"
+        >
+          别名便签{Object.keys(aliases).length > 0 ? ` (${Object.keys(aliases).length})` : ''}
         </button>
         <button
           type="button"
@@ -1246,6 +1379,29 @@ export default function App() {
             >
               <span className="tab-name">{source.name}</span>
               <span className="tab-format mono">{source.format}</span>
+              {(source.companions ?? []).map((comp) => {
+                const lower = comp.toLowerCase();
+                const walSize =
+                  lower.endsWith('-wal') && source.wal_size_bytes && source.wal_size_bytes > 0
+                    ? ` ${formatSizeMb(source.wal_size_bytes)}`
+                    : '';
+                const label = lower.endsWith('-wal')
+                  ? `+WAL${walSize}`
+                  : lower.endsWith('-shm')
+                    ? '+SHM'
+                    : lower.endsWith('-journal')
+                      ? '+JRN'
+                      : `+${comp}`;
+                return (
+                  <span
+                    key={comp}
+                    className={`tab-companion mono${lower.endsWith('-wal') && source.wal_size_bytes ? ' tab-wal-warn' : ''}`}
+                    title={`已自动关联伴随文件: ${comp}${walSize}`}
+                  >
+                    {label}
+                  </span>
+                );
+              })}
               <button
                 type="button"
                 className="tab-close"
@@ -1307,6 +1463,53 @@ export default function App() {
         ) : null}
 
         <main className="center">
+          {activeSource && activeSource.format === 'sqlite' && (activeSource.wal_size_bytes ?? 0) > 0 ? (
+            <div className="wal-alert-banner">
+              <span>
+                <strong>检测到非空 WAL 文件</strong>（{formatSizeMb(activeSource.wal_size_bytes!)}
+                ，可能包含历史旧帧与已删除记录）· 当前视图：
+                <strong>
+                  {activeSource.view_mode === 'MainWithWal' ? '主库 + WAL' : '仅主库'}
+                </strong>
+              </span>
+              <div className="wal-alert-actions">
+                {activeSource.view_mode !== 'MainWithWal' ? (
+                  <button
+                    type="button"
+                    className="btn-accent mini-btn"
+                    onClick={() => void handleViewModeChange('MainWithWal')}
+                  >
+                    切到主库 + WAL
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="wal-alert-btn mini-btn"
+                  onClick={() => setPageExplorerOpen(true)}
+                >
+                  打开页结构 / 查旧帧
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {activeSource && (activeSource.sibling_dbs ?? []).length > 0 ? (
+            <div className="sibling-dbs-banner">
+              <span>同目录检测到关联取证库：</span>
+              <div className="sibling-dbs-list">
+                {(activeSource.sibling_dbs ?? []).map((sibPath) => (
+                  <button
+                    key={sibPath}
+                    type="button"
+                    className="sibling-db-chip mono"
+                    onClick={() => void openPath(sibPath)}
+                    title={`点击在新标签页中打开 ${sibPath}`}
+                  >
+                    + {baseName(sibPath)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
           <div className="center-toolbar">
             <div className="segmented" role="tablist">
               {(['table', 'tree', 'hex'] as ViewKind[]).map((kind) => (
@@ -1455,33 +1658,53 @@ export default function App() {
             {!activeSource ? (
               <div className="empty-state">{t('sidebar.empty')}</div>
             ) : view === 'table' ? (
-              <TableView
-                schema={schema}
-                rows={rows}
-                loading={loading}
-                hasMore={hasMore}
-                canPrev={cursorStack.length > 0}
-                canNext={nextCursor !== null}
-                pageNumber={cursorStack.length + 1}
-                countLabel={countLabel(count)}
-                selected={selectedCell}
-                onSelect={setSelectedCell}
-                onPrev={handlePrev}
-                onNext={handleNext}
-                onLoadMore={handleLoadMore}
-                tzOffsetSecs={tzOffsetSecs}
-                onJumpRowToHex={handleJumpRowToHex}
-                onJumpRowToPage={activeSource.format === 'sqlite' ? handleJumpRowToPage : undefined}
-              />
+              <div className="table-view-container">
+                {(activeSource.format === 'text_log' || activeSource.format === 'xml') ? (
+                  <LogSearchBar
+                    sourceId={activeSource.id}
+                    sourceName={activeSource.name}
+                    onJumpToHex={handleJumpToHex}
+                    onNotice={setNotice}
+                  />
+                ) : null}
+                <TableView
+                  schema={schema}
+                  rows={rows}
+                  loading={loading}
+                  hasMore={hasMore}
+                  canPrev={cursorStack.length > 0}
+                  canNext={nextCursor !== null}
+                  pageNumber={cursorStack.length + 1}
+                  countLabel={countLabel(count)}
+                  selected={selectedCell}
+                  onSelect={setSelectedCell}
+                  onPrev={handlePrev}
+                  onNext={handleNext}
+                  onLoadMore={handleLoadMore}
+                  tzOffsetSecs={tzOffsetSecs}
+                  sort={sort}
+                  onSortChange={setSort}
+                  onJumpRowToHex={handleJumpRowToHex}
+                  onJumpRowToPage={activeSource.format === 'sqlite' ? handleJumpRowToPage : undefined}
+                  aliases={aliases}
+                  onSetAlias={handleSetAlias}
+                  onRemoveAlias={handleRemoveAlias}
+                  onNotice={setNotice}
+                />
+              </div>
             ) : view === 'tree' ? (
               <TreeView tree={tree} loading={loading} />
             ) : (
               <HexView
+                target={hexTarget}
                 targetLabel={hexTargetLabel}
                 size={hexSize}
                 offset={hexOffset}
                 bytes={hexBytes}
                 loading={hexLoading}
+                highlights={hexHighlights}
+                onClearHighlights={() => setHexHighlights([])}
+                onSetHighlight={(hl) => setHexHighlights([hl])}
                 onJump={(offset) => setHexOffset(offset)}
                 onPrev={() => setHexOffset(Math.max(0, hexOffset - HEX_PAGE_SIZE))}
                 onNext={() => setHexOffset(hexOffset + HEX_PAGE_SIZE)}
@@ -1534,6 +1757,25 @@ export default function App() {
           theme={theme}
           onChange={handleThemeChange}
           onClose={() => setAppearanceOpen(false)}
+        />
+      ) : null}
+
+      {aliasDrawerOpen ? (
+        <AliasDrawer
+          aliases={aliases}
+          onSetAlias={handleSetAlias}
+          onRemoveAlias={handleRemoveAlias}
+          onClearAll={() => {
+            setAliases({});
+            setNotice('已清空当前窗口全部跨库别名');
+          }}
+          onCopyFilter={(key) => {
+            void navigator.clipboard
+              ?.writeText(key)
+              .then(() => setNotice(`已复制 ID：${key}`))
+              .catch(() => {});
+          }}
+          onClose={() => setAliasDrawerOpen(false)}
         />
       ) : null}
 

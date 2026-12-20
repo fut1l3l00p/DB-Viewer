@@ -7,12 +7,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use forensic_db_service::{
-    CellValue, DatasetId, DatasetSchema, FieldSchema, FieldSemantic, RowData, SourceId,
-};
 use forensic_db_filter::{
     compile_sqlite_where, eval_row, parse_filter, register_filter_udfs, validate_ast,
     validate_filter, SqlParam, DEFAULT_TZ_OFFSET_SECS,
+};
+use forensic_db_service::{
+    CellValue, DatasetId, DatasetSchema, FieldSchema, FieldSemantic, RowData, SourceId,
 };
 use rusqlite::types::Value as SqliteValue;
 use rusqlite::Connection;
@@ -322,10 +322,7 @@ fn dsl_syntax_error_cases() {
     let cases = load_cases();
     assert_eq!(cases.syntax_errors.len(), 11, "syntax_errors case count");
     let datasets = build_datasets(&cases);
-    let schema = &datasets
-        .get("messages")
-        .expect("messages dataset")
-        .schema;
+    let schema = &datasets.get("messages").expect("messages dataset").schema;
 
     for case in &cases.syntax_errors {
         let diagnostic = match parse_filter(&case.expr) {

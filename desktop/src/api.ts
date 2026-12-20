@@ -17,11 +17,14 @@ import type {
   ExportFormat,
   ExportOptions,
   ExportResult,
+  ExtractedString,
   FieldSchema,
   FilterDiagnostic,
   FilterValidation,
   HashState,
   LocateResult,
+  LogSearchMatch,
+  LogSearchResult,
   PageResult,
   PageSummary,
   RawTarget,
@@ -29,6 +32,7 @@ import type {
   RecoveryReport,
   RowData,
   SessionEvent,
+  SortSpec,
   SourceId,
   SourceInfo,
   SqlCipherParams,
@@ -81,7 +85,12 @@ async function call<T>(channel: string, args?: Record<string, unknown>): Promise
 }
 
 export interface ViewerApi {
-  openSource(path: string, zeroCopy: boolean, copyDir: string | null): Promise<SourceInfo>;
+  openSource(
+    path: string,
+    zeroCopy: boolean,
+    copyDir: string | null,
+    autoLinkCompanions?: boolean,
+  ): Promise<SourceInfo>;
   closeSource(sourceId: SourceId): Promise<VerifyReport>;
   verifySource(sourceId: SourceId): Promise<VerifyReport>;
   hashStatus(sourceId: SourceId): Promise<HashState>;
@@ -96,6 +105,7 @@ export interface ViewerApi {
     filter?: string | null,
     tzOffsetSecs?: number | null,
     pageSize?: number | null,
+    sort?: SortSpec[] | null,
   ): Promise<string>;
   fetchQueryPage(
     queryId: string,
@@ -154,6 +164,7 @@ export interface ViewerApi {
     sourceId: SourceId,
     maxPages?: number,
     maxResults?: number,
+    query?: string | null,
   ): Promise<RecoveryReport>;
   matchAppProfiles(sourceId: SourceId): Promise<
     Array<{
@@ -204,6 +215,29 @@ export interface ViewerApi {
     format: ExportFormat,
     options: ExportOptions,
   ): Promise<ExportResult>;
+  searchLog(
+    sourceId: SourceId,
+    query: string,
+    isRegex: boolean,
+    ignoreCase: boolean,
+    stripAnsi: boolean,
+    maxResults?: number,
+  ): Promise<LogSearchResult>;
+  readLogWindow(
+    sourceId: SourceId,
+    byteOffset: number,
+    lineNoHint: number,
+    maxLines?: number,
+    stripAnsi?: boolean,
+  ): Promise<LogSearchMatch[]>;
+  extractStrings(
+    target: RawTarget,
+    encoding: string,
+    minLen?: number,
+    maxResults?: number,
+    startOffset?: number,
+    maxScanBytes?: number,
+  ): Promise<ExtractedString[]>;
   pickFile(): Promise<string | null>;
 }
 
@@ -238,8 +272,8 @@ async function invokeRawReadBinary(
 }
 
 const electronApi: ViewerApi = {
-  openSource: (path, zeroCopy, copyDir) =>
-    call<SourceInfo>('open_source', { path, zeroCopy, copyDir }),
+  openSource: (path, zeroCopy, copyDir, autoLinkCompanions = true) =>
+    call<SourceInfo>('open_source', { path, zeroCopy, copyDir, autoLinkCompanions }),
   closeSource: (sourceId) => call<VerifyReport>('close_source', { sourceId }),
   verifySource: (sourceId) => call<VerifyReport>('verify_source', { sourceId }),
   hashStatus: (sourceId) => call<HashState>('hash_status', { sourceId }),
@@ -248,13 +282,14 @@ const electronApi: ViewerApi = {
   getSchema: (sourceId, datasetId) => call<DatasetSchema>('get_schema', { sourceId, datasetId }),
   getTree: (sourceId, datasetId) => call<TreeNode>('get_tree', { sourceId, datasetId }),
   setViewMode: (sourceId, mode) => call<SourceInfo>('set_view_mode', { sourceId, mode }),
-  startQuery: (sourceId, datasetId, filter = null, tzOffsetSecs = null, pageSize = null) =>
+  startQuery: (sourceId, datasetId, filter = null, tzOffsetSecs = null, pageSize = null, sort = null) =>
     call<string>('start_query', {
       sourceId,
       datasetId,
       filter,
       tzOffsetSecs,
       pageSize,
+      sort,
     }),
   fetchQueryPage: (queryId, cursor, limit) =>
     call<PageResult<RowData>>('fetch_query_page', {
@@ -318,8 +353,8 @@ const electronApi: ViewerApi = {
   capabilities: () => call<BuildCapabilities>('capabilities', {}),
   recoverDeleted: (sourceId, maxPages = 512, maxResults = 500) =>
     call('recover_deleted', { sourceId, maxPages, maxResults }),
-  recoverDeletedReport: (sourceId, maxPages = 512, maxResults = 500) =>
-    call<RecoveryReport>('recover_deleted_report', { sourceId, maxPages, maxResults }),
+  recoverDeletedReport: (sourceId, maxPages = 4096, maxResults = 2000, query = null) =>
+    call<RecoveryReport>('recover_deleted_report', { sourceId, maxPages, maxResults, query }),
   matchAppProfiles: (sourceId) => call('match_app_profiles', { sourceId }),
   listPlugins: () => call('list_plugins'),
   callPlugin: (pluginId, method, params) => call('call_plugin', { pluginId, method, params }),
@@ -342,6 +377,39 @@ const electronApi: ViewerApi = {
       tzOffsetSecs,
       format,
       options,
+    }),
+  searchLog: (sourceId, query, isRegex, ignoreCase, stripAnsi, maxResults = 5000) =>
+    call<LogSearchResult>('search_log', {
+      sourceId,
+      query,
+      isRegex,
+      ignoreCase,
+      stripAnsi,
+      maxResults,
+    }),
+  readLogWindow: (sourceId, byteOffset, lineNoHint, maxLines = 40, stripAnsi = true) =>
+    call<LogSearchMatch[]>('read_log_window', {
+      sourceId,
+      byteOffset,
+      lineNoHint,
+      maxLines,
+      stripAnsi,
+    }),
+  extractStrings: (
+    target,
+    encoding,
+    minLen = 4,
+    maxResults = 500,
+    startOffset = 0,
+    maxScanBytes = 4 * 1024 * 1024,
+  ) =>
+    call<ExtractedString[]>('extract_strings', {
+      target,
+      encoding,
+      minLen,
+      maxResults,
+      startOffset,
+      maxScanBytes,
     }),
   pickFile: () => call<string | null>('pick_file'),
 };
@@ -2258,6 +2326,14 @@ const demoApi: ViewerApi = {
   matchAppProfiles: async () => [],
   listPlugins: async () => [],
   callPlugin: async () => ({ events: [] }),
+  searchLog: async () => ({
+    total_matches: 0,
+    lines_scanned: 0,
+    truncated: false,
+    matches: [],
+  }),
+  readLogWindow: async () => [],
+  extractStrings: async () => [],
   pickFile: async () => {
     const selected = DEMO_PATHS[demoState.pickIndex % DEMO_PATHS.length];
     demoState.pickIndex += 1;

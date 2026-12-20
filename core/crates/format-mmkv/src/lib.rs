@@ -66,8 +66,8 @@ fn read_varint32(buf: &[u8], pos: &mut usize) -> Option<usize> {
 const MAX_MMKV_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub fn parse_mmkv_file(path: &Path) -> Result<Vec<MmkvRecord>, ServiceError> {
-    let mut file = File::open(path)
-        .map_err(|e| ServiceError::Io(format!("failed to open MMKV file: {e}")))?;
+    let mut file =
+        File::open(path).map_err(|e| ServiceError::Io(format!("failed to open MMKV file: {e}")))?;
     let len = file
         .metadata()
         .map_err(|e| ServiceError::Io(format!("failed to stat MMKV file: {e}")))?
@@ -162,8 +162,8 @@ pub fn parse_mmkv_encrypted_file(
             read_mmkv_crc_iv(Path::new(&crc_os))?
         }
     };
-    let mut file = File::open(path)
-        .map_err(|e| ServiceError::Io(format!("failed to open MMKV file: {e}")))?;
+    let mut file =
+        File::open(path).map_err(|e| ServiceError::Io(format!("failed to open MMKV file: {e}")))?;
     let len = file
         .metadata()
         .map_err(|e| ServiceError::Io(format!("failed to stat MMKV file: {e}")))?
@@ -242,14 +242,20 @@ fn format_mmkv_value(val: &[u8]) -> String {
     if let Some(str_len) = read_varint32(val, &mut p) {
         if p + str_len == val.len() && str_len > 0 {
             if let Ok(s) = std::str::from_utf8(&val[p..]) {
-                if !s.bytes().any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t') {
+                if !s
+                    .bytes()
+                    .any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
+                {
                     return s.to_string();
                 }
             }
         }
     }
     if let Ok(s) = std::str::from_utf8(val) {
-        if !s.bytes().any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t') {
+        if !s
+            .bytes()
+            .any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
+        {
             return s.to_string();
         }
     }
@@ -270,7 +276,14 @@ pub fn records_to_rows(records: &[MmkvRecord]) -> Vec<RowData> {
         .map(|(idx, r)| RowData {
             rowid: Some((idx + 1) as i64),
             values: vec![
-                CellValue::Text(if r.is_historical { "Historical" } else { "Live" }.to_string()),
+                CellValue::Text(
+                    if r.is_historical {
+                        "Historical"
+                    } else {
+                        "Live"
+                    }
+                    .to_string(),
+                ),
                 CellValue::Text(r.key.clone()),
                 CellValue::Text(format_mmkv_value(&r.value)),
                 CellValue::Int(r.value.len() as i64),

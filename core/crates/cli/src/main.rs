@@ -5,17 +5,23 @@
 //! original evidence is verified.
 
 use std::fmt::Write as _;
-use std::io::{self, BufRead, Write as _};
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use forensic_db_core::CoreService;
 use forensic_db_service::{
-    BlobExportMode, ByteSearchHit, ByteSearchMode, DatasetId, DatasetSchema, DatasetSummary,
-    ExportFormat, ExportOptions, ExportResult, FilterValidation, OpenMode, PageResult, QueryRequest,
-    RawTarget, RowData, SearchId, Service, ServiceError, SourceInfo, TreeNode, ViewMode,
+    BlobExportMode, BlobRefId, ByteSearchHit, ByteSearchMode, DatasetId, DatasetSchema,
+    DatasetSummary, ExportFormat, ExportOptions, ExportResult, FilterValidation, LogSearchMatch,
+    OpenMode, PageResult, QueryRequest, RawTarget, RowData, SearchId, Service, ServiceError,
+    SortDir, SortSpec, SourceId, SourceInfo, SqlCipherParams, TreeNode, ViewMode,
 };
+use serde_json::Value;
+
+const DEFAULT_TZ_OFFSET_SECS: i32 = 28_800;
+const DEFAULT_EXTRACT_SCAN_BYTES: u32 = 4 * 1024 * 1024;
+const READ_LOG_AUTO_LINE_NO_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Parser, Debug)]
 #[command(name = "fdbv", version, about = "ForensicDB Viewer debug CLI")]
@@ -26,9 +32,41 @@ struct Cli {
     /// Base directory for working copies, blobs and the session log.
     #[arg(long, global = true)]
     work_dir: Option<PathBuf>,
+    /// Explicit working-copy directory override for WorkingCopy mode.
+    #[arg(long, global = true)]
+    copy_dir: Option<PathBuf>,
     /// Open the original file directly with immutable=1 (no working copy).
     #[arg(long, global = true)]
     zero_copy: bool,
+    /// Disable automatic linking of SQLite companion files (-wal/-shm/-journal).
+    #[arg(long, global = true)]
+    no_auto_link_companions: bool,
+    /// SQLCipher key/passphrase; when present the source is opened via open_sqlcipher.
+    #[arg(long, global = true)]
+    sqlcipher_key: Option<String>,
+    /// Read the SQLCipher key/passphrase from a file (whitespace-trimmed).
+    /// The FDBV_SQLCIPHER_KEY environment variable is also honored when no
+    /// explicit key or key file is provided.
+    #[arg(long, global = true, value_name = "PATH")]
+    sqlcipher_key_file: Option<PathBuf>,
+    /// Built-in SQLCipher parameter preset id.
+    #[arg(long, global = true)]
+    sqlcipher_preset: Option<String>,
+    /// Override SQLCipher KDF iteration count.
+    #[arg(long, global = true)]
+    sqlcipher_kdf_iter: Option<u32>,
+    /// Override SQLCipher page size.
+    #[arg(long, global = true)]
+    sqlcipher_page_size: Option<u32>,
+    /// Override SQLCipher HMAC algorithm (HMAC_SHA1/HMAC_SHA256/HMAC_SHA512).
+    #[arg(long, global = true)]
+    sqlcipher_hmac_algo: Option<String>,
+    /// Override SQLCipher KDF algorithm (PBKDF2_HMAC_SHA1/SHA256/SHA512).
+    #[arg(long, global = true)]
+    sqlcipher_kdf_algo: Option<String>,
+    /// Override SQLCipher plaintext header size (currently only 0 is accepted by the service contract).
+    #[arg(long, global = true)]
+    sqlcipher_plaintext_header_size: Option<u32>,
     #[command(subcommand)]
     command: Command,
 }
@@ -58,6 +96,9 @@ enum Command {
         /// Filter expression (DSL) applied to the dataset.
         #[arg(long)]
         filter: Option<String>,
+        /// Sort specification FIELD[:asc|desc], repeatable.
+        #[arg(long, value_name = "FIELD[:asc|desc]")]
+        sort: Vec<String>,
         /// Display timezone offset in seconds for timestamp literals.
         #[arg(long, default_value_t = 28_800)]
         tz_offset: i32,
@@ -109,8 +150,20 @@ enum Command {
         blob_mode: BlobModeArg,
         #[arg(long, num_args = 1..)]
         filter: Option<Vec<String>>,
+        /// Sort specification FIELD[:asc|desc], repeatable.
+        #[arg(long, value_name = "FIELD[:asc|desc]")]
+        sort: Vec<String>,
         #[arg(long, default_value_t = 28_800)]
         tz_offset: i32,
+        /// Skip waiting for background SHA-256 verification before exporting.
+        #[arg(long)]
+        no_wait_hash: bool,
+        /// Optional maximum seconds to wait for SHA-256 verification.
+        #[arg(long)]
+        hash_timeout: Option<u64>,
+        /// Emit SHA-256 verification wait progress to stderr.
+        #[arg(long)]
+        progress: bool,
     },
     /// Execute a read-only SQL query against a SQLite database.
     Sql {
@@ -134,12 +187,69 @@ enum Command {
         max_pages: u32,
         #[arg(long, default_value_t = 500)]
         max_results: usize,
+        /// Optional case-insensitive keyword filter for fragments/records.
+        #[arg(long)]
+        query: Option<String>,
+        /// Include structured recovered-record summary details.
+        #[arg(long)]
+        records: bool,
     },
     /// Run recursive BLOB/Protobuf/compression decode chain on a file.
     DecodeBlob {
         path: String,
         #[arg(long, default_value_t = 4)]
         max_depth: u32,
+    },
+    /// Stream-search a text/log file for matching lines.
+    SearchLog {
+        path: String,
+        #[arg(long)]
+        query: String,
+        #[arg(long)]
+        regex: bool,
+        #[arg(long)]
+        ignore_case: bool,
+        #[arg(long)]
+        strip_ansi: bool,
+        #[arg(long)]
+        no_strip_ansi: bool,
+        #[arg(long, default_value_t = 200)]
+        max_matches: u32,
+    },
+    /// Read a context window of log lines around a byte offset.
+    ReadLogWindow {
+        path: String,
+        #[arg(long)]
+        offset: u64,
+        /// Known 1-based line number at `--offset`. When omitted, files up to
+        /// 8 MiB are counted from the start; larger files use a relative hint of
+        /// 1 and emit a notice to stderr.
+        #[arg(long)]
+        line_no: Option<u64>,
+        #[arg(long, default_value_t = 10)]
+        before: u32,
+        #[arg(long, default_value_t = 10)]
+        after: u32,
+        #[arg(long)]
+        strip_ansi: bool,
+        #[arg(long)]
+        no_strip_ansi: bool,
+    },
+    /// Extract printable string runs from raw source bytes.
+    ExtractStrings {
+        path: String,
+        #[arg(long, value_enum, default_value_t = TargetArg::Main)]
+        target: TargetArg,
+        #[arg(long, default_value = "utf-8")]
+        encoding: String,
+        #[arg(long, default_value_t = 4)]
+        min_len: u32,
+        #[arg(long, default_value_t = 500)]
+        max_results: u32,
+        #[arg(long, default_value_t = 0)]
+        start_offset: u64,
+        #[arg(long, default_value_t = DEFAULT_EXTRACT_SCAN_BYTES)]
+        max_scan_bytes: u32,
     },
     /// Match built-in declarative App semantic profiles against a SQLite database.
     Profiles { path: String },
@@ -224,6 +334,217 @@ impl ViewArg {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct SqlCipherCliOptions {
+    key: Option<String>,
+    key_is_raw_hex: Option<bool>,
+    preset: Option<String>,
+    cipher_compatibility: Option<u8>,
+    kdf_iter: Option<u32>,
+    page_size: Option<u32>,
+    hmac_algo: Option<String>,
+    kdf_algo: Option<String>,
+    plaintext_header_size: Option<u32>,
+}
+
+impl SqlCipherCliOptions {
+    fn has_non_key_options(&self) -> bool {
+        self.key_is_raw_hex.is_some()
+            || self.preset.is_some()
+            || self.cipher_compatibility.is_some()
+            || self.kdf_iter.is_some()
+            || self.page_size.is_some()
+            || self.hmac_algo.is_some()
+            || self.kdf_algo.is_some()
+            || self.plaintext_header_size.is_some()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OpenCliOptions {
+    zero_copy: bool,
+    copy_dir: Option<String>,
+    auto_link_companions: bool,
+    sqlcipher: SqlCipherCliOptions,
+}
+
+impl OpenCliOptions {
+    fn mode(&self) -> OpenMode {
+        build_open_mode(self.zero_copy, self.copy_dir.clone())
+    }
+}
+
+fn build_open_mode(zero_copy: bool, copy_dir: Option<String>) -> OpenMode {
+    if zero_copy {
+        OpenMode::ZeroCopyImmutable
+    } else {
+        OpenMode::WorkingCopy { copy_dir }
+    }
+}
+
+fn resolve_sqlcipher_key(cli: &Cli) -> Result<Option<String>, ServiceError> {
+    if let Some(key) = cli.sqlcipher_key.as_deref() {
+        if !key.is_empty() {
+            return Ok(Some(key.to_string()));
+        }
+    }
+    if let Some(path) = cli.sqlcipher_key_file.as_ref() {
+        let metadata = std::fs::metadata(path).map_err(|error| {
+            ServiceError::Io(format!(
+                "failed to read SQLCipher key file {}: {error}",
+                path.display()
+            ))
+        })?;
+        if metadata.len() > 64 * 1024 {
+            return Err(ServiceError::InvalidArgument(
+                "SQLCipher key file exceeds 64 KiB limit".to_string(),
+            ));
+        }
+        let content = std::fs::read_to_string(path).map_err(|error| {
+            ServiceError::Io(format!(
+                "failed to read SQLCipher key file {}: {error}",
+                path.display()
+            ))
+        })?;
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(ServiceError::InvalidArgument(
+                "SQLCipher key file is empty".to_string(),
+            ));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if let Ok(value) = std::env::var("FDBV_SQLCIPHER_KEY") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn open_options_from_cli(cli: &Cli) -> Result<OpenCliOptions, ServiceError> {
+    let copy_dir = cli
+        .copy_dir
+        .as_ref()
+        .or(cli.work_dir.as_ref())
+        .map(|dir| dir.to_string_lossy().into_owned());
+    let key = resolve_sqlcipher_key(cli)?;
+    Ok(OpenCliOptions {
+        zero_copy: cli.zero_copy,
+        copy_dir,
+        auto_link_companions: !cli.no_auto_link_companions,
+        sqlcipher: SqlCipherCliOptions {
+            key,
+            key_is_raw_hex: None,
+            preset: cli.sqlcipher_preset.clone(),
+            cipher_compatibility: None,
+            kdf_iter: cli.sqlcipher_kdf_iter,
+            page_size: cli.sqlcipher_page_size,
+            hmac_algo: cli.sqlcipher_hmac_algo.clone(),
+            kdf_algo: cli.sqlcipher_kdf_algo.clone(),
+            plaintext_header_size: cli.sqlcipher_plaintext_header_size,
+        },
+    })
+}
+
+fn build_sqlcipher_params(
+    service: &CoreService,
+    options: &SqlCipherCliOptions,
+) -> Result<SqlCipherParams, ServiceError> {
+    let key = options
+        .key
+        .clone()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ServiceError::InvalidArgument("SQLCipher key must not be empty".to_string())
+        })?;
+
+    let mut key_is_raw_hex = false;
+    let mut cipher_compatibility: Option<u8> = None;
+    let mut cipher_page_size = None;
+    let mut kdf_iter = None;
+    let mut hmac_algorithm = None;
+    let mut kdf_algorithm = None;
+
+    if let Some(name) = options.preset.as_deref() {
+        let presets = service.sqlcipher_presets();
+        let preset = presets
+            .into_iter()
+            .find(|preset| preset.id.eq_ignore_ascii_case(name.trim()))
+            .ok_or_else(|| {
+                ServiceError::InvalidArgument(format!("unknown SQLCipher preset '{name}'"))
+            })?;
+        key_is_raw_hex = preset.raw_hex_key;
+        cipher_compatibility = match preset.cipher_compatibility {
+            Some(value) => Some(u8::try_from(value).map_err(|_| {
+                ServiceError::InvalidArgument(format!(
+                    "SQLCipher preset '{name}' cipher_compatibility is out of range"
+                ))
+            })?),
+            None => None,
+        };
+        cipher_page_size = preset.cipher_page_size;
+        kdf_iter = preset.kdf_iter;
+    }
+
+    if let Some(value) = options.key_is_raw_hex {
+        key_is_raw_hex = value;
+    }
+    if let Some(value) = options.cipher_compatibility {
+        cipher_compatibility = Some(value);
+    }
+    if let Some(value) = options.page_size {
+        cipher_page_size = Some(value);
+    }
+    if let Some(value) = options.kdf_iter {
+        kdf_iter = Some(value);
+    }
+    if let Some(value) = options.hmac_algo.clone() {
+        hmac_algorithm = Some(value);
+    }
+    if let Some(value) = options.kdf_algo.clone() {
+        kdf_algorithm = Some(value);
+    }
+    if let Some(size) = options.plaintext_header_size {
+        if size != 0 {
+            return Err(ServiceError::InvalidArgument(
+                "--sqlcipher-plaintext-header-size is not supported by the current service contract"
+                    .to_string(),
+            ));
+        }
+    }
+
+    Ok(SqlCipherParams {
+        key,
+        key_is_raw_hex,
+        cipher_compatibility,
+        cipher_page_size,
+        kdf_iter,
+        hmac_algorithm,
+        kdf_algorithm,
+    })
+}
+
+fn open_source(
+    service: &CoreService,
+    path: &str,
+    options: &OpenCliOptions,
+) -> Result<SourceInfo, ServiceError> {
+    if options.sqlcipher.key.is_some() {
+        let params = build_sqlcipher_params(service, &options.sqlcipher)?;
+        service.open_sqlcipher(path, options.mode(), params)
+    } else {
+        if options.sqlcipher.has_non_key_options() {
+            return Err(ServiceError::InvalidArgument(
+                "--sqlcipher-key is required when other SQLCipher options are specified"
+                    .to_string(),
+            ));
+        }
+        service.open_with_options(path, options.mode(), options.auto_link_companions)
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 enum Output {
     Info(SourceInfo),
@@ -263,6 +584,9 @@ fn command_path(command: &Command) -> Option<&str> {
         | Command::LocateRow { path, .. }
         | Command::RecoverDeleted { path, .. }
         | Command::DecodeBlob { path, .. }
+        | Command::SearchLog { path, .. }
+        | Command::ReadLogWindow { path, .. }
+        | Command::ExtractStrings { path, .. }
         | Command::Profiles { path } => Some(path.as_str()),
         Command::MmkvDecrypt { .. }
         | Command::SqlcipherPresets
@@ -279,9 +603,13 @@ fn main() -> ExitCode {
         Ok(service) => service,
         Err(error) => return report_error(cli.json, &error),
     };
+    let open_options = match open_options_from_cli(&cli) {
+        Ok(options) => options,
+        Err(error) => return report_error(cli.json, &error),
+    };
 
     if matches!(cli.command, Command::Session) {
-        return run_jsonl_session(&service, cli.work_dir.as_ref(), cli.zero_copy);
+        return run_jsonl_session(&service, &open_options);
     }
 
     let Some(path) = command_path(&cli.command) else {
@@ -293,22 +621,19 @@ fn main() -> ExitCode {
             Err(error) => report_error(cli.json, &error),
         };
     };
-    let copy_dir = cli
-        .work_dir
-        .as_ref()
-        .map(|dir| dir.to_string_lossy().into_owned());
-    let mode = if cli.zero_copy {
-        OpenMode::ZeroCopyImmutable
-    } else {
-        OpenMode::WorkingCopy { copy_dir }
-    };
-    let info = match service.open(path, mode) {
+    let info = match open_source(&service, path, &open_options) {
         Ok(info) => info,
         Err(error) => return report_error(cli.json, &error),
     };
 
-    let operation = run_command(&service, &info, &cli.command);
-    let close_result = service.close(&info.id);
+    let operation = run_command(&service, &info, &cli.command, cli.json);
+    // N-36: When an operation fails (e.g. `--hash-timeout` or `--no-wait-hash`), use fast close
+    // so exit verification never blocks for another full-file SHA-256 wait + rehash.
+    let close_result = if operation.is_ok() {
+        service.close(&info.id)
+    } else {
+        service.close_fast_on_exit(&info.id)
+    };
 
     match operation {
         Ok(output) => match close_result {
@@ -342,10 +667,80 @@ fn main() -> ExitCode {
     }
 }
 
+fn is_hash_not_ready_error(err: &ServiceError) -> bool {
+    let msg = err.to_string();
+    msg.to_ascii_lowercase().contains("hash") || msg.contains("哈希校验尚未完成")
+}
+
+fn wait_hash_with_options(
+    service: &CoreService,
+    source_id: &SourceId,
+    timeout_secs: Option<u64>,
+    show_progress: bool,
+    json_mode: bool,
+) -> Result<forensic_db_service::HashState, ServiceError> {
+    let start = std::time::Instant::now();
+    let deadline = timeout_secs.map(|s| start + std::time::Duration::from_secs(s));
+    let mut emitted_notice = false;
+    let mut last_pct: Option<u32> = None;
+
+    loop {
+        let state = service.hash_status(source_id)?;
+        match state {
+            forensic_db_service::HashState::Ready { .. } => {
+                if emitted_notice {
+                    eprintln!(
+                        "[fdbv] SHA-256 verification ready ({:.2}s)",
+                        start.elapsed().as_secs_f64()
+                    );
+                }
+                return Ok(state);
+            }
+            forensic_db_service::HashState::Failed { ref error } => {
+                return Err(ServiceError::Internal(format!(
+                    "SHA-256 verification failed: {error}"
+                )));
+            }
+            forensic_db_service::HashState::Pending
+            | forensic_db_service::HashState::Computing { .. } => {
+                let elapsed = start.elapsed();
+                if let Some(dl) = deadline {
+                    if std::time::Instant::now() >= dl {
+                        return Err(ServiceError::Internal(format!(
+                            "timed out waiting for SHA-256 verification after {:.1}s (increase --hash-timeout or check source I/O)",
+                            elapsed.as_secs_f64()
+                        )));
+                    }
+                }
+                let should_emit = show_progress
+                    || (!json_mode && elapsed >= std::time::Duration::from_millis(300));
+                if should_emit {
+                    let pct = match state {
+                        forensic_db_service::HashState::Computing { progress } => {
+                            ((progress * 100.0).round() as u32).min(100)
+                        }
+                        _ => 0,
+                    };
+                    if !emitted_notice || last_pct != Some(pct) {
+                        eprintln!(
+                            "[fdbv] Waiting for SHA-256 verification: {pct}% ({:.1}s)",
+                            elapsed.as_secs_f64()
+                        );
+                        emitted_notice = true;
+                        last_pct = Some(pct);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
 fn run_command(
     service: &CoreService,
     info: &SourceInfo,
     command: &Command,
+    json_mode: bool,
 ) -> Result<Output, ServiceError> {
     match command {
         Command::Info { .. } => {
@@ -372,15 +767,17 @@ fn run_command(
             cursor,
             view,
             filter,
+            sort,
             tz_offset,
             ..
         } => {
             apply_view(service, info, *view)?;
+            let sort = parse_sort_specs(sort)?;
             let query_id = service.query(QueryRequest {
                 source_id: info.id.clone(),
                 dataset_id: DatasetId::new(dataset.clone()),
                 filter: filter.clone(),
-                sort: Vec::new(),
+                sort,
                 page_size: Some(*limit),
                 tz_offset_secs: Some(*tz_offset),
             })?;
@@ -442,8 +839,8 @@ fn run_command(
                 },
                 (None, None, Some(parts)) => {
                     let mut pattern = parts.join(" ");
-                    if *ignore_case && !pattern.starts_with("(?") {
-                        pattern = format!("(?i){pattern}");
+                    if *ignore_case {
+                        pattern = format!("(?i:{pattern})");
                     }
                     ByteSearchMode::ByteRegex {
                         pattern,
@@ -470,15 +867,25 @@ fn run_command(
             format,
             blob_mode,
             filter,
+            sort,
             tz_offset,
+            no_wait_hash,
+            hash_timeout,
+            progress,
             ..
         } => {
+            // N-20 / N-30: wait for background SHA-256 readiness gate with optional
+            // timeout and stderr progress output (never polluting stdout JSON).
+            if !*no_wait_hash {
+                wait_hash_with_options(service, &info.id, *hash_timeout, *progress, json_mode)?;
+            }
             let filter_text = filter.as_ref().map(|parts| parts.join(" "));
+            let sort = parse_sort_specs(sort)?;
             let query_id = service.query(QueryRequest {
                 source_id: info.id.clone(),
                 dataset_id: DatasetId::new(dataset.clone()),
                 filter: filter_text,
-                sort: Vec::new(),
+                sort,
                 page_size: None,
                 tz_offset_secs: Some(*tz_offset),
             })?;
@@ -490,7 +897,17 @@ fn run_command(
                 blob_mode: blob_mode.into_blob_mode(),
                 limit: None,
             };
-            let result = service.export(&query_id, format.into_format(), options)?;
+            let result = service
+                .export(&query_id, format.into_format(), options)
+                .map_err(|err| {
+                    if *no_wait_hash && is_hash_not_ready_error(&err) {
+                        ServiceError::InvalidArgument(format!(
+                            "{err}; re-run without --no-wait-hash so CLI waits for SHA-256 verification"
+                        ))
+                    } else {
+                        err
+                    }
+                })?;
             Ok(Output::Export(result))
         }
         Command::Sql { sql, limit, .. } => {
@@ -508,22 +925,106 @@ fn run_command(
         Command::RecoverDeleted {
             max_pages,
             max_results,
+            query,
+            records,
             ..
         } => {
-            let report = service.recover_deleted_report(&info.id, *max_pages, *max_results)?;
-            let truncated = report.truncated_pages || report.truncated_results || report.wal_truncated;
+            let report = service.recover_deleted_report_filtered(
+                &info.id,
+                *max_pages,
+                *max_results,
+                query.as_deref(),
+            )?;
+            let truncated =
+                report.truncated_pages || report.truncated_results || report.wal_truncated;
+            let record_count = report.records.len();
+            let records_truncated = report.records_truncated;
             let mut val = serde_json::to_value(&report)?;
             if let Some(obj) = val.as_object_mut() {
                 // Backward-compatibility fields for pre-v0.3.2 CLI JSON consumers.
                 obj.insert("source_id".to_string(), serde_json::json!(info.id));
                 obj.insert("max_pages_budget".to_string(), serde_json::json!(max_pages));
                 obj.insert("truncated".to_string(), serde_json::json!(truncated));
+                obj.insert("records_count".to_string(), serde_json::json!(record_count));
+                if *records {
+                    obj.insert(
+                        "records_summary".to_string(),
+                        serde_json::json!({
+                            "record_count": record_count,
+                            "records_truncated": records_truncated,
+                        }),
+                    );
+                }
             }
             Ok(Output::Json(val))
         }
         Command::DecodeBlob { max_depth, .. } => {
             let nodes = service.decode_blob(&RawTarget::SourceMain(info.id.clone()), *max_depth)?;
             Ok(Output::Json(serde_json::to_value(nodes)?))
+        }
+        Command::SearchLog {
+            query,
+            regex,
+            ignore_case,
+            no_strip_ansi,
+            max_matches,
+            ..
+        } => {
+            let strip_ansi = !*no_strip_ansi;
+            let result = service.search_log(
+                &info.id,
+                query,
+                *regex,
+                *ignore_case,
+                strip_ansi,
+                *max_matches,
+            )?;
+            Ok(Output::Json(serde_json::to_value(result)?))
+        }
+        Command::ReadLogWindow {
+            offset,
+            line_no,
+            before,
+            after,
+            no_strip_ansi,
+            ..
+        } => {
+            let strip_ansi = !*no_strip_ansi;
+            let resolved_line_no =
+                resolve_read_log_line_no(service, &info.id, *offset, *line_no, true)?;
+            let lines = read_log_window_with_context(
+                service,
+                &info.id,
+                *offset,
+                resolved_line_no,
+                *before,
+                *after,
+                strip_ansi,
+            )?;
+            Ok(Output::Json(serde_json::to_value(lines)?))
+        }
+        Command::ExtractStrings {
+            target,
+            encoding,
+            min_len,
+            max_results,
+            start_offset,
+            max_scan_bytes,
+            ..
+        } => {
+            let raw_target = match target {
+                TargetArg::Main => RawTarget::SourceMain(info.id.clone()),
+                TargetArg::Wal => RawTarget::SourceWal(info.id.clone()),
+            };
+            let strings = service.extract_strings(
+                &raw_target,
+                encoding,
+                *min_len,
+                *max_results,
+                *start_offset,
+                *max_scan_bytes,
+            )?;
+            Ok(Output::Json(serde_json::to_value(strings)?))
         }
         Command::Profiles { .. } => {
             let profiles = service.match_app_profiles(&info.id)?;
@@ -538,7 +1039,10 @@ fn run_command(
     }
 }
 
-fn run_standalone_command(service: &CoreService, command: &Command) -> Result<Output, ServiceError> {
+fn run_standalone_command(
+    service: &CoreService,
+    command: &Command,
+) -> Result<Output, ServiceError> {
     match command {
         Command::SqlcipherPresets => {
             let presets = service.sqlcipher_presets();
@@ -588,116 +1092,916 @@ fn run_standalone_command(service: &CoreService, command: &Command) -> Result<Ou
     }
 }
 
-fn run_jsonl_session(
-    service: &CoreService,
-    work_dir: Option<&PathBuf>,
-    zero_copy: bool,
-) -> ExitCode {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    let copy_dir = work_dir.map(|d| d.to_string_lossy().into_owned());
-    let mut opened: Vec<forensic_db_service::SourceId> = Vec::new();
+fn parse_sort_spec(raw: &str) -> Result<SortSpec, ServiceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServiceError::InvalidArgument(
+            "sort spec must not be empty".to_string(),
+        ));
+    }
+    let (field, direction) = match trimmed.split_once(':') {
+        Some((field, direction)) => (field.trim(), Some(direction.trim())),
+        None => (trimmed, None),
+    };
+    if field.is_empty() {
+        return Err(ServiceError::InvalidArgument(format!(
+            "sort spec '{raw}' has an empty field name"
+        )));
+    }
+    let dir = match direction {
+        None => SortDir::Asc,
+        Some(direction) => parse_sort_dir(direction).map_err(|_| {
+            ServiceError::InvalidArgument(format!(
+                "invalid sort direction '{direction}' in sort spec '{raw}' (expected asc or desc)"
+            ))
+        })?,
+    };
+    Ok(SortSpec {
+        field: field.to_string(),
+        dir,
+    })
+}
 
-    for line_res in stdin.lock().lines() {
+fn parse_sort_dir(raw: &str) -> Result<SortDir, ServiceError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("asc") {
+        Ok(SortDir::Asc)
+    } else if trimmed.eq_ignore_ascii_case("desc") {
+        Ok(SortDir::Desc)
+    } else {
+        Err(ServiceError::InvalidArgument(format!(
+            "invalid sort direction '{trimmed}' (expected asc or desc)"
+        )))
+    }
+}
+
+fn parse_sort_specs(values: &[String]) -> Result<Vec<SortSpec>, ServiceError> {
+    values.iter().map(|value| parse_sort_spec(value)).collect()
+}
+
+fn read_log_window_with_context(
+    service: &CoreService,
+    source_id: &SourceId,
+    offset: u64,
+    line_no_hint: u64,
+    before: u32,
+    after: u32,
+    strip_ansi: bool,
+) -> Result<Vec<LogSearchMatch>, ServiceError> {
+    service.read_log_context(source_id, offset, line_no_hint, before, after, strip_ansi)
+}
+
+/// Resolve the 1-based line number hint for `read-log-window`.
+///
+/// Explicit `--line-no` values are used directly without rescanning. When
+/// omitted, files up to [`READ_LOG_AUTO_LINE_NO_MAX_BYTES`] are counted from
+/// the start via the read-only service; larger files fall back to hint `1`
+/// with an explicit stderr notice so line numbers are never silently wrong.
+fn resolve_read_log_line_no(
+    service: &CoreService,
+    source_id: &SourceId,
+    offset: u64,
+    explicit_line_no: Option<u64>,
+    warn_on_large: bool,
+) -> Result<u64, ServiceError> {
+    if let Some(line_no) = explicit_line_no {
+        return Ok(line_no);
+    }
+    let target = RawTarget::SourceMain(source_id.clone());
+    let size = service.raw_size(&target)?;
+    if size <= READ_LOG_AUTO_LINE_NO_MAX_BYTES {
+        let read_len = usize::try_from(offset.min(size)).unwrap_or(usize::MAX);
+        let bytes = service.raw_read(&target, 0, read_len)?;
+        let newline_count = bytes.iter().filter(|&&byte| byte == b'\n').count() as u64;
+        return Ok(newline_count.saturating_add(1));
+    }
+    if warn_on_large {
+        eprintln!(
+            "提示：未指定 --line-no 且文件大于 8 MiB，已跳过全文行号扫描；返回的 line_no 以 1 为相对起点（可使用 --line-no 提供已知行号）。"
+        );
+    }
+    Ok(1)
+}
+
+enum SessionLineOutcome {
+    Response(serde_json::Value),
+    Quit(serde_json::Value),
+}
+
+fn run_jsonl_session(service: &CoreService, open_options: &OpenCliOptions) -> ExitCode {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut writer = stdout.lock();
+    let _ = run_jsonl_session_stream(service, open_options, stdin.lock(), &mut writer);
+    ExitCode::SUCCESS
+}
+
+fn run_jsonl_session_stream<R: BufRead, W: Write>(
+    service: &CoreService,
+    open_options: &OpenCliOptions,
+    reader: R,
+    writer: &mut W,
+) -> io::Result<()> {
+    let mut opened: Vec<SourceId> = Vec::new();
+    for line_res in reader.lines() {
         let Ok(line) = line_res else {
             break;
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let response = match serde_json::from_str::<serde_json::Value>(trimmed) {
-            Err(e) => serde_json::json!({ "ok": false, "error": format!("invalid json: {e}") }),
-            Ok(req) => {
-                let id = req.get("id").cloned();
-                let cmd = req.get("cmd").and_then(serde_json::Value::as_str).unwrap_or("");
-                let result: Result<serde_json::Value, ServiceError> = match cmd {
-                    "open" => {
-                        let path = req.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
-                        let mode = if zero_copy {
-                            OpenMode::ZeroCopyImmutable
-                        } else {
-                            OpenMode::WorkingCopy { copy_dir: copy_dir.clone() }
-                        };
-                        service.open(path, mode).and_then(|info| {
-                            opened.push(info.id.clone());
-                            Ok(serde_json::to_value(info)?)
-                        })
-                    }
-                    "close" => {
-                        let sid = req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("");
-                        let sid = forensic_db_service::SourceId::new(sid.to_string());
-                        opened.retain(|existing| existing != &sid);
-                        service.close(&sid).map(|()| serde_json::json!({ "closed": true }))
-                    }
-                    "datasets" => {
-                        let sid = forensic_db_service::SourceId::new(
-                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
-                        );
-                        service.list_datasets(&sid).and_then(|v| Ok(serde_json::to_value(v)?))
-                    }
-                    "sql" => {
-                        let sid = forensic_db_service::SourceId::new(
-                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
-                        );
-                        let sql = req.get("sql").and_then(serde_json::Value::as_str).unwrap_or("");
-                        let limit = req.get("limit").and_then(serde_json::Value::as_u64).unwrap_or(500) as u32;
-                        service.execute_sql(&sid, sql, limit).and_then(|v| Ok(serde_json::to_value(v)?))
-                    }
-                    "locate_offset" => {
-                        let sid = forensic_db_service::SourceId::new(
-                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
-                        );
-                        let offset = req.get("offset").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                        service.locate_offset(&sid, offset).and_then(|v| Ok(serde_json::to_value(v)?))
-                    }
-                    "locate_row" => {
-                        let sid = forensic_db_service::SourceId::new(
-                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
-                        );
-                        let dataset = req.get("dataset").and_then(serde_json::Value::as_str).unwrap_or("");
-                        let rowid = req.get("rowid").and_then(serde_json::Value::as_i64).unwrap_or(0);
-                        service.locate_row(&sid, dataset, rowid).and_then(|v| Ok(serde_json::to_value(v)?))
-                    }
-                    "recover_deleted" => {
-                        let sid = forensic_db_service::SourceId::new(
-                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
-                        );
-                        let max_pages = req.get("max_pages").and_then(serde_json::Value::as_u64).unwrap_or(512) as u32;
-                        let max_results = req.get("max_results").and_then(serde_json::Value::as_u64).unwrap_or(500) as usize;
-                        service.recover_deleted(&sid, max_pages, max_results).and_then(|v| Ok(serde_json::to_value(v)?))
-                    }
-                    "profiles" => {
-                        let sid = forensic_db_service::SourceId::new(
-                            req.get("source_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
-                        );
-                        service.match_app_profiles(&sid).and_then(|v| Ok(serde_json::to_value(v)?))
-                    }
-                    "verify_audit" => service.verify_session_chain().and_then(|v| Ok(serde_json::to_value(v)?)),
-                    "sqlcipher_presets" => Ok(serde_json::to_value(service.sqlcipher_presets()).unwrap_or(serde_json::Value::Null)),
-                    "quit" | "exit" => {
-                        let _ = writeln!(stdout, "{{\"ok\":true,\"bye\":true}}");
-                        let _ = stdout.flush();
-                        break;
-                    }
-                    other => Err(ServiceError::InvalidArgument(format!("unknown session cmd: {other}"))),
-                };
-                match result {
-                    Ok(val) => serde_json::json!({ "id": id, "ok": true, "result": val }),
-                    Err(err) => serde_json::json!({ "id": id, "ok": false, "error": err.to_string() }),
+        match process_session_line(service, open_options, &mut opened, &line) {
+            None => continue,
+            Some(SessionLineOutcome::Quit(value)) => {
+                if let Ok(text) = serde_json::to_string(&value) {
+                    let _ = writeln!(writer, "{text}");
+                }
+                let _ = writer.flush();
+                break;
+            }
+            Some(SessionLineOutcome::Response(response)) => {
+                if let Ok(text) = serde_json::to_string(&response) {
+                    let _ = writeln!(writer, "{text}");
+                    let _ = writer.flush();
                 }
             }
-        };
-        if let Ok(text) = serde_json::to_string(&response) {
-            let _ = writeln!(stdout, "{text}");
-            let _ = stdout.flush();
         }
     }
-
     for sid in opened {
         let _ = service.close(&sid);
     }
-    ExitCode::SUCCESS
+    Ok(())
+}
+
+fn process_session_line(
+    service: &CoreService,
+    open_options: &OpenCliOptions,
+    opened: &mut Vec<SourceId>,
+    line: &str,
+) -> Option<SessionLineOutcome> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let response = match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("invalid json: {e}") }),
+        Ok(req) => {
+            let id = req.get("id").cloned();
+            let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+            if matches!(cmd, "quit" | "exit") {
+                return Some(SessionLineOutcome::Quit(
+                    serde_json::json!({ "ok": true, "bye": true }),
+                ));
+            }
+            let result: Result<serde_json::Value, ServiceError> = match cmd {
+                "open" => session_open(service, open_options, &req, opened),
+                "open_sqlcipher" => session_open_sqlcipher(service, open_options, &req, opened),
+                "close" => {
+                    let sid = session_source_id(&req);
+                    opened.retain(|existing| existing != &sid);
+                    service
+                        .close(&sid)
+                        .map(|()| serde_json::json!({ "closed": true }))
+                }
+                "datasets" => {
+                    let sid = session_source_id(&req);
+                    service
+                        .list_datasets(&sid)
+                        .and_then(|v| Ok(serde_json::to_value(v)?))
+                }
+                "schema" => session_schema(service, &req),
+                "rows" => session_rows(service, &req),
+                "validate_filter" => session_validate_filter(service, &req),
+                "tree" => session_tree(service, &req),
+                "hex" => session_hex(service, &req),
+                "search" => session_search(service, &req),
+                "export" => session_export(service, &req),
+                "info" => session_info(service, &req),
+                "wait_hash" => session_wait_hash(service, &req),
+                "decode_blob" => session_decode_blob(service, &req),
+                "sql" => {
+                    let sid = session_source_id(&req);
+                    let sql = session_string(&req, &["sql"]).unwrap_or_default();
+                    let limit = match session_u32_or(&req, &["limit"], 500) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            return Some(SessionLineOutcome::Response(session_response(
+                                id,
+                                Err(err),
+                            )))
+                        }
+                    };
+                    service
+                        .execute_sql(&sid, &sql, limit)
+                        .and_then(|v| Ok(serde_json::to_value(v)?))
+                }
+                "locate_offset" => {
+                    let sid = session_source_id(&req);
+                    let offset = session_u64(&req, &["offset"]).unwrap_or(0);
+                    service
+                        .locate_offset(&sid, offset)
+                        .and_then(|v| Ok(serde_json::to_value(v)?))
+                }
+                "locate_row" => {
+                    let sid = session_source_id(&req);
+                    let dataset = session_string(&req, &["dataset"]).unwrap_or_default();
+                    let rowid = req.get("rowid").and_then(Value::as_i64).unwrap_or(0);
+                    service
+                        .locate_row(&sid, &dataset, rowid)
+                        .and_then(|v| Ok(serde_json::to_value(v)?))
+                }
+                "recover_deleted" => {
+                    let sid = session_source_id(&req);
+                    let max_pages = match session_u32_or(&req, &["max_pages"], 512) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            return Some(SessionLineOutcome::Response(session_response(
+                                id,
+                                Err(err),
+                            )))
+                        }
+                    };
+                    let max_results = session_u64(&req, &["max_results"]).unwrap_or(500) as usize;
+                    service
+                        .recover_deleted(&sid, max_pages, max_results)
+                        .and_then(|v| Ok(serde_json::to_value(v)?))
+                }
+                "search_log" => session_search_log(service, &req),
+                "read_log_window" => session_read_log_window(service, &req),
+                "extract_strings" => session_extract_strings(service, &req),
+                "profiles" => {
+                    let sid = session_source_id(&req);
+                    service
+                        .match_app_profiles(&sid)
+                        .and_then(|v| Ok(serde_json::to_value(v)?))
+                }
+                "verify_audit" => service
+                    .verify_session_chain()
+                    .and_then(|v| Ok(serde_json::to_value(v)?)),
+                "sqlcipher_presets" => {
+                    Ok(serde_json::to_value(service.sqlcipher_presets()).unwrap_or(Value::Null))
+                }
+                other => Err(ServiceError::InvalidArgument(format!(
+                    "unknown session cmd: {other}"
+                ))),
+            };
+            session_response(id, result)
+        }
+    };
+    Some(SessionLineOutcome::Response(response))
+}
+
+fn session_response(id: Option<Value>, result: Result<Value, ServiceError>) -> serde_json::Value {
+    match result {
+        Ok(val) => serde_json::json!({ "id": id, "ok": true, "result": val }),
+        Err(err) => serde_json::json!({ "id": id, "ok": false, "error": err.to_string() }),
+    }
+}
+
+fn session_source_id(req: &Value) -> SourceId {
+    SourceId::new(
+        req.get("source_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+fn value_lookup<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    let object = value.as_object()?;
+    for key in keys {
+        if let Some(found) = object.get(*key) {
+            if !found.is_null() {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn session_lookup<'a>(req: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    if let Some(found) = value_lookup(req, keys) {
+        return Some(found);
+    }
+    req.get("params")
+        .and_then(|params| value_lookup(params, keys))
+}
+
+fn session_string(req: &Value, keys: &[&str]) -> Option<String> {
+    session_lookup(req, keys)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn session_bool(req: &Value, keys: &[&str]) -> Option<bool> {
+    session_lookup(req, keys).and_then(Value::as_bool)
+}
+
+fn session_u64(req: &Value, keys: &[&str]) -> Option<u64> {
+    session_lookup(req, keys).and_then(Value::as_u64)
+}
+
+fn session_u32_opt(req: &Value, keys: &[&str]) -> Result<Option<u32>, ServiceError> {
+    match session_lookup(req, keys) {
+        None => Ok(None),
+        Some(value) => {
+            let number = value.as_u64().ok_or_else(|| {
+                ServiceError::InvalidArgument(format!(
+                    "field '{}' must be an unsigned integer",
+                    keys[0]
+                ))
+            })?;
+            u32::try_from(number).map(Some).map_err(|_| {
+                ServiceError::InvalidArgument(format!("field '{}' is out of u32 range", keys[0]))
+            })
+        }
+    }
+}
+
+fn session_u32_or(req: &Value, keys: &[&str], default: u32) -> Result<u32, ServiceError> {
+    Ok(session_u32_opt(req, keys)?.unwrap_or(default))
+}
+
+fn session_tz_offset(req: &Value) -> Result<i32, ServiceError> {
+    match session_lookup(req, &["tz_offset", "tz_offset_secs"]) {
+        None => Ok(DEFAULT_TZ_OFFSET_SECS),
+        Some(value) => {
+            let number = value.as_i64().ok_or_else(|| {
+                ServiceError::InvalidArgument(
+                    "field 'tz_offset' must be a signed integer".to_string(),
+                )
+            })?;
+            i32::try_from(number)
+                .map_err(|_| ServiceError::InvalidArgument("tz_offset is out of range".to_string()))
+        }
+    }
+}
+
+fn parse_session_filter(req: &Value) -> Option<String> {
+    match session_lookup(req, &["filter"]) {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Array(parts)) => Some(
+            parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    }
+}
+
+fn session_open(
+    service: &CoreService,
+    open_options: &OpenCliOptions,
+    req: &Value,
+    opened: &mut Vec<SourceId>,
+) -> Result<Value, ServiceError> {
+    let path = session_string(req, &["path"])
+        .ok_or_else(|| ServiceError::InvalidArgument("open requires 'path'".to_string()))?;
+    let zero_copy = session_bool(req, &["zero_copy", "zeroCopy"]).unwrap_or(open_options.zero_copy);
+    let copy_dir =
+        session_string(req, &["copy_dir", "copyDir"]).or_else(|| open_options.copy_dir.clone());
+    let auto_link = match session_bool(req, &["auto_link_companions", "autoLinkCompanions"]) {
+        Some(value) => value,
+        None => {
+            if session_bool(req, &["no_auto_link_companions"]).unwrap_or(false) {
+                false
+            } else {
+                open_options.auto_link_companions
+            }
+        }
+    };
+    let info = service.open_with_options(&path, build_open_mode(zero_copy, copy_dir), auto_link)?;
+    opened.push(info.id.clone());
+    serde_json::to_value(info).map_err(Into::into)
+}
+
+fn session_open_sqlcipher(
+    service: &CoreService,
+    open_options: &OpenCliOptions,
+    req: &Value,
+    opened: &mut Vec<SourceId>,
+) -> Result<Value, ServiceError> {
+    let path = session_string(req, &["path"]).ok_or_else(|| {
+        ServiceError::InvalidArgument("open_sqlcipher requires 'path'".to_string())
+    })?;
+    let mut sql = open_options.sqlcipher.clone();
+    if let Some(key) = session_string(req, &["key"]) {
+        sql.key = Some(key);
+    }
+    if let Some(preset) = session_string(req, &["preset", "sqlcipher_preset"]) {
+        sql.preset = Some(preset);
+    }
+    if let Some(value) = session_bool(req, &["key_is_raw_hex", "raw_hex"]) {
+        sql.key_is_raw_hex = Some(value);
+    }
+    if let Some(value) = session_u32_opt(req, &["cipher_compatibility", "compatibility"])? {
+        sql.cipher_compatibility = Some(u8::try_from(value).map_err(|_| {
+            ServiceError::InvalidArgument("cipher_compatibility is out of range".to_string())
+        })?);
+    }
+    if let Some(value) = session_u32_opt(req, &["kdf_iter"])? {
+        sql.kdf_iter = Some(value);
+    }
+    if let Some(value) = session_u32_opt(req, &["page_size", "cipher_page_size"])? {
+        sql.page_size = Some(value);
+    }
+    if let Some(value) = session_string(req, &["hmac_algo", "hmac_algorithm"]) {
+        sql.hmac_algo = Some(value);
+    }
+    if let Some(value) = session_string(req, &["kdf_algo", "kdf_algorithm"]) {
+        sql.kdf_algo = Some(value);
+    }
+    if let Some(value) = session_u32_opt(
+        req,
+        &["plaintext_header_size", "cipher_plaintext_header_size"],
+    )? {
+        sql.plaintext_header_size = Some(value);
+    }
+    let params = build_sqlcipher_params(service, &sql)?;
+    let zero_copy = session_bool(req, &["zero_copy", "zeroCopy"]).unwrap_or(open_options.zero_copy);
+    let copy_dir =
+        session_string(req, &["copy_dir", "copyDir"]).or_else(|| open_options.copy_dir.clone());
+    let info = service.open_sqlcipher(&path, build_open_mode(zero_copy, copy_dir), params)?;
+    opened.push(info.id.clone());
+    serde_json::to_value(info).map_err(Into::into)
+}
+
+fn session_schema(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let dataset = session_string(req, &["dataset", "dataset_id"])
+        .ok_or_else(|| ServiceError::InvalidArgument("schema requires 'dataset'".to_string()))?;
+    let schema = service.schema(&sid, &DatasetId::new(dataset))?;
+    serde_json::to_value(schema).map_err(Into::into)
+}
+
+fn session_rows(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let dataset = session_string(req, &["dataset", "dataset_id"])
+        .ok_or_else(|| ServiceError::InvalidArgument("rows requires 'dataset'".to_string()))?;
+    let filter = parse_session_filter(req);
+    let sort = parse_session_sort(session_lookup(req, &["sort"]))?;
+    let limit = session_u32_or(req, &["limit", "page_size"], 20)?;
+    let cursor = session_string(req, &["cursor"]);
+    let tz_offset = session_tz_offset(req)?;
+    let query_id = service.query(QueryRequest {
+        source_id: sid,
+        dataset_id: DatasetId::new(dataset),
+        filter,
+        sort,
+        page_size: Some(limit),
+        tz_offset_secs: Some(tz_offset),
+    })?;
+    let page = service.fetch(&query_id, cursor, limit)?;
+    serde_json::to_value(page).map_err(Into::into)
+}
+
+fn session_validate_filter(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let dataset = session_string(req, &["dataset", "dataset_id"]).ok_or_else(|| {
+        ServiceError::InvalidArgument("validate_filter requires 'dataset'".to_string())
+    })?;
+    let expr = session_string(req, &["expr"]).ok_or_else(|| {
+        ServiceError::InvalidArgument("validate_filter requires 'expr'".to_string())
+    })?;
+    let validation = service.validate_filter(&expr, &sid, &DatasetId::new(dataset))?;
+    serde_json::to_value(validation).map_err(Into::into)
+}
+
+fn session_tree(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let dataset = match session_string(req, &["dataset", "dataset_id"]) {
+        Some(dataset) => dataset,
+        None => {
+            let datasets = service.list_datasets(&sid)?;
+            let first = datasets
+                .first()
+                .ok_or_else(|| ServiceError::NotFound("source exposes no datasets".to_string()))?;
+            first.id.as_str().to_string()
+        }
+    };
+    let tree = service.get_tree(&sid, &DatasetId::new(dataset))?;
+    serde_json::to_value(tree).map_err(Into::into)
+}
+
+fn parse_session_target(req: &Value, source_id: &SourceId) -> Result<RawTarget, ServiceError> {
+    if let Some(target) = req.get("target") {
+        if target.is_null() {
+            return Ok(RawTarget::SourceMain(source_id.clone()));
+        }
+        if target.is_object() {
+            let parsed: RawTarget = serde_json::from_value(target.clone()).map_err(|e| {
+                ServiceError::InvalidArgument(format!("invalid target object: {e}"))
+            })?;
+            return Ok(parsed);
+        }
+        if let Some(name) = target.as_str() {
+            return match name.trim().to_ascii_lowercase().as_str() {
+                "" | "main" | "source_main" | "sourcemain" => {
+                    Ok(RawTarget::SourceMain(source_id.clone()))
+                }
+                "wal" | "source_wal" | "sourcewal" => Ok(RawTarget::SourceWal(source_id.clone())),
+                "blob" => {
+                    let blob_id = session_string(req, &["blob_id", "blobId"]).ok_or_else(|| {
+                        ServiceError::InvalidArgument(
+                            "target 'blob' requires 'blob_id'".to_string(),
+                        )
+                    })?;
+                    Ok(RawTarget::Blob(BlobRefId::new(blob_id)))
+                }
+                other => Err(ServiceError::InvalidArgument(format!(
+                    "unknown target '{other}' (expected main or wal)"
+                ))),
+            };
+        }
+        return Err(ServiceError::InvalidArgument(format!(
+            "invalid target: {target}"
+        )));
+    }
+    Ok(RawTarget::SourceMain(source_id.clone()))
+}
+
+fn session_hex(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let raw_target = parse_session_target(req, &sid)?;
+    let offset = session_u64(req, &["offset"]).unwrap_or(0);
+    let len_u64 = session_u64(req, &["len", "length"]).unwrap_or(256);
+    let len = usize::try_from(len_u64).map_err(|_| {
+        ServiceError::InvalidArgument("field 'len' is out of usize range".to_string())
+    })?;
+    let size = service.raw_size(&raw_target)?;
+    let bytes = service.raw_read(&raw_target, offset, len)?;
+    let target_label = match &raw_target {
+        RawTarget::SourceMain(_) => "main",
+        RawTarget::SourceWal(_) => "wal",
+        RawTarget::Blob(_) => "blob",
+    };
+    Ok(serde_json::json!({
+        "source_id": sid,
+        "target": target_label,
+        "offset": offset,
+        "len": bytes.len(),
+        "size": size,
+        "hex": encode_hex(&bytes),
+    }))
+}
+
+fn parse_encodings_value(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::String(raw) => {
+            let list = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            (!list.is_empty()).then_some(list)
+        }
+        Value::Array(items) => {
+            let list = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            (!list.is_empty()).then_some(list)
+        }
+        _ => None,
+    }
+}
+
+fn build_search_mode_from_shorthand(
+    mode_name: &str,
+    mode_scope: Option<&Value>,
+    req: &Value,
+) -> Result<ByteSearchMode, ServiceError> {
+    let pattern = mode_scope
+        .and_then(|scope| value_lookup(scope, &["pattern", "query", "text", "hex", "regex"]))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| session_string(req, &["pattern", "query", "text", "hex", "regex"]))
+        .ok_or_else(|| {
+            ServiceError::InvalidArgument(format!("search mode '{mode_name}' requires 'pattern'"))
+        })?;
+    let mode_key = mode_name.trim().to_ascii_lowercase().replace('-', "_");
+    let ignore_case = mode_scope
+        .and_then(|scope| value_lookup(scope, &["ascii_case_insensitive", "ignore_case"]))
+        .and_then(Value::as_bool)
+        .or_else(|| session_bool(req, &["ignore_case", "ascii_case_insensitive"]))
+        .unwrap_or(false);
+    match mode_key.as_str() {
+        "text" | "bytetext" | "byte_text" => {
+            let encodings = mode_scope
+                .and_then(|scope| value_lookup(scope, &["encodings"]))
+                .and_then(parse_encodings_value)
+                .or_else(|| session_lookup(req, &["encodings"]).and_then(parse_encodings_value))
+                .unwrap_or_else(|| vec!["utf-8".to_string()]);
+            Ok(ByteSearchMode::Text {
+                pattern,
+                encodings,
+                ascii_case_insensitive: ignore_case,
+            })
+        }
+        "hex" | "hexpattern" | "hex_pattern" => Ok(ByteSearchMode::HexPattern { pattern }),
+        "regex" | "byteregex" | "byte_regex" => {
+            let mut pattern = pattern;
+            if ignore_case {
+                pattern = format!("(?i:{pattern})");
+            }
+            let max_match_len = mode_scope
+                .and_then(|scope| value_lookup(scope, &["max_match_len"]))
+                .and_then(Value::as_u64)
+                .or_else(|| session_u64(req, &["max_match_len"]))
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(4096);
+            Ok(ByteSearchMode::ByteRegex {
+                pattern,
+                max_match_len,
+            })
+        }
+        other => Err(ServiceError::InvalidArgument(format!(
+            "unknown search mode '{other}'"
+        ))),
+    }
+}
+
+fn parse_session_search_mode(req: &Value) -> Result<ByteSearchMode, ServiceError> {
+    if let Some(mode_value) = session_lookup(req, &["mode"]) {
+        if let Some(mode_name) = mode_value.as_str() {
+            return build_search_mode_from_shorthand(mode_name, None, req);
+        }
+        if mode_value.is_object() {
+            if let Ok(parsed) = serde_json::from_value::<ByteSearchMode>(mode_value.clone()) {
+                return Ok(parsed);
+            }
+            if let Some(mode_name) =
+                value_lookup(mode_value, &["type", "kind", "mode"]).and_then(Value::as_str)
+            {
+                return build_search_mode_from_shorthand(mode_name, Some(mode_value), req);
+            }
+            if let Some((key, inner)) = mode_value
+                .as_object()
+                .and_then(|object| object.iter().next())
+            {
+                if inner.is_object() {
+                    return build_search_mode_from_shorthand(key, Some(inner), req);
+                }
+            }
+            return Err(ServiceError::InvalidArgument(
+                "unsupported search mode object".to_string(),
+            ));
+        }
+        return Err(ServiceError::InvalidArgument(format!(
+            "invalid search mode: {mode_value}"
+        )));
+    }
+    if session_lookup(req, &["pattern", "query", "text", "hex", "regex"]).is_some() {
+        return build_search_mode_from_shorthand("text", None, req);
+    }
+    Err(ServiceError::InvalidArgument(
+        "search requires 'mode'".to_string(),
+    ))
+}
+
+fn session_search(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let raw_target = parse_session_target(req, &sid)?;
+    let mode = parse_session_search_mode(req)?;
+    let limit = session_u32_or(req, &["limit"], 50)?;
+    let search_id = service.byte_search(&raw_target, mode)?;
+    let page = service.search_hits(&search_id, 0, limit)?;
+    Ok(serde_json::json!({
+        "search_id": search_id,
+        "rows": page.rows,
+        "next_cursor": page.next_cursor,
+        "has_more": page.has_more,
+        "total_estimate": page.total_estimate,
+        "type_mismatch_count": page.type_mismatch_count,
+    }))
+}
+
+fn parse_format_arg(raw: &str) -> Result<FormatArg, ServiceError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "csv" => Ok(FormatArg::Csv),
+        "jsonl" | "jsonlines" | "json-lines" | "json_lines" | "ndjson" => Ok(FormatArg::Jsonl),
+        other => Err(ServiceError::InvalidArgument(format!(
+            "unknown export format '{other}' (expected csv or jsonl)"
+        ))),
+    }
+}
+
+fn parse_blob_mode_arg(raw: &str) -> Result<BlobModeArg, ServiceError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hex" => Ok(BlobModeArg::Hex),
+        "base64" | "b64" => Ok(BlobModeArg::Base64),
+        "skip" | "none" => Ok(BlobModeArg::Skip),
+        other => Err(ServiceError::InvalidArgument(format!(
+            "unknown blob mode '{other}' (expected hex, base64 or skip)"
+        ))),
+    }
+}
+
+fn session_export(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    // N-20 / N-30: wait for SHA-256 readiness by default (callers may opt out with
+    // `wait_hash: false` or bound waiting via `hash_timeout_secs`).
+    let wait_hash = session_bool(req, &["wait_hash", "waitHash"]).unwrap_or(true);
+    let timeout_secs =
+        session_lookup(req, &["hash_timeout_secs", "hashTimeoutSecs"]).and_then(|v| v.as_u64());
+    if wait_hash {
+        wait_hash_with_options(service, &sid, timeout_secs, false, true)?;
+    }
+    let dataset = session_string(req, &["dataset", "dataset_id"])
+        .ok_or_else(|| ServiceError::InvalidArgument("export requires 'dataset'".to_string()))?;
+    let out = session_string(req, &["out", "output_path"])
+        .ok_or_else(|| ServiceError::InvalidArgument("export requires 'out'".to_string()))?;
+    let format =
+        parse_format_arg(&session_string(req, &["format"]).unwrap_or_else(|| "csv".to_string()))?;
+    let blob_mode = parse_blob_mode_arg(
+        &session_string(req, &["blob_mode"]).unwrap_or_else(|| "hex".to_string()),
+    )?;
+    let filter = parse_session_filter(req);
+    let sort = parse_session_sort(session_lookup(req, &["sort"]))?;
+    let tz_offset = session_tz_offset(req)?;
+    let query_id = service.query(QueryRequest {
+        source_id: sid,
+        dataset_id: DatasetId::new(dataset),
+        filter,
+        sort,
+        page_size: None,
+        tz_offset_secs: Some(tz_offset),
+    })?;
+    let options = ExportOptions {
+        output_path: Some(out),
+        include_metadata_header: false,
+        include_decoded_timestamps: true,
+        timezone: format!("UTC{}", offset_label(tz_offset)),
+        blob_mode: blob_mode.into_blob_mode(),
+        limit: None,
+    };
+    let result = service
+        .export(&query_id, format.into_format(), options)
+        .map_err(|err| {
+            if !wait_hash && is_hash_not_ready_error(&err) {
+                ServiceError::InvalidArgument(format!(
+                    "{err}; call {{\"cmd\":\"wait_hash\"}} first or omit wait_hash:false"
+                ))
+            } else {
+                err
+            }
+        })?;
+    serde_json::to_value(result).map_err(Into::into)
+}
+
+fn session_wait_hash(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let state = service.wait_hash(&sid)?;
+    serde_json::to_value(state).map_err(Into::into)
+}
+
+fn session_info(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    // Default to waiting for a clean final hash state; explicit
+    // `wait_hash: false` returns the current snapshot without blocking.
+    let hash_status = if session_bool(req, &["wait_hash", "waitHash"]).unwrap_or(true) {
+        service.wait_hash(&sid)?
+    } else {
+        service.hash_status(&sid)?
+    };
+    let source_info = service
+        .list_sources()?
+        .into_iter()
+        .find(|source| source.id == sid)
+        .ok_or_else(|| ServiceError::NotFound(format!("evidence source is not open: {sid}")))?;
+    Ok(serde_json::json!({
+        "source_info": source_info,
+        "hash_status": hash_status,
+    }))
+}
+
+fn session_decode_blob(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let max_depth = session_u32_or(req, &["max_depth", "maxDepth"], 4)?;
+    let target = if let Some(blob_id) = session_string(req, &["blob_id", "blobId"]) {
+        RawTarget::Blob(BlobRefId::new(blob_id))
+    } else {
+        let sid = session_source_id(req);
+        if sid.as_str().is_empty() {
+            return Err(ServiceError::InvalidArgument(
+                "decode_blob requires 'source_id' or 'blob_id'".to_string(),
+            ));
+        }
+        parse_session_target(req, &sid)?
+    };
+    let nodes = service.decode_blob(&target, max_depth)?;
+    serde_json::to_value(nodes).map_err(Into::into)
+}
+
+fn session_search_log(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let query = session_string(req, &["query"])
+        .ok_or_else(|| ServiceError::InvalidArgument("search_log requires 'query'".to_string()))?;
+    let is_regex = session_bool(req, &["is_regex", "regex"]).unwrap_or(false);
+    let ignore_case = session_bool(req, &["ignore_case"]).unwrap_or(false);
+    let strip_ansi = session_bool(req, &["strip_ansi"]).unwrap_or(true);
+    let max_matches = session_u32_or(req, &["max_matches", "max_results"], 200)?;
+    let result =
+        service.search_log(&sid, &query, is_regex, ignore_case, strip_ansi, max_matches)?;
+    serde_json::to_value(result).map_err(Into::into)
+}
+
+fn session_read_log_window(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let offset = session_u64(req, &["offset", "byte_offset"]).ok_or_else(|| {
+        ServiceError::InvalidArgument("read_log_window requires 'offset'".to_string())
+    })?;
+    let before = session_u32_or(req, &["before"], 10)?;
+    let after = session_u32_or(req, &["after"], 10)?;
+    let strip_ansi = session_bool(req, &["strip_ansi"]).unwrap_or(true);
+    let line_no = session_u64(req, &["line_no", "line_no_hint"]);
+    let resolved_line_no = resolve_read_log_line_no(service, &sid, offset, line_no, true)?;
+    let lines = read_log_window_with_context(
+        service,
+        &sid,
+        offset,
+        resolved_line_no,
+        before,
+        after,
+        strip_ansi,
+    )?;
+    serde_json::to_value(lines).map_err(Into::into)
+}
+
+fn session_extract_strings(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let target = parse_session_target(req, &sid)?;
+    let encoding = session_string(req, &["encoding"]).unwrap_or_else(|| "utf-8".to_string());
+    let min_len = session_u32_or(req, &["min_len"], 4)?;
+    let max_results = session_u32_or(req, &["max_results"], 500)?;
+    let start_offset = session_u64(req, &["start_offset"]).unwrap_or(0);
+    let max_scan_bytes = session_u32_or(req, &["max_scan_bytes"], DEFAULT_EXTRACT_SCAN_BYTES)?;
+    let strings = service.extract_strings(
+        &target,
+        &encoding,
+        min_len,
+        max_results,
+        start_offset,
+        max_scan_bytes,
+    )?;
+    serde_json::to_value(strings).map_err(Into::into)
+}
+
+fn parse_session_sort(value: Option<&Value>) -> Result<Vec<SortSpec>, ServiceError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::String(raw) => Ok(vec![parse_sort_spec(raw)?]),
+        Value::Array(items) => items.iter().map(parse_sort_item).collect(),
+        Value::Object(_) => Ok(vec![parse_sort_item(value)?]),
+        other => Err(ServiceError::InvalidArgument(format!(
+            "invalid sort specification: {other}"
+        ))),
+    }
+}
+
+fn parse_sort_item(item: &Value) -> Result<SortSpec, ServiceError> {
+    match item {
+        Value::String(raw) => parse_sort_spec(raw),
+        Value::Object(object) => {
+            let field = object
+                .get("field")
+                .or_else(|| object.get("column"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServiceError::InvalidArgument("sort object requires string 'field'".to_string())
+                })?;
+            let dir = match object
+                .get("dir")
+                .or_else(|| object.get("direction"))
+                .or_else(|| object.get("order"))
+            {
+                None | Some(Value::Null) => SortDir::Asc,
+                Some(Value::String(raw)) => parse_sort_dir(raw)?,
+                Some(other) => {
+                    return Err(ServiceError::InvalidArgument(format!(
+                        "invalid sort direction: {other}"
+                    )))
+                }
+            };
+            if field.trim().is_empty() {
+                return Err(ServiceError::InvalidArgument(
+                    "sort field must not be empty".to_string(),
+                ));
+            }
+            Ok(SortSpec {
+                field: field.trim().to_string(),
+                dir,
+            })
+        }
+        other => Err(ServiceError::InvalidArgument(format!(
+            "invalid sort item: {other}"
+        ))),
+    }
 }
 
 fn offset_label(offset_secs: i32) -> String {
@@ -888,4 +2192,753 @@ fn report_error(json: bool, error: &ServiceError) -> ExitCode {
         eprintln!("error: {error}");
     }
     ExitCode::from(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sort_spec_handles_directions_and_defaults() {
+        let asc = parse_sort_spec("col:asc").unwrap();
+        assert_eq!(asc.field, "col");
+        assert_eq!(asc.dir, SortDir::Asc);
+
+        let desc = parse_sort_spec("col:desc").unwrap();
+        assert_eq!(desc.field, "col");
+        assert_eq!(desc.dir, SortDir::Desc);
+
+        let default_asc = parse_sort_spec("col").unwrap();
+        assert_eq!(default_asc.field, "col");
+        assert_eq!(default_asc.dir, SortDir::Asc);
+
+        let case_insensitive = parse_sort_spec("col:DESC").unwrap();
+        assert_eq!(case_insensitive.dir, SortDir::Desc);
+
+        let invalid = parse_sort_spec("col:sideways");
+        assert!(matches!(invalid, Err(ServiceError::InvalidArgument(_))));
+
+        let empty = parse_sort_spec("   ");
+        assert!(matches!(empty, Err(ServiceError::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn resolve_read_log_line_no_counts_small_file_and_respects_explicit_hint() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("fdbv_cli_n16_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let path = root.join("sample.log");
+        std::fs::write(&path, b"line1\nline2\nline3\nline4\n").expect("write log fixture");
+        let service =
+            CoreService::new(Some(root.join("sidecar"))).expect("service with temp sidecar");
+        let info = service
+            .open(&path.to_string_lossy(), OpenMode::ZeroCopyImmutable)
+            .expect("open text source");
+        let offset = 12u64; // start of "line3"
+        assert_eq!(
+            resolve_read_log_line_no(&service, &info.id, offset, None, false)
+                .expect("auto line number"),
+            3
+        );
+        assert_eq!(
+            resolve_read_log_line_no(&service, &info.id, offset, Some(7), false)
+                .expect("explicit line number"),
+            7
+        );
+        let _ = service.close_fast_on_exit(&info.id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_parses_rows_sort_specs() {
+        let cli = Cli::try_parse_from([
+            "fdbv",
+            "rows",
+            "sample.sqlite",
+            "notes",
+            "--sort",
+            "id:desc",
+            "--sort",
+            "title",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Rows { sort, .. } => {
+                assert_eq!(sort, vec!["id:desc".to_string(), "title".to_string()]);
+            }
+            other => panic!("expected rows command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_recover_deleted_query_and_records() {
+        let cli = Cli::try_parse_from([
+            "fdbv",
+            "recover-deleted",
+            "sample.sqlite",
+            "--query",
+            "needle",
+            "--records",
+            "--max-pages",
+            "8",
+            "--max-results",
+            "20",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::RecoverDeleted {
+                query,
+                records,
+                max_pages,
+                max_results,
+                ..
+            } => {
+                assert_eq!(query.as_deref(), Some("needle"));
+                assert!(records);
+                assert_eq!(max_pages, 8);
+                assert_eq!(max_results, 20);
+            }
+            other => panic!("expected recover-deleted command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_search_log_read_log_window_and_extract_strings() {
+        let search_cli = Cli::try_parse_from([
+            "fdbv",
+            "search-log",
+            "app.log",
+            "--query",
+            "error",
+            "--regex",
+            "--ignore-case",
+            "--max-matches",
+            "42",
+        ])
+        .unwrap();
+        match search_cli.command {
+            Command::SearchLog {
+                path,
+                query,
+                regex,
+                ignore_case,
+                strip_ansi,
+                no_strip_ansi,
+                max_matches,
+            } => {
+                assert_eq!(path, "app.log");
+                assert_eq!(query, "error");
+                assert!(regex);
+                assert!(ignore_case);
+                assert!(!strip_ansi);
+                assert!(!no_strip_ansi);
+                assert_eq!(max_matches, 42);
+            }
+            other => panic!("expected search-log command, got {other:?}"),
+        }
+
+        let window_cli = Cli::try_parse_from([
+            "fdbv",
+            "read-log-window",
+            "app.log",
+            "--offset",
+            "128",
+            "--before",
+            "3",
+            "--after",
+            "5",
+        ])
+        .unwrap();
+        match window_cli.command {
+            Command::ReadLogWindow {
+                path,
+                offset,
+                line_no,
+                before,
+                after,
+                strip_ansi,
+                no_strip_ansi,
+            } => {
+                assert_eq!(path, "app.log");
+                assert_eq!(offset, 128);
+                assert_eq!(line_no, None);
+                assert_eq!(before, 3);
+                assert_eq!(after, 5);
+                assert!(!strip_ansi);
+                assert!(!no_strip_ansi);
+            }
+            other => panic!("expected read-log-window command, got {other:?}"),
+        }
+
+        let window_with_line_cli = Cli::try_parse_from([
+            "fdbv",
+            "read-log-window",
+            "app.log",
+            "--offset",
+            "128",
+            "--line-no",
+            "7",
+        ])
+        .unwrap();
+        match window_with_line_cli.command {
+            Command::ReadLogWindow { line_no, .. } => {
+                assert_eq!(line_no, Some(7));
+            }
+            other => panic!("expected read-log-window command, got {other:?}"),
+        }
+
+        let strings_cli = Cli::try_parse_from([
+            "fdbv",
+            "extract-strings",
+            "dump.bin",
+            "--target",
+            "wal",
+            "--encoding",
+            "utf-16le",
+            "--min-len",
+            "6",
+            "--max-results",
+            "20",
+        ])
+        .unwrap();
+        match strings_cli.command {
+            Command::ExtractStrings {
+                path,
+                target,
+                encoding,
+                min_len,
+                max_results,
+                start_offset,
+                max_scan_bytes,
+            } => {
+                assert_eq!(path, "dump.bin");
+                assert!(matches!(target, TargetArg::Wal));
+                assert_eq!(encoding, "utf-16le");
+                assert_eq!(min_len, 6);
+                assert_eq!(max_results, 20);
+                assert_eq!(start_offset, 0);
+                assert_eq!(max_scan_bytes, DEFAULT_EXTRACT_SCAN_BYTES);
+            }
+            other => panic!("expected extract-strings command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_export_sort_key_file_and_extract_strings_bounds() {
+        let export_cli = Cli::try_parse_from([
+            "fdbv",
+            "export",
+            "sample.db",
+            "notes",
+            "--out",
+            "out.csv",
+            "--sort",
+            "title:desc",
+            "--sort",
+            "id",
+        ])
+        .unwrap();
+        match export_cli.command {
+            Command::Export { sort, .. } => {
+                assert_eq!(sort, vec!["title:desc".to_string(), "id".to_string()]);
+            }
+            other => panic!("expected export command, got {other:?}"),
+        }
+
+        let key_cli = Cli::try_parse_from([
+            "fdbv",
+            "--sqlcipher-key-file",
+            "key.txt",
+            "info",
+            "sample.db",
+        ])
+        .unwrap();
+        assert_eq!(
+            key_cli
+                .sqlcipher_key_file
+                .map(|path| path.to_string_lossy().into_owned()),
+            Some("key.txt".to_string())
+        );
+
+        let strings_cli = Cli::try_parse_from([
+            "fdbv",
+            "extract-strings",
+            "dump.bin",
+            "--start-offset",
+            "4096",
+            "--max-scan-bytes",
+            "8192",
+        ])
+        .unwrap();
+        match strings_cli.command {
+            Command::ExtractStrings {
+                start_offset,
+                max_scan_bytes,
+                ..
+            } => {
+                assert_eq!(start_offset, 4096);
+                assert_eq!(max_scan_bytes, 8192);
+            }
+            other => panic!("expected extract-strings command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_global_open_and_sqlcipher_options() {
+        let cli = Cli::try_parse_from([
+            "fdbv",
+            "--no-auto-link-companions",
+            "--sqlcipher-key",
+            "secret",
+            "--sqlcipher-preset",
+            "sqlcipher4",
+            "--sqlcipher-kdf-iter",
+            "64000",
+            "--sqlcipher-page-size",
+            "1024",
+            "--sqlcipher-hmac-algo",
+            "HMAC_SHA512",
+            "--sqlcipher-kdf-algo",
+            "PBKDF2_HMAC_SHA512",
+            "--sqlcipher-plaintext-header-size",
+            "0",
+            "--copy-dir",
+            "copies",
+            "info",
+            "sample.db",
+        ])
+        .unwrap();
+        assert!(cli.no_auto_link_companions);
+        assert_eq!(cli.sqlcipher_key.as_deref(), Some("secret"));
+        assert_eq!(cli.sqlcipher_preset.as_deref(), Some("sqlcipher4"));
+        assert_eq!(cli.sqlcipher_kdf_iter, Some(64_000));
+        assert_eq!(cli.sqlcipher_page_size, Some(1024));
+        assert_eq!(cli.sqlcipher_hmac_algo.as_deref(), Some("HMAC_SHA512"));
+        assert_eq!(
+            cli.sqlcipher_kdf_algo.as_deref(),
+            Some("PBKDF2_HMAC_SHA512")
+        );
+        assert_eq!(cli.sqlcipher_plaintext_header_size, Some(0));
+        assert_eq!(
+            cli.copy_dir.map(|p| p.to_string_lossy().into_owned()),
+            Some("copies".to_string())
+        );
+        match cli.command {
+            Command::Info { path } => assert_eq!(path, "sample.db"),
+            other => panic!("expected info command, got {other:?}"),
+        }
+    }
+
+    fn encode_varint(value: u64) -> Vec<u8> {
+        if value <= 0x7f {
+            return vec![value as u8];
+        }
+        if value <= 0x3fff {
+            return vec![((value >> 7) as u8) | 0x80, (value & 0x7f) as u8];
+        }
+        if value <= 0x1f_ffff {
+            return vec![
+                ((value >> 14) as u8) | 0x80,
+                (((value >> 7) & 0x7f) as u8) | 0x80,
+                (value & 0x7f) as u8,
+            ];
+        }
+        vec![
+            ((value >> 21) as u8) | 0x80,
+            (((value >> 14) & 0x7f) as u8) | 0x80,
+            (((value >> 7) & 0x7f) as u8) | 0x80,
+            (value & 0x7f) as u8,
+        ]
+    }
+
+    fn put_be_u16(buffer: &mut [u8], offset: usize, value: u16) {
+        buffer[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+    }
+
+    fn put_be_u32(buffer: &mut [u8], offset: usize, value: u32) {
+        buffer[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    fn text_field(text: &str) -> (u64, Vec<u8>) {
+        (13 + 2 * text.len() as u64, text.as_bytes().to_vec())
+    }
+
+    fn int_field(value: u8) -> (u64, Vec<u8>) {
+        (1, vec![value])
+    }
+
+    fn build_record(fields: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut serial_types = Vec::new();
+        let mut body = Vec::new();
+        for (serial_type, bytes) in fields {
+            serial_types.extend(encode_varint(*serial_type));
+            body.extend_from_slice(bytes);
+        }
+        let mut header_size = 1 + serial_types.len();
+        let header_varint = loop {
+            let encoded = encode_varint(header_size as u64);
+            let new_size = encoded.len() + serial_types.len();
+            if new_size == header_size {
+                break encoded;
+            }
+            header_size = new_size;
+        };
+        let mut record = header_varint;
+        record.extend_from_slice(&serial_types);
+        record.extend_from_slice(&body);
+        record
+    }
+
+    fn build_table_leaf_page(header_offset: usize, cells: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut page = vec![0u8; 4096];
+        page[header_offset] = 0x0d;
+        put_be_u16(&mut page, header_offset + 1, 0);
+        put_be_u16(&mut page, header_offset + 3, cells.len() as u16);
+        page[header_offset + 7] = 0;
+        let pointer_start = header_offset + 8;
+        let mut content_start = 4096usize;
+        for (index, (rowid, payload)) in cells.iter().enumerate() {
+            let mut cell = encode_varint(payload.len() as u64);
+            cell.extend(encode_varint(*rowid));
+            cell.extend_from_slice(payload);
+            content_start -= cell.len();
+            page[content_start..content_start + cell.len()].copy_from_slice(&cell);
+            put_be_u16(&mut page, pointer_start + index * 2, content_start as u16);
+        }
+        put_be_u16(&mut page, header_offset + 5, content_start as u16);
+        page
+    }
+
+    fn write_minimal_sqlite_db(path: &std::path::Path) {
+        let create_sql =
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT)";
+        let schema_record = build_record(&[
+            text_field("table"),
+            text_field("notes"),
+            text_field("notes"),
+            int_field(2),
+            text_field(create_sql),
+        ]);
+        let mut page1 = build_table_leaf_page(100, &[(1, schema_record)]);
+        page1[..16].copy_from_slice(b"SQLite format 3\0");
+        put_be_u16(&mut page1, 16, 4096);
+        page1[18] = 1;
+        page1[19] = 1;
+        page1[20] = 0;
+        page1[21] = 64;
+        page1[22] = 32;
+        page1[23] = 32;
+        put_be_u32(&mut page1, 24, 1);
+        put_be_u32(&mut page1, 28, 2);
+        put_be_u32(&mut page1, 32, 0);
+        put_be_u32(&mut page1, 36, 0);
+        put_be_u32(&mut page1, 40, 1);
+        put_be_u32(&mut page1, 44, 4);
+        put_be_u32(&mut page1, 48, 0);
+        put_be_u32(&mut page1, 52, 0);
+        put_be_u32(&mut page1, 56, 1);
+        put_be_u32(&mut page1, 60, 0);
+        put_be_u32(&mut page1, 64, 0);
+        put_be_u32(&mut page1, 68, 0);
+        put_be_u32(&mut page1, 92, 1);
+        put_be_u32(&mut page1, 96, 3_045_000);
+
+        let rows = [
+            (1u64, "alpha", "first alpha note"),
+            (2, "beta", "second beta note"),
+            (3, "gamma", "third gamma note"),
+        ];
+        let cells: Vec<(u64, Vec<u8>)> = rows
+            .iter()
+            .map(|(id, title, body)| {
+                let record =
+                    build_record(&[int_field(*id as u8), text_field(title), text_field(body)]);
+                (*id, record)
+            })
+            .collect();
+        let page2 = build_table_leaf_page(0, &cells);
+
+        let mut database = Vec::with_capacity(8192);
+        database.extend_from_slice(&page1);
+        database.extend_from_slice(&page2);
+        std::fs::write(path, database).unwrap();
+    }
+
+    #[test]
+    fn session_jsonl_executes_core_commands_on_temp_sqlite_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdbv_cli_session_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sample.sqlite");
+        write_minimal_sqlite_db(&db_path);
+
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+        let mut opened = Vec::new();
+        let mut send = |request: Value| -> Value {
+            let line = request.to_string();
+            match process_session_line(&service, &open_options, &mut opened, &line) {
+                Some(SessionLineOutcome::Response(response)) => response,
+                Some(SessionLineOutcome::Quit(_)) => panic!("unexpected quit response"),
+                None => panic!("unexpected empty response"),
+            }
+        };
+
+        let open_response = send(serde_json::json!({
+            "id": 1,
+            "cmd": "open",
+            "path": db_path.to_string_lossy(),
+        }));
+        assert_eq!(open_response["ok"], true);
+        let source_id = open_response["result"]["id"]
+            .as_str()
+            .expect("open response should include source id")
+            .to_string();
+
+        let schema_response = send(serde_json::json!({
+            "id": 2,
+            "cmd": "schema",
+            "source_id": source_id,
+            "dataset": "notes",
+        }));
+        assert_eq!(schema_response["ok"], true);
+        let field_names: Vec<&str> = schema_response["result"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|field| field["name"].as_str())
+            .collect();
+        assert_eq!(field_names, vec!["id", "title", "body"]);
+
+        let rows_response = send(serde_json::json!({
+            "id": 3,
+            "cmd": "rows",
+            "source_id": source_id,
+            "dataset": "notes",
+            "sort": ["title:desc"],
+            "limit": 10,
+        }));
+        assert_eq!(rows_response["ok"], true);
+        let rows = rows_response["result"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["values"][1]["value"], "gamma");
+        assert_eq!(rows[2]["values"][1]["value"], "alpha");
+
+        let filter_response = send(serde_json::json!({
+            "id": 4,
+            "cmd": "validate_filter",
+            "source_id": source_id,
+            "dataset": "notes",
+            "expr": "title contains \"a\"",
+        }));
+        assert_eq!(filter_response["ok"], true);
+        assert_eq!(filter_response["result"]["valid"], true);
+
+        let strings_response = send(serde_json::json!({
+            "id": 5,
+            "cmd": "extract_strings",
+            "source_id": source_id,
+            "encoding": "utf-8",
+            "min_len": 4,
+            "max_results": 50,
+        }));
+        assert_eq!(strings_response["ok"], true);
+        let extracted = strings_response["result"].as_array().unwrap();
+        assert!(extracted
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .any(|text| text.contains("alpha")));
+
+        let close_response = send(serde_json::json!({
+            "id": 6,
+            "cmd": "close",
+            "source_id": source_id,
+        }));
+        assert_eq!(close_response["ok"], true);
+        assert_eq!(close_response["result"]["closed"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n20_export_waits_hash_and_session_exposes_info_and_wait_hash() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdbv_cli_n20_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sample.sqlite");
+        write_minimal_sqlite_db(&db_path);
+
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+
+        // CLI `export` command must wait for background hash readiness even
+        // though the open call returns while hashing starts asynchronously.
+        let info = open_source(&service, &db_path.to_string_lossy(), &open_options)
+            .expect("open source for CLI export");
+        let cli_export_path = dir.join("cli_export.csv");
+        let output = run_command(
+            &service,
+            &info,
+            &Command::Export {
+                path: db_path.to_string_lossy().into_owned(),
+                dataset: "notes".to_string(),
+                out: cli_export_path.clone(),
+                format: FormatArg::Csv,
+                blob_mode: BlobModeArg::Hex,
+                filter: None,
+                sort: Vec::new(),
+                tz_offset: DEFAULT_TZ_OFFSET_SECS,
+                no_wait_hash: false,
+                hash_timeout: Some(15),
+                progress: false,
+            },
+            true,
+        )
+        .expect("CLI export must wait for hash readiness");
+        match output {
+            Output::Export(result) => assert_eq!(result.row_count, 3),
+            _ => panic!("expected export output"),
+        }
+        assert!(cli_export_path.is_file());
+        service.close(&info.id).expect("close CLI export source");
+
+        // Session `info`, `wait_hash`, and `export` (default wait_hash=true).
+        let mut opened = Vec::new();
+        let mut send = |request: Value| -> Value {
+            let line = request.to_string();
+            match process_session_line(&service, &open_options, &mut opened, &line) {
+                Some(SessionLineOutcome::Response(response)) => response,
+                Some(SessionLineOutcome::Quit(_)) => panic!("unexpected quit response"),
+                None => panic!("unexpected empty response"),
+            }
+        };
+        let open_response = send(serde_json::json!({
+            "id": 1,
+            "cmd": "open",
+            "path": db_path.to_string_lossy(),
+        }));
+        assert_eq!(open_response["ok"], true);
+        let source_id = open_response["result"]["id"]
+            .as_str()
+            .expect("open response should include source id")
+            .to_string();
+
+        let info_response = send(serde_json::json!({
+            "id": 2,
+            "cmd": "info",
+            "source_id": source_id,
+            "wait_hash": true,
+        }));
+        assert_eq!(info_response["ok"], true, "info failed: {info_response}");
+        assert_eq!(info_response["result"]["source_info"]["id"], source_id);
+        assert!(
+            info_response["result"]["hash_status"]["Ready"]["sha256"]
+                .as_str()
+                .is_some_and(|hash| hash.len() == 64),
+            "info hash_status must be Ready after wait_hash: {info_response}"
+        );
+
+        let wait_hash_response = send(serde_json::json!({
+            "id": 3,
+            "cmd": "wait_hash",
+            "source_id": source_id,
+        }));
+        assert_eq!(wait_hash_response["ok"], true);
+        assert!(
+            wait_hash_response["result"]["Ready"]["sha256"]
+                .as_str()
+                .is_some_and(|hash| hash.len() == 64),
+            "wait_hash must return Ready HashState: {wait_hash_response}"
+        );
+
+        let session_export_path = dir.join("session_export.csv");
+        let export_response = send(serde_json::json!({
+            "id": 4,
+            "cmd": "export",
+            "source_id": source_id,
+            "dataset": "notes",
+            "out": session_export_path.to_string_lossy(),
+            "format": "csv",
+        }));
+        assert_eq!(
+            export_response["ok"], true,
+            "session export failed: {export_response}"
+        );
+        assert_eq!(export_response["result"]["row_count"], 3);
+        assert!(session_export_path.is_file());
+
+        let close_response = send(serde_json::json!({
+            "id": 5,
+            "cmd": "close",
+            "source_id": source_id,
+        }));
+        assert_eq!(close_response["ok"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n30_export_cli_parses_hash_wait_flags() {
+        let cli = Cli::try_parse_from([
+            "fdbv",
+            "--json",
+            "export",
+            "sample.db",
+            "notes",
+            "--out",
+            "out.csv",
+            "--no-wait-hash",
+            "--hash-timeout",
+            "15",
+            "--progress",
+        ])
+        .expect("parse export flags");
+        match cli.command {
+            Command::Export {
+                no_wait_hash,
+                hash_timeout,
+                progress,
+                ..
+            } => {
+                assert!(no_wait_hash);
+                assert_eq!(hash_timeout, Some(15));
+                assert!(progress);
+            }
+            _ => panic!("expected Command::Export"),
+        }
+        assert!(is_hash_not_ready_error(&ServiceError::InvalidArgument(
+            "SHA-256 哈希校验尚未完成，请等待校验完成后再导出".to_string()
+        )));
+        assert!(is_hash_not_ready_error(&ServiceError::Internal(
+            "hash check failed".to_string()
+        )));
+        assert!(!is_hash_not_ready_error(&ServiceError::Io(
+            "permission denied".to_string()
+        )));
+    }
 }

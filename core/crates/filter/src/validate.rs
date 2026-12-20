@@ -32,10 +32,7 @@ pub fn validate_filter(input: &str, schema: &DatasetSchema) -> (Option<Expr>, Fi
             FilterValidation {
                 valid: false,
                 pushdown_supported: false,
-                diagnostics: diagnostics
-                    .into_iter()
-                    .map(to_filter_diagnostic)
-                    .collect(),
+                diagnostics: diagnostics.into_iter().map(to_filter_diagnostic).collect(),
             },
         );
     }
@@ -299,8 +296,7 @@ fn validate_function(
             StaticInfo::new(StaticType::Integer)
         }
         "lower" | "upper" => {
-            if !arg_info.direct_field
-                && !matches!(arg_info.ty, StaticType::Text | StaticType::Any)
+            if !arg_info.direct_field && !matches!(arg_info.ty, StaticType::Text | StaticType::Any)
             {
                 diags.push(Diagnostic::new(
                     DiagnosticKind::TypeError,
@@ -320,9 +316,7 @@ fn validate_function(
                 {
                     diags.push(Diagnostic::new(
                         DiagnosticKind::MissingSemantic,
-                        format!(
-                            "field '{field_name}' has no timestamp epoch semantic annotation"
-                        ),
+                        format!("field '{field_name}' has no timestamp epoch semantic annotation"),
                         name_span,
                     ));
                 }

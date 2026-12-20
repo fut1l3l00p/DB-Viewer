@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use chrono::{FixedOffset, SecondsFormat, TimeZone, Utc};
 use forensic_db_service::{
-    BlobExportMode, BlobRefId, CellValue, DatasetSchema, ExportFormat, ExportOptions,
-    ExportResult, FieldSchema, RowData, ServiceError, SortSpec, ViewMode,
+    BlobExportMode, BlobRefId, CellValue, DatasetSchema, ExportFormat, ExportOptions, ExportResult,
+    FieldSchema, RowData, ServiceError, SortSpec, ViewMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -129,9 +129,7 @@ enum EpochKind {
 fn parse_epoch(name: Option<&str>) -> Option<EpochKind> {
     let normalized = name.unwrap_or("unix_s").trim().to_ascii_lowercase();
     match normalized.as_str() {
-        "unix_s" | "unix" | "unix_sec" | "unix_seconds" | "unixsec" => {
-            Some(EpochKind::UnixSec)
-        }
+        "unix_s" | "unix" | "unix_sec" | "unix_seconds" | "unixsec" => Some(EpochKind::UnixSec),
         "unix_ms" | "unix_millis" | "unixmillis" => Some(EpochKind::UnixMs),
         "unix_us" | "unix_micros" | "unixmicros" => Some(EpochKind::UnixUs),
         "unix_ns" | "unix_nanos" | "unixnanos" => Some(EpochKind::UnixNs),
@@ -542,8 +540,8 @@ fn atomic_replace_file(tmp_path: &Path, target: &Path) -> Result<(), ServiceErro
 mod tests {
     use super::*;
     use forensic_db_service::{
-        BlobExportMode, CellValue, DatasetId, ExportFormat, ExportOptions, FieldSemantic,
-        FieldSchema, RowData, SourceId, SortDir, SortSpec, ViewMode,
+        BlobExportMode, CellValue, DatasetId, ExportFormat, ExportOptions, FieldSchema,
+        FieldSemantic, RowData, SortDir, SortSpec, SourceId, ViewMode,
     };
 
     fn schema_with_timestamp() -> DatasetSchema {
@@ -883,7 +881,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains("fdbv-tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "temp files leaked on page error: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files leaked on page error: {leftovers:?}"
+        );
 
         // 2. Oversized BLOB callback error must also leave zero `.fdbv-tmp-*` files.
         let err2 = export_rows_streaming(
@@ -906,6 +907,9 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains("fdbv-tmp"))
             .collect();
-        assert!(leftovers2.is_empty(), "temp files leaked on blob error: {leftovers2:?}");
+        assert!(
+            leftovers2.is_empty(),
+            "temp files leaked on blob error: {leftovers2:?}"
+        );
     }
 }

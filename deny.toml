@@ -8,7 +8,9 @@ all-features = true
 
 [advisories]
 yanked = "warn"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration to jiff/time deferred to v0.4" },
+]
 
 [licenses]
 # GPL, LGPL and AGPL remain strictly prohibited.
@@ -31,6 +33,10 @@ allow = [
     "0BSD",
     "OpenSSL",
     "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "blessing",
+    "WTFPL",
 ]
 confidence-threshold = 0.8
 

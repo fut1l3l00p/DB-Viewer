@@ -47,14 +47,20 @@ function assertTrustedSender(event) {
 function registerIpcHandlers() {
   const svc = getService();
   const handleSafe = (channel, handler) => {
-    ipcMain.handle(channel, (event, payload) => {
+    ipcMain.handle(channel, async (event, payload) => {
       assertTrustedSender(event);
-      return handler(event, payload ?? {});
+      const res = await handler(event, payload ?? {});
+      // napi-rs v2 async bindings may resolve an Error instance instead of rejecting;
+      // re-throw so Electron IPC always rejects cleanly and never passes Error objects as data.
+      if (res instanceof Error) {
+        throw res;
+      }
+      return res;
     });
   };
 
-  handleSafe('fdbv:open_source', (_e, { path: filePath, zeroCopy, copyDir }) =>
-    svc.openSource(filePath, Boolean(zeroCopy), copyDir ?? null)
+  handleSafe('fdbv:open_source', (_e, { path: filePath, zeroCopy, copyDir, autoLinkCompanions }) =>
+    svc.openSource(filePath, Boolean(zeroCopy), copyDir ?? null, autoLinkCompanions ?? true)
   );
   handleSafe('fdbv:close_source', (_e, { sourceId }) => svc.closeSource(sourceId));
   handleSafe('fdbv:verify_source', (_e, { sourceId }) => svc.verifySource(sourceId));
@@ -72,13 +78,14 @@ function registerIpcHandlers() {
   );
   handleSafe(
     'fdbv:start_query',
-    (_e, { sourceId, datasetId, filter, tzOffsetSecs, pageSize }) =>
+    (_e, { sourceId, datasetId, filter, tzOffsetSecs, pageSize, sort }) =>
       svc.startQuery(
         sourceId,
         datasetId,
         filter ?? null,
         tzOffsetSecs ?? null,
-        pageSize ?? null
+        pageSize ?? null,
+        sort ?? null
       )
   );
   handleSafe('fdbv:fetch_query_page', (_e, { queryId, cursor, limit }) =>
@@ -151,13 +158,48 @@ function registerIpcHandlers() {
   handleSafe('fdbv:recover_deleted', (_e, { sourceId, maxPages, maxResults }) =>
     svc.recoverDeleted(sourceId, maxPages ?? 512, maxResults ?? 500)
   );
-  handleSafe('fdbv:recover_deleted_report', (_e, { sourceId, maxPages, maxResults }) =>
-    svc.recoverDeletedReport(sourceId, maxPages ?? 512, maxResults ?? 500)
+  handleSafe('fdbv:recover_deleted_report', (_e, { sourceId, maxPages, maxResults, query }) =>
+    svc.recoverDeletedReport(sourceId, maxPages ?? 4096, maxResults ?? 2000, query ?? null)
   );
   handleSafe('fdbv:match_app_profiles', (_e, { sourceId }) =>
     svc.matchAppProfiles(sourceId)
   );
   handleSafe('fdbv:translate_offline', (_e, { req }) => svc.translateOffline(req));
+  handleSafe(
+    'fdbv:search_log',
+    (_e, { sourceId, query, isRegex, ignoreCase, stripAnsi, maxResults }) =>
+      svc.searchLog(
+        sourceId,
+        query,
+        Boolean(isRegex),
+        Boolean(ignoreCase),
+        Boolean(stripAnsi),
+        maxResults ?? 5000
+      )
+  );
+  handleSafe(
+    'fdbv:read_log_window',
+    (_e, { sourceId, byteOffset, lineNoHint, maxLines, stripAnsi }) =>
+      svc.readLogWindow(
+        sourceId,
+        byteOffset ?? 0,
+        lineNoHint ?? 1,
+        maxLines ?? 40,
+        Boolean(stripAnsi)
+      )
+  );
+  handleSafe(
+    'fdbv:extract_strings',
+    (_e, { target, encoding, minLen, maxResults, startOffset, maxScanBytes }) =>
+      svc.extractStrings(
+        target,
+        encoding ?? 'utf-16le',
+        minLen ?? 4,
+        maxResults ?? 500,
+        startOffset ?? 0,
+        maxScanBytes ?? 4 * 1024 * 1024
+      )
+  );
 
   const resolvePluginsDir = () => {
     const candidates = [

@@ -81,12 +81,8 @@ impl TimestampEpoch {
                 Some(TimestampEpoch::CocoaSec)
             }
             "webkit_us" | "webkit" | "chrome_us" | "chrome" => Some(TimestampEpoch::WebKitUs),
-            "windows_filetime" | "filetime" | "windows_ft" => {
-                Some(TimestampEpoch::WindowsFiletime)
-            }
-            "dotnet_ticks" | "dotnet" | "net_ticks" | "ticks" => {
-                Some(TimestampEpoch::DotNetTicks)
-            }
+            "windows_filetime" | "filetime" | "windows_ft" => Some(TimestampEpoch::WindowsFiletime),
+            "dotnet_ticks" | "dotnet" | "net_ticks" | "ticks" => Some(TimestampEpoch::DotNetTicks),
             "hfs_plus_s" | "hfs_plus" | "hfsplus" | "hfs" | "mac_hfs_s" => {
                 Some(TimestampEpoch::HfsPlusSec)
             }
@@ -257,8 +253,7 @@ impl TimestampLiteral {
     /// Resolve to UTC nanoseconds since the Unix epoch.
     pub fn resolve_utc_nanos(&self, default_tz_offset_secs: i32) -> Option<i128> {
         let date = NaiveDate::from_ymd_opt(self.year, self.month, self.day)?;
-        let _ =
-            NaiveTime::from_hms_nano_opt(self.hour, self.minute, self.second, self.nanosecond)?;
+        let _ = NaiveTime::from_hms_nano_opt(self.hour, self.minute, self.second, self.nanosecond)?;
         let naive = NaiveDateTime::new(
             date,
             NaiveTime::from_hms_opt(self.hour, self.minute, self.second)?,
@@ -479,13 +474,16 @@ mod tests {
             0
         )
         .is_none());
-        assert!(decode_timestamp(&CellValue::Float(f64::NAN), TimestampEpoch::UnixSec, 0).is_none());
+        assert!(
+            decode_timestamp(&CellValue::Float(f64::NAN), TimestampEpoch::UnixSec, 0).is_none()
+        );
     }
 
     #[test]
     fn timezone_switching_changes_iso_but_not_utc_ms() {
         let val = CellValue::Int(REF_UNIX_SEC);
-        let plus8 = decode_timestamp(&val, TimestampEpoch::UnixSec, DEFAULT_TZ_OFFSET_SECS).unwrap();
+        let plus8 =
+            decode_timestamp(&val, TimestampEpoch::UnixSec, DEFAULT_TZ_OFFSET_SECS).unwrap();
         assert_eq!(plus8.utc_ms, REF_UNIX_SEC * 1000);
         assert_eq!(plus8.iso8601, "2025-01-01T08:00:00+08:00");
 

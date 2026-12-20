@@ -5,6 +5,8 @@ pub mod profiles;
 pub mod rpc;
 pub mod translate;
 
-pub use profiles::{builtin_profiles, load_profiles_from_dir, match_profiles, AppProfile, ProfileQuery};
+pub use profiles::{
+    builtin_profiles, load_profiles_from_dir, match_profiles, AppProfile, ProfileQuery,
+};
 pub use rpc::{discover_plugins, JsonRpcPluginClient, PluginManifest, HOST_CAPABILITIES};
 pub use translate::{translate_offline, TranslateProvider, TranslateRequest, TranslateResponse};

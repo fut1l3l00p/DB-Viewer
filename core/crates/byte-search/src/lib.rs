@@ -239,9 +239,7 @@ impl CompiledMode {
                 let mut max_len = 0usize;
                 for name in &requested {
                     let (canonical, kind) = EncKind::parse(name).ok_or_else(|| {
-                        ServiceError::InvalidArgument(format!(
-                            "unsupported text encoding: {name}"
-                        ))
+                        ServiceError::InvalidArgument(format!("unsupported text encoding: {name}"))
                     })?;
                     let encoded = kind.encode_pattern(pattern)?;
                     let needle = if *ascii_case_insensitive {
@@ -332,9 +330,8 @@ fn parse_hex_pattern(pattern: &str) -> Result<Vec<Option<u8>>, ServiceError> {
                 "invalid hex wildcard token: {token}"
             )));
         } else {
-            let byte = u8::from_str_radix(&token, 16).map_err(|_| {
-                ServiceError::InvalidArgument(format!("invalid hex byte: {token}"))
-            })?;
+            let byte = u8::from_str_radix(&token, 16)
+                .map_err(|_| ServiceError::InvalidArgument(format!("invalid hex byte: {token}")))?;
             out.push(Some(byte));
         }
     }
@@ -428,20 +425,13 @@ fn search_window(
                     if search_from >= search_to || search_to > window.len() {
                         break;
                     }
-                    let Some(rel) =
-                        memchr::memchr(anchor_byte, &window[search_from..search_to])
+                    let Some(rel) = memchr::memchr(anchor_byte, &window[search_from..search_to])
                     else {
                         break;
                     };
                     let candidate = next_start + rel;
-                    if candidate < candidate_count
-                        && matches_wildcard(window, candidate, pattern)
-                    {
-                        found.push((
-                            window_start + candidate as u64,
-                            plen,
-                            None,
-                        ));
+                    if candidate < candidate_count && matches_wildcard(window, candidate, pattern) {
+                        found.push((window_start + candidate as u64, plen, None));
                     }
                     next_start = candidate + 1;
                 }
@@ -464,11 +454,7 @@ fn search_window(
                         max_match_len
                     )));
                 }
-                found.push((
-                    window_start + matched.start() as u64,
-                    matched.len(),
-                    None,
-                ));
+                found.push((window_start + matched.start() as u64, matched.len(), None));
             }
         }
     }
@@ -586,6 +572,9 @@ fn search_compiled<R: Read + Seek>(
                 encoding,
                 preview_hex: preview,
                 region: None,
+                wal_frame: None,
+                page_number: None,
+                table_name: None,
             });
             if let Some(c) = counters {
                 if let Some(hc) = c.hit_count {
@@ -648,7 +637,14 @@ pub fn search_bytes_with_progress(
     counters: Option<&SearchProgressCounters<'_>>,
 ) -> Result<SearchOutcome, ServiceError> {
     let mut cursor = Cursor::new(data);
-    search_reader_with_progress(&mut cursor, data.len() as u64, mode, options, cancel, counters)
+    search_reader_with_progress(
+        &mut cursor,
+        data.len() as u64,
+        mode,
+        options,
+        cancel,
+        counters,
+    )
 }
 
 /// Search a seekable reader of `total_size` bytes using chunked overlap
@@ -865,7 +861,10 @@ mod tests {
             64,
         )
         .unwrap();
-        assert!(outcome.truncated, "preview budget should mark truncated=true");
+        assert!(
+            outcome.truncated,
+            "preview budget should mark truncated=true"
+        );
         assert_eq!(outcome.truncated_reason.as_deref(), Some("preview_budget"));
         assert!(outcome.hits.len() < 100);
         assert_eq!(hit_count.load(Ordering::Relaxed), outcome.hits.len());

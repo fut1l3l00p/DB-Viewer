@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 base64 = "0.22"
 flate2 = "1"
-forensic-db-model = { path = "../model" }
-forensic-db-service = { path = "../service" }
-forensic-db-timestamp = { path = "../timestamp" }
+forensic-db-model = { path = "../model", version = "0.3.4" }
+forensic-db-service = { path = "../service", version = "0.3.4" }
+forensic-db-timestamp = { path = "../timestamp", version = "0.3.4" }
 serde_json = "1"

@@ -42,6 +42,7 @@ export function createQueryController(apiClient) {
           params.filter,
           params.tzOffsetSecs,
           params.limit,
+          params.sort ?? null,
         );
         if (!isCurrentPage()) {
           void apiClient.cancelQuery(qid).catch(() => {});
@@ -98,6 +99,7 @@ export function createQueryController(apiClient) {
           params.filter,
           params.tzOffsetSecs,
           params.limit,
+          params.sort ?? null,
         );
         if (!isCurrentPage()) {
           void apiClient.cancelQuery(qid).catch(() => {});

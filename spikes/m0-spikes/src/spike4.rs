@@ -195,8 +195,8 @@ fn fetch_kv_page(conn: &Connection, sql: &str, anchor: &str) -> rusqlite::Result
     Ok(info)
 }
 
-fn install_read_only_authorizer(conn: &Connection) {
-    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+fn install_read_only_authorizer(conn: &mut Connection) {
+    let _ = conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
         AuthAction::Read { .. }
         | AuthAction::Select
         | AuthAction::Function { .. }
@@ -229,14 +229,14 @@ fn install_read_only_authorizer(conn: &Connection) {
 }
 
 fn open_hardened_readonly(path: &Path) -> AnyResult<(Connection, HardeningApplied)> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
 
     let query_only = conn.execute_batch("PRAGMA query_only = ON;").is_ok();
     let trusted_schema = conn.execute_batch("PRAGMA trusted_schema = OFF;").is_ok();
     let defensive = conn
         .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .unwrap_or(false);
-    install_read_only_authorizer(&conn);
+    install_read_only_authorizer(&mut conn);
 
     Ok((
         conn,

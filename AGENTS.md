@@ -4,7 +4,7 @@
 
 - **Project**: ForensicDB Viewer — a local, read-only, extensible forensic database viewer (open-source, `MIT OR Apache-2.0` for the main repository).
 - **DSL Spec**: See [`docs/dsl-spec.md`](docs/dsl-spec.md) for the display filter DSL specification.
-- **Current Stage**: `v0.3.1` (Security, Evidence Lifecycle, Concurrency & Release Hardening).
+- **Current Stage**: `v0.3.3` (Security, Evidence Lifecycle, Concurrency, Pure-Rust `egui` Desktop & Release Hardening).
 
 ## 2. Non-Negotiable Red Lines
 
@@ -23,9 +23,10 @@
 ## 3. Architecture & UI Boundaries
 
 - **Core Library (`core/crates/core-app`)**: Pure Rust workspace exposing the `Service` trait and `CoreService`. DTOs must be natively JSON-serializable for both UI and CLI consumption.
-- **Desktop (`desktop/` + `core/crates/napi-bridge`)**: Electron 35 + `napi-rs` native addon + TypeScript + React + Vite. Preload exposes an explicit IPC method allowlist only; UI must not contain format parsing or SQL generation logic.
+- **Primary Desktop (`core/crates/desktop-egui`)**: Pure-Rust `egui`/`eframe` native desktop frontend (binary `forensic-db-viewer`). UI must not contain format parsing or raw SQL generation logic; mutations go through the shared service layer.
+- **Legacy Desktop (`desktop/` + `core/crates/napi-bridge`)**: Retained Electron 35 + `napi-rs` native addon + TypeScript + React + Vite compatibility frontend. Preload exposes an explicit IPC method allowlist only.
 - **CLI (`core/crates/cli`)**: Shares `core-app` (`fdbv`), providing `--json` and interactive JSONL `session` mode for scripts and AI Agents.
-- **Localization**: Chinese-first, with UI strings extracted to `desktop/locales/zh-CN.json`.
+- **Localization**: Chinese-first; shared DTOs/UI text are Chinese-first, with legacy Electron strings in `desktop/locales/zh-CN.json`.
 
 ## 4. Development Division & Two-Pass Review Workflow
 

@@ -47,6 +47,9 @@ const ALLOWED_CHANNELS = new Set([
   'search_hits',
   'cancel_search',
   'export_dataset',
+  'search_log',
+  'read_log_window',
+  'extract_strings',
   'pick_file',
   'pick_save_path',
 ]);

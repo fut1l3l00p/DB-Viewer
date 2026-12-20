@@ -26,8 +26,8 @@ fn encode_uri_path(path: &str) -> String {
     let normalized = path.replace('\\', "/");
     let mut encoded = String::with_capacity(normalized.len() + 16);
     for byte in normalized.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/' | b':');
+        let unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/' | b':');
         if unreserved {
             encoded.push(char::from(byte));
         } else {
@@ -59,7 +59,10 @@ pub fn build_immutable_uri(path: &Path) -> String {
 /// Open a read-only SQLite connection and register filter UDFs without yet
 /// installing the strict read-only authorizer (used by SQLCipher key setup
 /// before calling [`apply_hardening`]).
-pub(crate) fn open_readonly_raw(path: &Path, view_mode: ViewMode) -> Result<Connection, ServiceError> {
+pub(crate) fn open_readonly_raw(
+    path: &Path,
+    view_mode: ViewMode,
+) -> Result<Connection, ServiceError> {
     let connection = match view_mode {
         ViewMode::MainWithWal => {
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -87,13 +90,13 @@ pub(crate) fn open_readonly_raw(path: &Path, view_mode: ViewMode) -> Result<Conn
 /// Open a SQLite working-copy database in read-only mode and apply §4.3
 /// hardening.
 pub fn open_hardened(path: &Path, view_mode: ViewMode) -> Result<Connection, ServiceError> {
-    let connection = open_readonly_raw(path, view_mode)?;
-    apply_hardening(&connection)?;
+    let mut connection = open_readonly_raw(path, view_mode)?;
+    apply_hardening(&mut connection)?;
     Ok(connection)
 }
 
 /// Apply §4.3 hardening to an already opened read-only connection.
-pub fn apply_hardening(conn: &Connection) -> Result<(), ServiceError> {
+pub fn apply_hardening(conn: &mut Connection) -> Result<(), ServiceError> {
     conn.execute_batch("PRAGMA query_only = ON;")
         .map_err(|error| map_sqlite_error("set query_only", error))?;
     conn.execute_batch("PRAGMA trusted_schema = OFF;")
@@ -106,7 +109,7 @@ pub fn apply_hardening(conn: &Connection) -> Result<(), ServiceError> {
             "failed to enable SQLITE_DBCONFIG_DEFENSIVE".to_string(),
         ));
     }
-    install_read_only_authorizer(conn);
+    install_read_only_authorizer(conn)?;
     Ok(())
 }
 
@@ -153,11 +156,11 @@ fn is_read_only_pragma(name: &str, value: Option<&str>) -> bool {
     READ_ONLY_VALUELESS_PRAGMAS.contains(&lower.as_str()) && value.is_none()
 }
 
-fn install_read_only_authorizer(conn: &Connection) {
+fn install_read_only_authorizer(conn: &mut Connection) -> Result<(), ServiceError> {
     conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-        AuthAction::Read { .. }
-        | AuthAction::Select
-        | AuthAction::Recursive => Authorization::Allow,
+        AuthAction::Read { .. } | AuthAction::Select | AuthAction::Recursive => {
+            Authorization::Allow
+        }
         AuthAction::Function { function_name }
             if function_name.eq_ignore_ascii_case("load_extension") =>
         {
@@ -169,5 +172,6 @@ fn install_read_only_authorizer(conn: &Connection) {
             pragma_value,
         } if is_read_only_pragma(pragma_name, pragma_value) => Authorization::Allow,
         _ => Authorization::Deny,
-    }));
+    }))
+    .map_err(|error| map_sqlite_error("install read-only authorizer", error))
 }

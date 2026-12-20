@@ -8,8 +8,7 @@ use rusqlite::Connection;
 use crate::eval::{icontains_impl, regex_matches_impl};
 use crate::timestamp::{decode_timestamp, TimestampEpoch};
 
-const FLAGS: FunctionFlags =
-    FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLITE_DETERMINISTIC);
+const FLAGS: FunctionFlags = FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLITE_DETERMINISTIC);
 
 /// Register all filter helper UDFs on a SQLite connection.
 pub fn register_filter_udfs(conn: &Connection) -> rusqlite::Result<()> {
@@ -129,9 +128,7 @@ fn cell_arg(ctx: &rusqlite::functions::Context<'_>, idx: usize) -> Option<CellVa
         ValueRef::Null => None,
         ValueRef::Integer(v) => Some(CellValue::Int(v)),
         ValueRef::Real(v) => Some(CellValue::Float(v)),
-        ValueRef::Text(bytes) => Some(CellValue::Text(
-            String::from_utf8_lossy(bytes).into_owned(),
-        )),
+        ValueRef::Text(bytes) => Some(CellValue::Text(String::from_utf8_lossy(bytes).into_owned())),
         ValueRef::Blob(_) => None,
     }
 }

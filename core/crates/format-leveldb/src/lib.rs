@@ -167,7 +167,9 @@ pub fn parse_sstable_bytes(data: &[u8]) -> Result<Vec<LevelDbEntry>, ServiceErro
     }
     let footer = &data[data.len() - FOOTER_LEN..];
     if footer[FOOTER_LEN - 8..] != LEVELDB_MAGIC {
-        return Err(ServiceError::Corrupt("invalid LevelDB SSTable magic".to_string()));
+        return Err(ServiceError::Corrupt(
+            "invalid LevelDB SSTable magic".to_string(),
+        ));
     }
     let mut pos = 0usize;
     let _meta_off = read_varint64(footer, &mut pos)
@@ -220,7 +222,10 @@ pub fn parse_sstable_bytes(data: &[u8]) -> Result<Vec<LevelDbEntry>, ServiceErro
 
 fn bytes_to_display(bytes: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
-        if !s.bytes().any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t') {
+        if !s
+            .bytes()
+            .any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
+        {
             return s.to_string();
         }
     }

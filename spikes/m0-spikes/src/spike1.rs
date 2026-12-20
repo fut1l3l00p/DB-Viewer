@@ -308,8 +308,8 @@ fn apply_common_hardening(
     ))
 }
 
-fn install_read_only_authorizer(conn: &Connection) {
-    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+fn install_read_only_authorizer(conn: &mut Connection) {
+    let _ = conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
         AuthAction::Read { .. }
         | AuthAction::Select
         | AuthAction::Function { .. }
@@ -346,10 +346,10 @@ fn run_progress_cancellation(fixture_dir: &Path) -> AnyResult<ProgressCancelResu
         fixture_dir,
         &["wal_test.db", "wal_test.db-wal", "wal_test.db-shm"],
     )?;
-    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     apply_common_hardening(&conn)?;
 
-    conn.progress_handler(1000, Some(|| true));
+    let _ = conn.progress_handler(1000, Some(|| true));
     let sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 10000000) SELECT sum(x) FROM cnt";
     let started = Instant::now();
     let result = conn.query_row(sql, [], |row| row.get::<_, i64>(0));
@@ -437,7 +437,7 @@ fn run_hardening(fixture_dir: &Path) -> AnyResult<HardeningResult> {
         &["wal_test.db", "wal_test.db-wal", "wal_test.db-shm"],
     )?;
     let before = snapshot_dir(temp.path())?;
-    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
 
     // 1) PRAGMA query_only = ON
     let query_only_set = conn.execute_batch("PRAGMA query_only = ON;").is_ok();
@@ -472,7 +472,7 @@ fn run_hardening(fixture_dir: &Path) -> AnyResult<HardeningResult> {
     };
 
     // 5) read-only authorizer
-    install_read_only_authorizer(&conn);
+    install_read_only_authorizer(&mut conn);
     let select_result = conn.query_row("SELECT COUNT(*) FROM events", [], |row| {
         row.get::<_, i64>(0)
     });

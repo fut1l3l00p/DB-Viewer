@@ -2,12 +2,28 @@ import { useEffect, useState } from 'react';
 
 import { api } from '../api';
 import { t } from '../i18n';
-import type { CellValue, DecodeNode, EpochInfo, FieldSchema, TimestampCandidateDto } from '../types';
+import type {
+  CellValue,
+  DecodeNode,
+  EpochInfo,
+  FieldSchema,
+  RecoveredRecord,
+  TimestampCandidateDto,
+} from '../types';
+
+export interface TombstoneContext {
+  sourceId: string;
+  entityId: number | null;
+  entityPk: number;
+  changeType: number | null;
+  tombstoneValues: Array<{ name: string; value: string }>;
+}
 
 export interface InspectorSelection {
   rowid: number | null;
   column: FieldSchema;
   value: CellValue;
+  tombstoneContext?: TombstoneContext | null;
 }
 
 interface InspectorPanelProps {
@@ -56,7 +72,9 @@ function summarize(value: CellValue): CellSummary {
     case 'Int': {
       const buffer = new ArrayBuffer(8);
       const view = new DataView(buffer);
-      view.setBigInt64(0, BigInt(Math.trunc(value.value)), true);
+      const asBigInt =
+        typeof value.value === 'bigint' ? value.value : BigInt(Math.trunc(value.value));
+      view.setBigInt64(0, asBigInt, true);
       return {
         storageLabel,
         rawValue: String(value.value),
@@ -148,6 +166,35 @@ export function InspectorPanel({
   const [epochs, setEpochs] = useState<EpochInfo[]>([]);
   const [manualEpoch, setManualEpoch] = useState<string>('auto');
   const [manualDecoded, setManualDecoded] = useState<string | null>(null);
+  const [tombstoneLoading, setTombstoneLoading] = useState(false);
+  const [tombstoneError, setTombstoneError] = useState<string | null>(null);
+  const [tombstoneMatches, setTombstoneMatches] = useState<RecoveredRecord[]>([]);
+
+  const tombstoneCtx = selection?.tombstoneContext ?? null;
+  useEffect(() => {
+    setTombstoneMatches([]);
+    setTombstoneError(null);
+  }, [tombstoneCtx?.sourceId, tombstoneCtx?.entityPk, tombstoneCtx?.entityId]);
+
+  const handleRestoreTombstone = async () => {
+    if (!tombstoneCtx) return;
+    setTombstoneLoading(true);
+    setTombstoneError(null);
+    try {
+      // Pick the most distinctive non-trivial tombstone token (e.g. UUID) as server-side query.
+      const bestToken =
+        tombstoneCtx.tombstoneValues
+          .map((item) => item.value.split('#')[0].trim())
+          .find((v) => v.length >= 8 && !/^\d+(\.\d+)?$/.test(v)) ?? String(tombstoneCtx.entityPk);
+      const report = await api.recoverDeletedReport(tombstoneCtx.sourceId, 4096, 500, bestToken);
+      const records = (report.records ?? []).filter((r) => r.rowid === tombstoneCtx.entityPk);
+      setTombstoneMatches(records.length > 0 ? records : (report.records ?? []).slice(0, 10));
+    } catch (err) {
+      setTombstoneError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTombstoneLoading(false);
+    }
+  };
   const [blobChain, setBlobChain] = useState<DecodeNode[] | null>(null);
   const [blobChainLoading, setBlobChainLoading] = useState(false);
 
@@ -408,6 +455,90 @@ export function InspectorPanel({
               ))}
             </ul>
           )}
+        </section>
+      ) : null}
+
+      {tombstoneCtx ? (
+        <section
+          className="inspector-section"
+          style={{
+            marginTop: 12,
+            paddingTop: 10,
+            borderTop: '1px solid var(--hairline-strong)',
+          }}
+        >
+          <div className="panel-title" style={{ marginBottom: 6 }}>
+            墓碑原行还原对照（ZENTITYPK={tombstoneCtx.entityPk}）
+          </div>
+          <button
+            type="button"
+            className="primary-action"
+            style={{ marginTop: 0, marginBottom: 8 }}
+            disabled={tombstoneLoading}
+            onClick={() => void handleRestoreTombstone()}
+          >
+            {tombstoneLoading ? '正在检索 WAL 历史旧帧…' : '从 WAL 历史帧还原原行对照'}
+          </button>
+          {tombstoneError ? (
+            <div className="timestamp-error">{tombstoneError}</div>
+          ) : null}
+          {tombstoneMatches.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {tombstoneMatches.slice(0, 5).map((rec, idx) => {
+                const mappings = tombstoneCtx.tombstoneValues
+                  .map((tv) => {
+                    const cleanTv = tv.value.split('#')[0];
+                    const matchedCols = rec.fields
+                      .filter(
+                        (f) =>
+                          f.value === tv.value ||
+                          (cleanTv.length >= 6 && f.value === cleanTv),
+                      )
+                      .map((f) => f.name);
+                    return { ...tv, matchedCols };
+                  })
+                  .filter((m) => m.matchedCols.length > 0);
+                return (
+                  <div
+                    key={`${rec.page_number}-${rec.wal_frame_index ?? 0}-${idx}`}
+                    style={{
+                      padding: 8,
+                      borderRadius: 8,
+                      background: 'rgba(255, 255, 255, 0.78)',
+                      borderLeft: '3px solid #d97706',
+                      fontSize: 11,
+                    }}
+                  >
+                    <div className="mono" style={{ fontWeight: 600, marginBottom: 4 }}>
+                      {rec.table_name ?? `P#${rec.page_number}`} · rowid={rec.rowid}
+                      {rec.wal_frame_index ? ` · WAL帧#${rec.wal_frame_index}` : ''}
+                    </div>
+                    {mappings.length > 0 ? (
+                      <div style={{ marginBottom: 6 }}>
+                        <div style={{ fontWeight: 600, color: 'var(--status-ok)', marginBottom: 2 }}>
+                          自动匹配墓碑槽位：
+                        </div>
+                        {mappings.map((m) => (
+                          <div key={m.name} className="mono" style={{ wordBreak: 'break-all' }}>
+                            {m.name} → <strong>{m.matchedCols.join(' / ')}</strong> ({m.value})
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div style={{ maxHeight: 160, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      {rec.fields
+                        .filter((f) => f.value !== 'NULL')
+                        .map((f) => (
+                          <div key={f.name} className="mono" style={{ wordBreak: 'break-all' }}>
+                            <span style={{ color: 'var(--text-muted)' }}>{f.name}:</span> {f.value}
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
         </section>
       ) : null}
     </aside>

@@ -5,21 +5,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-forensic-db-model = { path = "../model" }
-forensic-db-timestamp = { path = "../timestamp" }
-forensic-db-format-detect = { path = "../format-detect" }
-forensic-db-format-text = { path = "../format-text" }
-forensic-db-service = { path = "../service" }
-forensic-db-filter = { path = "../filter" }
-forensic-db-evidence = { path = "../evidence" }
-forensic-db-format-sqlite = { path = "../format-sqlite" }
-forensic-db-format-plist = { path = "../format-plist" }
-forensic-db-format-leveldb = { path = "../format-leveldb" }
-forensic-db-format-mmkv = { path = "../format-mmkv" }
-forensic-db-format-protobuf = { path = "../format-protobuf" }
-forensic-db-plugin-host = { path = "../plugin-host" }
-forensic-db-byte-search = { path = "../byte-search" }
-forensic-db-export = { path = "../export" }
+forensic-db-model = { path = "../model", version = "0.3.4" }
+forensic-db-timestamp = { path = "../timestamp", version = "0.3.4" }
+forensic-db-format-detect = { path = "../format-detect", version = "0.3.4" }
+forensic-db-format-text = { path = "../format-text", version = "0.3.4" }
+forensic-db-service = { path = "../service", version = "0.3.4" }
+forensic-db-filter = { path = "../filter", version = "0.3.4" }
+forensic-db-evidence = { path = "../evidence", version = "0.3.4" }
+forensic-db-format-sqlite = { path = "../format-sqlite", version = "0.3.4" }
+forensic-db-format-plist = { path = "../format-plist", version = "0.3.4" }
+forensic-db-format-leveldb = { path = "../format-leveldb", version = "0.3.4" }
+forensic-db-format-mmkv = { path = "../format-mmkv", version = "0.3.4" }
+forensic-db-format-protobuf = { path = "../format-protobuf", version = "0.3.4" }
+forensic-db-plugin-host = { path = "../plugin-host", version = "0.3.4" }
+forensic-db-byte-search = { path = "../byte-search", version = "0.3.4" }
+forensic-db-export = { path = "../export", version = "0.3.4" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
@@ -31,6 +31,6 @@ sqlcipher = ["forensic-db-format-sqlite/sqlcipher"]
 
 [dev-dependencies]
 tempfile = "3"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 plist = "1"
 sha2 = "0.10"

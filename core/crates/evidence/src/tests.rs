@@ -355,8 +355,14 @@ fn v2_01_second_manager_does_not_delete_live_working_copy() {
     {
         let manager_b = EvidenceManager::new(Some(sidecar.clone()));
         assert_eq!(manager_b.cleanup_orphan_working_copies(), 0);
-        assert!(copy_path_a.is_file(), "manager B deleted manager A's working copy");
-        assert_eq!(fs::read(&copy_path_a).unwrap(), b"SQLite format 3\0live-instance-data");
+        assert!(
+            copy_path_a.is_file(),
+            "manager B deleted manager A's working copy"
+        );
+        assert_eq!(
+            fs::read(&copy_path_a).unwrap(),
+            b"SQLite format 3\0live-instance-data"
+        );
     }
 
     // After manager B drops, manager A's working copy must still be readable and intact.
@@ -364,7 +370,10 @@ fn v2_01_second_manager_does_not_delete_live_working_copy() {
     let view = manager_a
         .open_readonly_view(&prepared_a.source_id)
         .expect("readonly view on A");
-    assert_eq!(view.len(), b"SQLite format 3\0live-instance-data".len() as u64);
+    assert_eq!(
+        view.len(),
+        b"SQLite format 3\0live-instance-data".len() as u64
+    );
 
     let report = manager_a
         .close_evidence(&prepared_a.source_id)
@@ -408,8 +417,14 @@ fn v2_01_reclaims_stale_orphan_and_preserves_custom_copy_dir() {
     // 3. Create a custom copy_dir outside sidecar_root.
     let manager_custom = EvidenceManager::new(Some(sidecar.clone()));
     // Stale + expired should have been reclaimed on startup.
-    assert!(!stale_copy.exists(), "dead local orphan should be reclaimed");
-    assert!(!expired_copy.exists(), "expired remote orphan should be reclaimed");
+    assert!(
+        !stale_copy.exists(),
+        "dead local orphan should be reclaimed"
+    );
+    assert!(
+        !expired_copy.exists(),
+        "expired remote orphan should be reclaimed"
+    );
 
     let prepared_custom = manager_custom
         .open_evidence(
@@ -452,7 +467,9 @@ fn v3_01_live_external_process_or_held_lock_is_never_reclaimed_even_after_24h() 
         .write(true)
         .open(locked_wrapper.join(".owner.lock"))
         .unwrap();
-    held_lock.try_lock().expect("acquire simulated external lock");
+    held_lock
+        .try_lock()
+        .expect("acquire simulated external lock");
 
     // 2. Directory owned by a REAL live external child process with created_at > 24h ago (no lock file).
     let mut child = if cfg!(windows) {
@@ -473,10 +490,8 @@ fn v3_01_live_external_process_or_held_lock_is_never_reclaimed_even_after_24h() 
     write_file(&live_ext_copy.join("ext.db"), b"external-live-process");
     write_file(
         &live_ext_wrapper.join(".owner.json"),
-        format!(
-            r#"{{"pid":{live_pid},"instance_id":"inst-ext-live","created_at_unix_secs":1}}"#
-        )
-        .as_bytes(),
+        format!(r#"{{"pid":{live_pid},"instance_id":"inst-ext-live","created_at_unix_secs":1}}"#)
+            .as_bytes(),
     );
 
     // Constructing a new EvidenceManager must reclaim NEITHER directory.
@@ -497,7 +512,10 @@ fn v3_01_live_external_process_or_held_lock_is_never_reclaimed_even_after_24h() 
     let _ = child.wait();
 
     let reclaimed = manager.cleanup_orphan_working_copies();
-    assert_eq!(reclaimed, 2, "both dead/unlocked stale dirs should now be reclaimed");
+    assert_eq!(
+        reclaimed, 2,
+        "both dead/unlocked stale dirs should now be reclaimed"
+    );
     assert!(!locked_copy.exists());
     assert!(!live_ext_copy.exists());
 }
@@ -510,7 +528,9 @@ fn v3_05_open_evidence_with_expired_deadline_fails_fast_without_residue() {
     write_file(&original, b"SQLite format 3\0payload");
 
     let manager = EvidenceManager::new(Some(sidecar.clone()));
-    let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+    let expired = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
     let err = manager
         .open_evidence_with_deadline(
             &original,

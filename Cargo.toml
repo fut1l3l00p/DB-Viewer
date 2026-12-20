@@ -19,10 +19,11 @@ members = [
     "core/crates/plugin-host",
     "core/crates/core-app",
     "core/crates/cli",
+    "core/crates/desktop-egui",
     "spikes/m0-spikes",
 ]
 
 [workspace.package]
 edition = "2021"
 license = "MIT OR Apache-2.0"
-version = "0.3.3"
+version = "0.3.4"

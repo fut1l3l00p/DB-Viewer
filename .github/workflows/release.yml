@@ -30,6 +30,11 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev
+
       - name: Run workspace tests & clippy
         run: |
           cargo test --workspace
@@ -99,6 +104,9 @@ jobs:
           cargo build --release -p forensic-db-cli --features forensic-db-core/sqlcipher
           .\target\release\fdbv.exe sqlcipher-presets
 
+      - name: Build forensic-db-viewer egui desktop (release, with sqlcipher)
+        run: cargo build --release -p forensic-db-desktop-egui --features sqlcipher
+
       - name: Build napi-rs native addon (release, with sqlcipher)
         run: cargo build --release --manifest-path core/crates/napi-bridge/Cargo.toml --features sqlcipher
 
@@ -113,6 +121,7 @@ jobs:
           Pop-Location
           Compress-Archive -Path desktop\release\win-unpacked\* -DestinationPath "ForensicDB-Viewer-${{ github.ref_name }}-windows-x64-portable.zip" -Force
           Copy-Item -Force target\release\fdbv.exe "fdbv-${{ github.ref_name }}-windows-x64.exe"
+          Copy-Item -Force target\release\forensic-db-viewer.exe "forensic-db-viewer-${{ github.ref_name }}-windows-x64.exe"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
@@ -121,6 +130,7 @@ jobs:
           path: |
             ForensicDB-Viewer-*-windows-x64-portable.zip
             fdbv-*-windows-x64.exe
+            forensic-db-viewer-*-windows-x64.exe
 
   build-linux:
     name: Build Linux CLI (with SQLCipher)

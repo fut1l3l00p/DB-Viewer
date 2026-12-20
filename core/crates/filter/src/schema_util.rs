@@ -8,10 +8,7 @@ pub(crate) fn field_index(schema: &DatasetSchema, name: &str) -> Option<usize> {
     schema.fields.iter().position(|f| f.name == name)
 }
 
-pub(crate) fn field_schema<'a>(
-    schema: &'a DatasetSchema,
-    name: &str,
-) -> Option<&'a FieldSchema> {
+pub(crate) fn field_schema<'a>(schema: &'a DatasetSchema, name: &str) -> Option<&'a FieldSchema> {
     schema.fields.iter().find(|f| f.name == name)
 }
 

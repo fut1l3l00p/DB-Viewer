@@ -212,7 +212,9 @@ impl SessionLogger {
         for (idx, line_result) in reader.lines().enumerate() {
             let line_no = idx + 1;
             let line = line_result.map_err(|error| {
-                ServiceError::Io(format!("failed to read session log line {line_no}: {error}"))
+                ServiceError::Io(format!(
+                    "failed to read session log line {line_no}: {error}"
+                ))
             })?;
             if line.trim().is_empty() {
                 continue;
@@ -304,7 +306,8 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let logger = SessionLogger::new(dir.path());
         logger.log(None, "open", BTreeMap::new()).expect("log 1");
-        let legacy_line = r#"{"ts_utc":"2026-12-16T00:00:00Z","source_id":null,"kind":"injected","meta":{}}"#;
+        let legacy_line =
+            r#"{"ts_utc":"2026-12-16T00:00:00Z","source_id":null,"kind":"injected","meta":{}}"#;
         let mut f = OpenOptions::new()
             .append(true)
             .open(logger.path())

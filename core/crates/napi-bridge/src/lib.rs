@@ -11,7 +11,8 @@ use forensic_db_core::CoreService;
 use forensic_db_plugin_host::TranslateRequest;
 use forensic_db_service::{
     ByteSearchMode, CellValue, DatasetId, ExportFormat, ExportOptions, OpenMode, QueryId,
-    QueryRequest, RawTarget, SearchId, Service, ServiceError, SourceId, SqlCipherParams, ViewMode,
+    QueryRequest, RawTarget, SearchId, Service, ServiceError, SortSpec, SourceId, SqlCipherParams,
+    ViewMode,
 };
 use napi::bindgen_prelude::{Buffer, Error as NapiError, Result as NapiResult, Status};
 use napi_derive::napi;
@@ -70,6 +71,7 @@ impl NativeViewerService {
         path: String,
         zero_copy: bool,
         copy_dir: Option<String>,
+        auto_link_companions: Option<bool>,
     ) -> NapiResult<Value> {
         let core = self.inner.clone();
         run_blocking(move || {
@@ -78,7 +80,9 @@ impl NativeViewerService {
             } else {
                 OpenMode::WorkingCopy { copy_dir }
             };
-            let info = core.open(&path, mode).map_err(map_err)?;
+            let info = core
+                .open_with_options(&path, mode, auto_link_companions.unwrap_or(true))
+                .map_err(map_err)?;
             to_value(info)
         })
         .await
@@ -184,7 +188,12 @@ impl NativeViewerService {
         filter: Option<String>,
         tz_offset_secs: Option<i32>,
         page_size: Option<u32>,
+        sort: Option<Value>,
     ) -> NapiResult<String> {
+        let sort: Vec<SortSpec> = match sort {
+            Some(value) => from_value(value)?,
+            None => Vec::new(),
+        };
         let core = self.inner.clone();
         run_blocking(move || {
             let qid = core
@@ -192,7 +201,7 @@ impl NativeViewerService {
                     source_id: SourceId::new(source_id),
                     dataset_id: DatasetId::new(dataset_id),
                     filter,
-                    sort: Vec::new(),
+                    sort,
                     page_size,
                     tz_offset_secs,
                 })
@@ -553,14 +562,16 @@ impl NativeViewerService {
         source_id: String,
         max_pages: u32,
         max_results: u32,
+        query: Option<String>,
     ) -> NapiResult<Value> {
         let core = self.inner.clone();
         run_blocking(move || {
             let report = core
-                .recover_deleted_report(
+                .recover_deleted_report_filtered(
                     &SourceId::new(source_id),
                     max_pages,
                     max_results as usize,
+                    query.as_deref(),
                 )
                 .map_err(map_err)?;
             to_value(report)
@@ -719,6 +730,86 @@ impl NativeViewerService {
                 .map_err(map_err)?;
             let result = core.export(&qid, format, options).map_err(map_err)?;
             to_value(result)
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn search_log(
+        &self,
+        source_id: String,
+        query: String,
+        is_regex: bool,
+        ignore_case: bool,
+        strip_ansi: bool,
+        max_results: u32,
+    ) -> NapiResult<Value> {
+        let core = self.inner.clone();
+        run_blocking(move || {
+            let result = core
+                .search_log(
+                    &SourceId::new(source_id),
+                    &query,
+                    is_regex,
+                    ignore_case,
+                    strip_ansi,
+                    max_results,
+                )
+                .map_err(map_err)?;
+            to_value(result)
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn read_log_window(
+        &self,
+        source_id: String,
+        byte_offset: i64,
+        line_no_hint: i64,
+        max_lines: u32,
+        strip_ansi: bool,
+    ) -> NapiResult<Value> {
+        let core = self.inner.clone();
+        run_blocking(move || {
+            let window = core
+                .read_log_window(
+                    &SourceId::new(source_id),
+                    byte_offset.max(0) as u64,
+                    line_no_hint.max(0) as u64,
+                    max_lines,
+                    strip_ansi,
+                )
+                .map_err(map_err)?;
+            to_value(window)
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn extract_strings(
+        &self,
+        target: Value,
+        encoding: String,
+        min_len: u32,
+        max_results: u32,
+        start_offset: i64,
+        max_scan_bytes: u32,
+    ) -> NapiResult<Value> {
+        let core = self.inner.clone();
+        let target: RawTarget = from_value(target)?;
+        run_blocking(move || {
+            let strings = core
+                .extract_strings(
+                    &target,
+                    &encoding,
+                    min_len,
+                    max_results,
+                    start_offset.max(0) as u64,
+                    max_scan_bytes,
+                )
+                .map_err(map_err)?;
+            to_value(strings)
         })
         .await
     }

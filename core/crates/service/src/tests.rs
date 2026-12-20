@@ -173,6 +173,9 @@ fn core_dtos_roundtrip() {
         capabilities: capabilities.clone(),
         detection: None,
         parser_capabilities: None,
+        companions: Vec::new(),
+        wal_size_bytes: None,
+        sibling_dbs: Vec::new(),
     };
     assert_json_roundtrip(&source, None);
 
@@ -283,6 +286,9 @@ fn core_dtos_roundtrip() {
         encoding: Some("utf-8".to_string()),
         preview_hex: "61626364".to_string(),
         region: Some("active_record".to_string()),
+        wal_frame: Some(2),
+        page_number: Some(7),
+        table_name: Some("assets".to_string()),
     };
     assert_json_roundtrip(&hit, None);
 

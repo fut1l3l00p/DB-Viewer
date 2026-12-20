@@ -30,35 +30,40 @@ use forensic_db_format_mmkv::{
     mmkv_dataset_schema, mmkv_dataset_summary, parse_mmkv_encrypted_file, parse_mmkv_file,
     records_to_rows as mmkv_records_to_rows, MmkvRecord,
 };
-use forensic_db_format_plist::{flatten_plist_rows, parse_plist_file};
+use forensic_db_format_plist::{
+    decode_bplist_bytes_to_nodes, flatten_plist_rows, parse_plist_file,
+};
 use forensic_db_format_protobuf::decode_blob_chain;
 use forensic_db_format_sqlite::{
-    recover_deleted_fragments, recover_deleted_report, sqlcipher_presets, RecoveredFragment,
-    RecoveryReport, SqlCipherPreset, SqlitePageReader, SqliteSource,
+    build_page_table_map, build_page_table_map_with_pk, recover_deleted_report_targeted,
+    sqlcipher_presets, RecoveredFragment, RecoveryReport, SqlCipherPreset, SqlitePageReader,
+    SqliteSource,
+};
+use forensic_db_format_text::{
+    build_text_line_index, flatten_json_rows, json_dataset_schema, json_dataset_summary,
+    parse_json_tree, parse_recycle_bin_i, read_text_line_page, read_text_window_context,
+    read_text_window_with_cancel, scan_text_lines_streaming, search_text_log_with_cancels,
+    text_dataset_schema, text_dataset_summary, TextLineIndex,
+};
+use forensic_db_model::{
+    FormatDetectionResult, PageAccess, PageData, PageSummary, ParserCapabilities,
 };
 use forensic_db_plugin_host::{
     builtin_profiles, discover_plugins, match_profiles, translate_offline, AppProfile,
     JsonRpcPluginClient, PluginManifest, TranslateRequest, TranslateResponse, HOST_CAPABILITIES,
 };
+use forensic_db_service::{
+    BlobRefId, ByteSearchHit, ByteSearchMode, Capabilities, CellValue, CountResult, DatasetId,
+    DatasetKind, DatasetSchema, DatasetSummary, DecodeNode, ExportFormat, ExportOptions,
+    ExportResult, ExtractedString, FieldSchema, FilterValidation, HashState, LocateResult,
+    LogSearchMatch, LogSearchResult, OpenMode, PageResult, QueryId, QueryRequest, RawTarget,
+    RegionSpan, RowData, SearchId, Service, ServiceError, SessionEvent, SortDir, SortSpec,
+    SourceId, SourceInfo, SqlCipherParams, SqlQueryResult, TreeNode, VerifyReport, ViewMode,
+};
 use forensic_db_timestamp::{
     decode_f64 as ts_decode_f64, decode_i64 as ts_decode_i64, decode_uuid_timestamp,
     interpret_f64 as ts_interpret_f64, interpret_i64 as ts_interpret_i64, TimestampEpoch,
     DEFAULT_TZ_OFFSET_SECS as TS_DEFAULT_TZ_OFFSET_SECS,
-};
-use forensic_db_format_text::{
-    flatten_json_rows, json_dataset_schema, json_dataset_summary, parse_json_tree,
-    read_text_lines, text_dataset_schema, text_dataset_summary,
-};
-use forensic_db_model::{
-    FormatDetectionResult, PageAccess, PageData, PageSummary, ParserCapabilities,
-};
-use forensic_db_service::{
-    BlobRefId, ByteSearchHit, ByteSearchMode, Capabilities, CellValue, CountResult, DatasetId,
-    DatasetKind, DatasetSchema, DatasetSummary, DecodeNode, ExportFormat, ExportOptions,
-    ExportResult, FieldSchema, FilterValidation, HashState, LocateResult, OpenMode, PageResult,
-    QueryId, QueryRequest, RawTarget, RegionSpan, RowData, SearchId, Service, ServiceError,
-    SessionEvent, SourceId, SourceInfo, SqlCipherParams, SqlQueryResult, TreeNode, VerifyReport,
-    ViewMode,
 };
 
 const MAX_RAW_READ_BYTES: usize = 16 * 1024 * 1024;
@@ -72,8 +77,74 @@ const MAX_EXPORT_ROWS: usize = 1_000_000;
 const PLIST_DATASET_ID: &str = "root";
 const RAW_DATASET_ID: &str = "raw";
 const STREAMING_SCAN_PAGE_SIZE: usize = 1024;
+const TEXT_STREAM_FILTER_RESUME_BATCH: usize = 1024;
+const MAX_TEXT_SORT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TEXT_SORT_ROWS: usize = 500_000;
+const MAX_EXTRACT_SCAN_BYTES: u32 = 16 * 1024 * 1024;
+const MAX_EXTRACT_TEXT_CHARS: usize = 300;
+const MAX_RECOVERY_PAGES: u32 = 1_000_000;
+const MAX_RECOVERY_RESULTS: usize = 100_000;
+const DEFAULT_SQL_CONSOLE_TIMEOUT: Duration = Duration::from_secs(30);
+const KNOWN_SIBLING_DBS: &[&str] = &[
+    "ContactsV2.sqlite",
+    "BackedUpStorageDatabase.sqlite",
+    "ChatStorage.sqlite",
+    "CallHistory.storedata",
+    "Photos.sqlite",
+    "Manifest.db",
+    "History",
+    "Web Data",
+    "Login Data",
+    "Bookmarks",
+    "Preferences",
+    "mmsettings.db",
+    "EnMicroMsg.db",
+];
 
 static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn resolve_sqlite_companion_target(
+    requested: &Path,
+    mode: OpenMode,
+) -> Result<(PathBuf, OpenMode), ServiceError> {
+    let Some(file_name) = requested.file_name().and_then(|n| n.to_str()) else {
+        return Ok((requested.to_path_buf(), mode));
+    };
+    let lower = file_name.to_ascii_lowercase();
+    let suffix_len = if lower.ends_with("-wal") || lower.ends_with("-shm") {
+        4
+    } else if lower.ends_with("-journal") {
+        8
+    } else {
+        return Ok((requested.to_path_buf(), mode));
+    };
+    if file_name.len() <= suffix_len {
+        return Ok((requested.to_path_buf(), mode));
+    }
+    let base_name = &file_name[..file_name.len() - suffix_len];
+    let candidate = requested.with_file_name(base_name);
+    if !candidate.is_file() {
+        return Ok((requested.to_path_buf(), mode));
+    }
+    // Confirm the sibling file is an actual SQLite database before auto-linking.
+    let mut header = [0u8; 16];
+    let is_sqlite = File::open(&candidate)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_ok()
+        && &header == b"SQLite format 3\0";
+    if !is_sqlite {
+        return Ok((requested.to_path_buf(), mode));
+    }
+    match mode {
+        OpenMode::WorkingCopy { copy_dir } => Ok((candidate, OpenMode::WorkingCopy { copy_dir })),
+        OpenMode::ZeroCopyImmutable => Err(ServiceError::Unsupported(
+            "zero-copy immutable mode cannot auto-link/replay companion -wal/-shm/-journal \
+             files into a merged view without creating a working copy; explicitly switch to \
+             WorkingCopy mode or disable auto_link_companions"
+                .to_string(),
+        )),
+    }
+}
 
 fn generate_query_id() -> QueryId {
     let counter = NEXT_QUERY_ID.fetch_add(1, AtomicOrdering::Relaxed);
@@ -117,11 +188,31 @@ fn mutex_lock<'a, T>(lock: &'a Mutex<T>, label: &str) -> Result<MutexGuard<'a, T
 #[allow(clippy::large_enum_variant)]
 enum Backend {
     Sqlite(SqliteSource),
-    Plist { tree: TreeNode, rows: Vec<RowData> },
-    Json { tree: TreeNode, rows: Vec<RowData> },
-    Text { label: String, rows: Vec<RowData> },
-    LevelDb { rows: Vec<RowData> },
-    Mmkv { rows: Vec<RowData> },
+    Plist {
+        tree: TreeNode,
+        rows: Vec<RowData>,
+    },
+    Json {
+        tree: TreeNode,
+        rows: Vec<RowData>,
+    },
+    Text {
+        label: String,
+        rows: Vec<RowData>,
+        schema: Option<DatasetSchema>,
+        summary: Option<DatasetSummary>,
+    },
+    /// Large XML / text-log sources backed by a sparse on-disk line index.
+    TextStream {
+        label: String,
+        index: TextLineIndex,
+    },
+    LevelDb {
+        rows: Vec<RowData>,
+    },
+    Mmkv {
+        rows: Vec<RowData>,
+    },
     Raw,
 }
 
@@ -138,6 +229,9 @@ struct SourceEntry {
     parser_capabilities: ParserCapabilities,
     mode: OpenMode,
     working_copy_dir: Option<PathBuf>,
+    companions: Vec<String>,
+    wal_size_bytes: Option<u64>,
+    sibling_dbs: Vec<String>,
     closing_cancel: Arc<AtomicBool>,
     sqlcipher_params: Option<SqlCipherParams>,
     view_mode: RwLock<ViewMode>,
@@ -158,6 +252,56 @@ struct QueryFilter {
     schema: DatasetSchema,
     tz_offset_secs: i32,
     pushdown: Option<CompiledWhere>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextStreamCacheKey {
+    source_id: SourceId,
+    filter_key: String,
+    sort_key: String,
+}
+
+struct TextStreamCacheEntry {
+    key: TextStreamCacheKey,
+    rows: Arc<Vec<RowData>>,
+    type_mismatch_count: u64,
+}
+
+/// Single-entry materialized-row cache for sorted/filtered `TextStream`
+/// queries, so pagination scans and sorts the text file only once.
+struct TextStreamCache {
+    entry: Option<TextStreamCacheEntry>,
+}
+
+impl TextStreamCache {
+    fn new() -> Self {
+        Self { entry: None }
+    }
+
+    fn get(&self, key: &TextStreamCacheKey) -> Option<(Arc<Vec<RowData>>, u64)> {
+        self.entry
+            .as_ref()
+            .filter(|entry| &entry.key == key)
+            .map(|entry| (Arc::clone(&entry.rows), entry.type_mismatch_count))
+    }
+
+    fn put(&mut self, key: TextStreamCacheKey, rows: Arc<Vec<RowData>>, type_mismatch_count: u64) {
+        self.entry = Some(TextStreamCacheEntry {
+            key,
+            rows,
+            type_mismatch_count,
+        });
+    }
+
+    fn clear_source(&mut self, source_id: &SourceId) {
+        if self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| &entry.key.source_id == source_id)
+        {
+            self.entry = None;
+        }
+    }
 }
 
 struct QueryStore {
@@ -216,9 +360,7 @@ impl QueryStore {
     fn cancel_source(&mut self, source_id: &SourceId) -> Vec<Arc<AtomicBool>> {
         let mut cancelled = Vec::new();
         for entry in self.entries.values() {
-            if &entry.source_id == source_id
-                && !entry.cancel.swap(true, AtomicOrdering::Relaxed)
-            {
+            if &entry.source_id == source_id && !entry.cancel.swap(true, AtomicOrdering::Relaxed) {
                 cancelled.push(entry.cancel.clone());
             }
         }
@@ -270,6 +412,52 @@ fn wait_search_done(done: &(Mutex<bool>, Condvar), timeout: Duration) {
     }
 }
 
+#[derive(Clone)]
+struct WalHitContext {
+    page_size: u32,
+    page_to_table: HashMap<u32, String>,
+}
+
+fn read_wal_page_size(wal_path: &Path) -> Option<u32> {
+    let mut file = File::open(wal_path).ok()?;
+    let mut hdr = [0u8; 32];
+    file.read_exact(&mut hdr).ok()?;
+    let page_size = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if (512..=65536).contains(&page_size) && page_size.is_power_of_two() {
+        Some(page_size)
+    } else {
+        None
+    }
+}
+
+fn fill_wal_hit_metadata(wal_path: &Path, hits: &mut [ByteSearchHit], ctx: &WalHitContext) {
+    let Ok(mut file) = File::open(wal_path) else {
+        return;
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return;
+    };
+    let stride = 24u64 + u64::from(ctx.page_size);
+    for hit in hits {
+        if hit.offset < 32 {
+            continue;
+        }
+        let frame_index = (hit.offset - 32) / stride;
+        let frame_start = 32 + frame_index * stride;
+        if frame_start + 4 > len {
+            continue;
+        }
+        let mut page_buf = [0u8; 4];
+        if file.seek(SeekFrom::Start(frame_start)).is_ok() && file.read_exact(&mut page_buf).is_ok()
+        {
+            let page_number = u32::from_be_bytes(page_buf);
+            hit.wal_frame = u32::try_from(frame_index + 1).ok();
+            hit.page_number = Some(page_number);
+            hit.table_name = ctx.page_to_table.get(&page_number).cloned();
+        }
+    }
+}
+
 struct SearchSession {
     source_id: SourceId,
     cancel: Arc<AtomicBool>,
@@ -300,9 +488,8 @@ impl SearchStore {
     }
 
     fn prune_finished_draining(&mut self) {
-        self.draining.retain(|(_, done)| {
-            done.0.lock().map(|finished| !*finished).unwrap_or(false)
-        });
+        self.draining
+            .retain(|(_, done)| done.0.lock().map(|finished| !*finished).unwrap_or(false));
     }
 
     fn insert(&mut self, id: SearchId, session: SearchSession) {
@@ -404,6 +591,7 @@ pub struct CoreService {
     searches: Mutex<SearchStore>,
     blobs: Mutex<HashMap<BlobRefId, SourceId>>,
     pending_ephemeral_cleanup: Mutex<HashMap<SourceId, Option<Arc<SourceEntry>>>>,
+    text_stream_cache: Mutex<TextStreamCache>,
 }
 
 impl CoreService {
@@ -417,6 +605,7 @@ impl CoreService {
             searches: Mutex::new(SearchStore::new(SEARCH_CACHE_CAPACITY)),
             blobs: Mutex::new(HashMap::new()),
             pending_ephemeral_cleanup: Mutex::new(HashMap::new()),
+            text_stream_cache: Mutex::new(TextStreamCache::new()),
         })
     }
 
@@ -491,13 +680,75 @@ impl CoreService {
         max_pages: u32,
         max_results: usize,
     ) -> Result<RecoveryReport, ServiceError> {
+        self.recover_deleted_report_filtered(source_id, max_pages, max_results, None)
+    }
+
+    /// Scan SQLite deleted-record regions with an optional case-insensitive
+    /// server-side query filter and automatic page-to-table schema mapping.
+    pub fn recover_deleted_report_filtered(
+        &self,
+        source_id: &SourceId,
+        max_pages: u32,
+        max_results: usize,
+        query: Option<&str>,
+    ) -> Result<RecoveryReport, ServiceError> {
+        self.recover_deleted_report_targeted(source_id, max_pages, max_results, query, None, None)
+    }
+
+    /// Targeted recovery scan for a specific table (case-insensitive) and/or
+    /// rowid, combined with optional case-insensitive query filtering.
+    ///
+    /// Target filtering is applied before the `max_results` budget so unrelated
+    /// records cannot truncate out the requested tombstone.
+    pub fn recover_deleted_report_targeted(
+        &self,
+        source_id: &SourceId,
+        max_pages: u32,
+        max_results: usize,
+        query: Option<&str>,
+        target_table: Option<&str>,
+        target_rowid: Option<i64>,
+    ) -> Result<RecoveryReport, ServiceError> {
+        let max_pages = max_pages.clamp(1, MAX_RECOVERY_PAGES);
+        let max_results = max_results.min(MAX_RECOVERY_RESULTS);
         let source = self.get_source(source_id)?;
         if source.format != "sqlite" {
             return Err(ServiceError::Unsupported(
                 "deleted-record recovery is currently supported for SQLite sources".to_string(),
             ));
         }
-        recover_deleted_report(&source.open_path, max_pages, max_results).map_err(ServiceError::Io)
+        let (table_map, pk_columns) = {
+            let backend = read_lock(&source.backend, "backend")?;
+            match &*backend {
+                Backend::Sqlite(sqlite) => {
+                    let live_pk_columns = sqlite.integer_primary_key_columns().unwrap_or_default();
+                    let (table_map, overlay_pk_columns) = build_page_table_map_with_pk(
+                        &source.open_path,
+                        sqlite,
+                        Some(source.closing_cancel.as_ref()),
+                    );
+                    // Overlay-discovered PK columns fill missing entries; live
+                    // connection metadata stays authoritative when present.
+                    let mut merged_pk_columns = overlay_pk_columns;
+                    for (table, columns) in live_pk_columns {
+                        merged_pk_columns.insert(table, columns);
+                    }
+                    (table_map, merged_pk_columns)
+                }
+                _ => (HashMap::new(), HashMap::new()),
+            }
+        };
+        recover_deleted_report_targeted(
+            &source.open_path,
+            max_pages,
+            max_results,
+            query,
+            target_table,
+            target_rowid,
+            Some(&table_map),
+            Some(&pk_columns),
+            Some(source.closing_cancel.as_ref()),
+        )
     }
 
     /// Scan SQLite unallocated gaps, freeblocks, and freelist pages for deleted text fragments.
@@ -507,18 +758,15 @@ impl CoreService {
         max_pages: u32,
         max_results: usize,
     ) -> Result<Vec<RecoveredFragment>, ServiceError> {
-        let source = self.get_source(source_id)?;
-        if source.format != "sqlite" {
-            return Err(ServiceError::Unsupported(
-                "deleted-record recovery is currently supported for SQLite sources".to_string(),
-            ));
-        }
-        recover_deleted_fragments(&source.open_path, max_pages, max_results)
-            .map_err(ServiceError::Io)
+        self.recover_deleted_report_filtered(source_id, max_pages, max_results, None)
+            .map(|report| report.fragments)
     }
 
     /// Match built-in declarative App semantic profiles against an open SQLite source's tables.
-    pub fn match_app_profiles(&self, source_id: &SourceId) -> Result<Vec<AppProfile>, ServiceError> {
+    pub fn match_app_profiles(
+        &self,
+        source_id: &SourceId,
+    ) -> Result<Vec<AppProfile>, ServiceError> {
         let datasets = self.list_datasets(source_id)?;
         let table_names: Vec<String> = datasets.into_iter().map(|d| d.name).collect();
         let all = builtin_profiles();
@@ -549,7 +797,7 @@ impl CoreService {
 
         // Prepare lightweight owned target handles without blocking on full BLOB reads.
         enum PreparedTarget {
-            File(PathBuf),
+            File(PathBuf, Option<WalHitContext>),
             Empty,
             Blob(Arc<SourceEntry>, BlobRefId),
         }
@@ -559,7 +807,7 @@ impl CoreService {
                 if let Ok(meta) = std::fs::metadata(&source.open_path) {
                     total_bytes.store(meta.len(), AtomicOrdering::Relaxed);
                 }
-                PreparedTarget::File(source.open_path.clone())
+                PreparedTarget::File(source.open_path.clone(), None)
             }
             RawTarget::SourceWal(id) => {
                 let source = self.get_source(id)?;
@@ -567,7 +815,8 @@ impl CoreService {
                     if let Ok(meta) = std::fs::metadata(&source.wal_path) {
                         total_bytes.store(meta.len(), AtomicOrdering::Relaxed);
                     }
-                    PreparedTarget::File(source.wal_path.clone())
+                    let wal_ctx = self.build_wal_hit_context(&source)?;
+                    PreparedTarget::File(source.wal_path.clone(), wal_ctx)
                 } else {
                     PreparedTarget::Empty
                 }
@@ -626,7 +875,7 @@ impl CoreService {
                     hit_count: Some(worker_hits.as_ref()),
                 };
                 let res: Result<SearchOutcome, ServiceError> = match prepared {
-                    PreparedTarget::File(path) => match File::open(&path) {
+                    PreparedTarget::File(path, wal_ctx) => match File::open(&path) {
                         Ok(mut file) => match file.metadata() {
                             Ok(meta) => {
                                 worker_total.store(meta.len(), AtomicOrdering::Relaxed);
@@ -638,6 +887,12 @@ impl CoreService {
                                     Some(cancel.as_ref()),
                                     Some(&counters),
                                 )
+                                .map(|mut outcome| {
+                                    if let Some(ctx) = wal_ctx.as_ref() {
+                                        fill_wal_hit_metadata(&path, &mut outcome.hits, ctx);
+                                    }
+                                    outcome
+                                })
                             }
                             Err(e) => Err(ServiceError::Io(e.to_string())),
                         },
@@ -820,12 +1075,9 @@ impl CoreService {
         while Arc::strong_count(&removed_source) > 1 && Instant::now() < drain_deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let searches_finished = search_wait_handles.iter().all(|done| {
-            done.0
-                .lock()
-                .map(|finished| *finished)
-                .unwrap_or(true)
-        });
+        let searches_finished = search_wait_handles
+            .iter()
+            .all(|done| done.0.lock().map(|finished| *finished).unwrap_or(true));
         if Arc::strong_count(&removed_source) > 1 || !searches_finished {
             // Busy: restore the source, its closing flag, and only the query
             // cancel flags that this close attempt flipped to `true`.
@@ -870,6 +1122,7 @@ impl CoreService {
                 if let Ok(mut registry) = self.blobs.lock() {
                     registry.retain(|_, registered| registered != source_id);
                 }
+                self.clear_text_stream_cache_for(source_id);
                 drop(removed_source);
                 Ok(report)
             }
@@ -888,6 +1141,7 @@ impl CoreService {
                     if let Ok(mut registry) = self.blobs.lock() {
                         registry.retain(|_, registered| registered != source_id);
                     }
+                    self.clear_text_stream_cache_for(source_id);
                     drop(removed_source);
                     return Err(err);
                 }
@@ -911,30 +1165,31 @@ impl CoreService {
                         {
                             Err(intact_err)
                         } else {
-                            let reopened = if let Some(params) =
-                                removed_source.sqlcipher_params.clone()
-                            {
-                                SqliteSource::open_sqlcipher(
-                                    source_id.clone(),
-                                    removed_source.open_path.clone(),
-                                    view_mode,
-                                    &params,
-                                )
-                            } else {
-                                SqliteSource::open(
-                                    source_id.clone(),
-                                    removed_source.open_path.clone(),
-                                    view_mode,
-                                )
-                            };
+                            let reopened =
+                                if let Some(params) = removed_source.sqlcipher_params.clone() {
+                                    SqliteSource::open_sqlcipher(
+                                        source_id.clone(),
+                                        removed_source.open_path.clone(),
+                                        view_mode,
+                                        &params,
+                                    )
+                                } else {
+                                    SqliteSource::open(
+                                        source_id.clone(),
+                                        removed_source.open_path.clone(),
+                                        view_mode,
+                                    )
+                                };
                             match reopened {
-                                Ok(sqlite) => match write_lock(&removed_source.backend, "backend") {
-                                    Ok(mut slot) => {
-                                        *slot = Backend::Sqlite(sqlite);
-                                        Ok(())
+                                Ok(sqlite) => {
+                                    match write_lock(&removed_source.backend, "backend") {
+                                        Ok(mut slot) => {
+                                            *slot = Backend::Sqlite(sqlite);
+                                            Ok(())
+                                        }
+                                        Err(lock_err) => Err(lock_err),
                                     }
-                                    Err(lock_err) => Err(lock_err),
-                                },
+                                }
                                 Err(reopen_err) => Err(reopen_err),
                             }
                         }
@@ -955,6 +1210,7 @@ impl CoreService {
                     if let Ok(mut pending) = self.pending_ephemeral_cleanup.lock() {
                         pending.insert(source_id.clone(), None);
                     }
+                    self.clear_text_stream_cache_for(source_id);
                     drop(removed_source);
                     return Err(ServiceError::Io(format!(
                         "{err}; backend could not be reopened ({reopen_err}), source detached for deferred cleanup"
@@ -974,9 +1230,156 @@ impl CoreService {
         }
     }
 
+    /// Fast process-exit close (N-07): cancel in-flight work, wait at most
+    /// `drain_timeout`, remove the working copy and owner lease, and skip the
+    /// synchronous full-file original-evidence rehash.
+    pub fn close_fast_on_exit(&self, source_id: &SourceId) -> Result<(), ServiceError> {
+        self.close_source_without_rehash(source_id, Duration::from_millis(500))
+    }
+
+    /// Close a source without calling `verify_original(..., true)` so process
+    /// exit never blocks on re-hashing original evidence. Uses the evidence
+    /// crate's non-rehashing fast-close path which also cancels any background
+    /// hash worker, removes the working copy directory and owner lease, and
+    /// unregisters the active evidence entry.
+    ///
+    /// N-25: the entire close budget is bounded by `total_timeout`: search/query
+    /// draining, acquiring the backend write lock, and waiting for the cancelled
+    /// background hash worker all share the same deadline.
+    pub fn close_source_without_rehash(
+        &self,
+        source_id: &SourceId,
+        total_timeout: Duration,
+    ) -> Result<(), ServiceError> {
+        let started_at = Instant::now();
+        let deadline = started_at
+            .checked_add(total_timeout)
+            .unwrap_or_else(|| started_at + Duration::from_secs(24 * 60 * 60));
+        let removed = {
+            let mut map = write_lock(&self.sources, "sources")?;
+            map.remove(source_id)
+        };
+        let Some(removed_source) = removed else {
+            return Err(ServiceError::NotFound(format!(
+                "evidence source is not open: {source_id}"
+            )));
+        };
+        removed_source
+            .closing_cancel
+            .store(true, AtomicOrdering::Relaxed);
+        {
+            let mut store = mutex_lock(&self.queries, "queries")?;
+            let _ = store.cancel_source(source_id);
+        }
+        let search_wait_handles = {
+            let mut store = mutex_lock(&self.searches, "searches")?;
+            store.cancel_source(source_id)
+        };
+
+        for done in &search_wait_handles {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            wait_search_done(done, remaining);
+        }
+        while Arc::strong_count(&removed_source) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Release backend file handles before deleting the working copy, but
+        // never block indefinitely on a contending reader: retry briefly within
+        // the shared deadline, then log and proceed with best-effort cleanup.
+        let mut backend_busy_reason: Option<&'static str> = None;
+        loop {
+            match removed_source.backend.try_write() {
+                Ok(mut backend) => {
+                    *backend = Backend::Raw;
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    backend_busy_reason = Some("lock_poisoned");
+                    break;
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        backend_busy_reason = Some("deadline_expired");
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(2)));
+                }
+            }
+        }
+        if let Some(reason) = backend_busy_reason {
+            let mut meta = BTreeMap::new();
+            meta.insert(
+                "timeout_ms".to_string(),
+                total_timeout.as_millis().to_string(),
+            );
+            meta.insert("reason".to_string(), reason.to_string());
+            let _ = self.evidence.logger().log(
+                Some(source_id.clone()),
+                "close_fast_backend_busy",
+                meta,
+            );
+        }
+
+        let mut meta = BTreeMap::new();
+        meta.insert("rehash_skipped".to_string(), "true".to_string());
+        meta.insert(
+            "reason".to_string(),
+            "close_source_without_rehash".to_string(),
+        );
+        meta.insert(
+            "drain_timeout_ms".to_string(),
+            total_timeout.as_millis().to_string(),
+        );
+        let _ = self
+            .evidence
+            .logger()
+            .log(Some(source_id.clone()), "close_fast_skip_rehash", meta);
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let close_result = self
+            .evidence
+            .close_evidence_fast_with_timeout(source_id, remaining);
+        if close_result.is_err() && self.evidence.is_active(source_id) {
+            let mut err_meta = BTreeMap::new();
+            err_meta.insert(
+                "error".to_string(),
+                close_result
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+            );
+            if let Some(copy_dir) = &removed_source.working_copy_dir {
+                err_meta.insert("path".to_string(), copy_dir.display().to_string());
+            }
+            let _ =
+                self.evidence
+                    .logger()
+                    .log(Some(source_id.clone()), "close_fast_failed", err_meta);
+            if let Ok(mut pending) = self.pending_ephemeral_cleanup.lock() {
+                pending.insert(source_id.clone(), Some(removed_source));
+            }
+            return close_result;
+        }
+        self.cleanup_source_aux_state(source_id);
+        drop(removed_source);
+        close_result
+    }
+
     fn remove_pending_ephemeral_cleanup(&self, source_id: &SourceId) {
         if let Ok(mut pending) = self.pending_ephemeral_cleanup.lock() {
             pending.remove(source_id);
+        }
+    }
+
+    fn clear_text_stream_cache_for(&self, source_id: &SourceId) {
+        if let Ok(mut cache) = self.text_stream_cache.lock() {
+            cache.clear_source(source_id);
         }
     }
 
@@ -990,6 +1393,7 @@ impl CoreService {
         if let Ok(mut registry) = self.blobs.lock() {
             registry.retain(|_, registered| registered != source_id);
         }
+        self.clear_text_stream_cache_for(source_id);
     }
 
     /// Retry cleanup of ephemeral sources whose close timed out or failed,
@@ -1076,12 +1480,9 @@ impl CoreService {
         while Arc::strong_count(&removed_source) > 1 && Instant::now() < drain_deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
-        let searches_finished = search_wait_handles.iter().all(|done| {
-            done.0
-                .lock()
-                .map(|finished| *finished)
-                .unwrap_or(true)
-        });
+        let searches_finished = search_wait_handles
+            .iter()
+            .all(|done| done.0.lock().map(|finished| *finished).unwrap_or(true));
         if Arc::strong_count(&removed_source) > 1 || !searches_finished {
             // R4-02: keep busy ephemeral sources quarantined in the internal
             // pending cleanup queue, never re-exposed via `list_sources()`.
@@ -1089,11 +1490,14 @@ impl CoreService {
                 pending.insert(source_id.clone(), Some(removed_source));
             }
             let mut meta = BTreeMap::new();
-            meta.insert("timeout_ms".to_string(), drain_timeout.as_millis().to_string());
-            let _ = self
-                .evidence
-                .logger()
-                .log(Some(source_id.clone()), "ephemeral_close_busy", meta);
+            meta.insert(
+                "timeout_ms".to_string(),
+                drain_timeout.as_millis().to_string(),
+            );
+            let _ =
+                self.evidence
+                    .logger()
+                    .log(Some(source_id.clone()), "ephemeral_close_busy", meta);
             return Err(ServiceError::Busy(format!(
                 "ephemeral source '{source_id}' is busy: active operations did not finish before close timeout"
             )));
@@ -1119,10 +1523,10 @@ impl CoreService {
             if let Some(copy_dir) = &working_copy_dir {
                 meta.insert("path".to_string(), copy_dir.display().to_string());
             }
-            let _ = self
-                .evidence
-                .logger()
-                .log(Some(source_id.clone()), "ephemeral_close_failed", meta);
+            let _ =
+                self.evidence
+                    .logger()
+                    .log(Some(source_id.clone()), "ephemeral_close_failed", meta);
             return close_result;
         }
 
@@ -1228,10 +1632,10 @@ impl CoreService {
             if let Err(err) = self.close_ephemeral_source(sid) {
                 let mut meta = BTreeMap::new();
                 meta.insert("error".to_string(), err.to_string());
-                let _ = self
-                    .evidence
-                    .logger()
-                    .log(Some(sid.clone()), "ephemeral_close_failed", meta);
+                let _ =
+                    self.evidence
+                        .logger()
+                        .log(Some(sid.clone()), "ephemeral_close_failed", meta);
                 let mut warning = BTreeMap::new();
                 warning.insert("code".to_string(), "ephemeral_cleanup_deferred".to_string());
                 warning.insert("source_id".to_string(), sid.to_string());
@@ -1321,14 +1725,19 @@ impl CoreService {
                         "plugin sqlcipher kdf_iter must be between 1 and {MAX_PLUGIN_KDF_ITER}"
                     ));
                 }
-                self.open_ephemeral_sqlcipher_with_deadline(db_path, mode, sc_params, Some(deadline))
-                    .map_err(|e| e.to_string())?
+                self.open_ephemeral_sqlcipher_with_deadline(
+                    db_path,
+                    mode,
+                    sc_params,
+                    Some(deadline),
+                )
+                .map_err(|e| e.to_string())?
             } else {
                 // R2-02: Lightweight 16-byte SQLite header pre-check before copying/parsing
                 // so a plugin cannot force full JSON/plist/text parsing of a large non-SQLite file.
                 let mut magic = [0u8; 16];
-                let mut probe = File::open(db_path)
-                    .map_err(|e| format!("failed to open '{db_path}': {e}"))?;
+                let mut probe =
+                    File::open(db_path).map_err(|e| format!("failed to open '{db_path}': {e}"))?;
                 probe.read_exact(&mut magic).map_err(|_| {
                     format!("target '{db_path}' is too small to be a SQLite database")
                 })?;
@@ -1491,6 +1900,9 @@ impl CoreService {
             },
             detection: Some(entry.detection.clone()),
             parser_capabilities: Some(entry.parser_capabilities.clone()),
+            companions: entry.companions.clone(),
+            wal_size_bytes: entry.wal_size_bytes,
+            sibling_dbs: entry.sibling_dbs.clone(),
         })
     }
 
@@ -1536,6 +1948,36 @@ impl CoreService {
     fn read_blob_bytes(&self, blob_id: &BlobRefId) -> Result<Vec<u8>, ServiceError> {
         self.read_blob_bytes_bounded(blob_id, MAX_BLOB_SEARCH_BYTES)
     }
+
+    fn build_wal_hit_context(
+        &self,
+        source: &SourceEntry,
+    ) -> Result<Option<WalHitContext>, ServiceError> {
+        if source.format != "sqlite" || !source.wal_path.exists() {
+            return Ok(None);
+        }
+        let Some(page_size) = read_wal_page_size(&source.wal_path) else {
+            return Ok(None);
+        };
+        let page_to_table = {
+            let backend = read_lock(&source.backend, "backend")?;
+            match &*backend {
+                Backend::Sqlite(sqlite) => build_page_table_map(
+                    &source.open_path,
+                    sqlite,
+                    Some(source.closing_cancel.as_ref()),
+                )
+                .into_iter()
+                .map(|(page, (table, _columns))| (page, table))
+                .collect(),
+                _ => HashMap::new(),
+            }
+        };
+        Ok(Some(WalHitContext {
+            page_size,
+            page_to_table,
+        }))
+    }
 }
 
 fn read_blob_bytes_bounded(
@@ -1577,21 +2019,44 @@ fn read_blob_bytes_bounded(
 }
 
 impl CoreService {
+    /// Open an evidence source with an explicit toggle for auto-linking SQLite
+    /// companion files (`-wal`, `-shm`, `-journal`) to their sibling main database.
+    pub fn open_with_options(
+        &self,
+        path: &str,
+        mode: OpenMode,
+        auto_link_companions: bool,
+    ) -> Result<SourceInfo, ServiceError> {
+        self.open_with_deadline(path, mode, None, auto_link_companions)
+    }
+
     fn open_with_deadline(
         &self,
         path: &str,
         mode: OpenMode,
         deadline: Option<Instant>,
+        auto_link_companions: bool,
     ) -> Result<SourceInfo, ServiceError> {
         if path.trim().is_empty() {
             return Err(ServiceError::InvalidArgument(
                 "evidence path must not be empty".to_string(),
             ));
         }
-        let original_path = PathBuf::from(path);
-        let prepared =
-            self.evidence
-                .open_evidence_with_deadline(&original_path, mode.clone(), deadline)?;
+        let requested_path = PathBuf::from(path);
+        // Auto-link SQLite companion files (`-wal`, `-shm`, `-journal`) to their sibling
+        // main database file when present in the same directory so users opening any of
+        // the three files seamlessly inspect the merged MainWithWal view.
+        let (original_path, effective_mode) = if auto_link_companions {
+            resolve_sqlite_companion_target(&requested_path, mode)?
+        } else {
+            (requested_path, mode)
+        };
+        let prepared = self.evidence.open_evidence_with_deadline(
+            &original_path,
+            effective_mode.clone(),
+            deadline,
+        )?;
+        let mode = effective_mode;
         let source_id = prepared.source_id.clone();
 
         let detection = match detect_file(&prepared.open_path) {
@@ -1634,7 +2099,12 @@ impl CoreService {
                         supports_encryption: true,
                         supports_timestamp_hints: true,
                     };
-                    (Backend::Sqlite(sqlite), view_mode, "sqlite".to_string(), caps)
+                    (
+                        Backend::Sqlite(sqlite),
+                        view_mode,
+                        "sqlite".to_string(),
+                        caps,
+                    )
                 })
             }
             "bplist00" | "xml_plist" => parse_plist_file(&prepared.open_path).map(|tree| {
@@ -1675,6 +2145,34 @@ impl CoreService {
                     ParserCapabilities::default(),
                 )),
             },
+            "recycle_bin_i" => match parse_recycle_bin_i(&prepared.open_path) {
+                Ok((rows, mut schema, mut summary)) => {
+                    schema.source_id = source_id.clone();
+                    summary.source_id = source_id.clone();
+                    let caps = ParserCapabilities {
+                        supports_tables: true,
+                        supports_timestamp_hints: true,
+                        ..ParserCapabilities::default()
+                    };
+                    Ok((
+                        Backend::Text {
+                            label: summary.name.clone(),
+                            rows,
+                            schema: Some(schema),
+                            summary: Some(summary),
+                        },
+                        ViewMode::MainWithWal,
+                        detection.format_id.clone(),
+                        caps,
+                    ))
+                }
+                Err(_) => Ok((
+                    Backend::Raw,
+                    ViewMode::MainWithWal,
+                    "raw".to_string(),
+                    ParserCapabilities::default(),
+                )),
+            },
             "xml" | "text_log" => {
                 let is_db_ext = original_path
                     .extension()
@@ -1697,8 +2195,8 @@ impl CoreService {
                         },
                     ))
                 } else {
-                    match read_text_lines(&prepared.open_path) {
-                        Ok(rows) => {
+                    match build_text_line_index(&prepared.open_path, None, deadline) {
+                        Ok(index) => {
                             let label = if detection.format_id == "xml" {
                                 "XML 文本".to_string()
                             } else {
@@ -1710,7 +2208,7 @@ impl CoreService {
                                 ..ParserCapabilities::default()
                             };
                             Ok((
-                                Backend::Text { label, rows },
+                                Backend::TextStream { label, index },
                                 ViewMode::MainWithWal,
                                 detection.format_id.clone(),
                                 caps,
@@ -1750,32 +2248,34 @@ impl CoreService {
                     ParserCapabilities::default(),
                 )),
             },
-            "mmkv" if detection.encryption.is_none() => match parse_mmkv_file(&prepared.open_path) {
-                Ok(recs) => {
-                    let rows = mmkv_records_to_rows(&recs);
-                    let caps = ParserCapabilities {
-                        supports_tables: true,
-                        supports_kv: true,
-                        supports_page_access: true,
-                        supports_deleted_recovery: true,
-                        supports_encryption: true,
-                        supports_timestamp_hints: true,
-                        ..ParserCapabilities::default()
-                    };
-                    Ok((
-                        Backend::Mmkv { rows },
+            "mmkv" if detection.encryption.is_none() => {
+                match parse_mmkv_file(&prepared.open_path) {
+                    Ok(recs) => {
+                        let rows = mmkv_records_to_rows(&recs);
+                        let caps = ParserCapabilities {
+                            supports_tables: true,
+                            supports_kv: true,
+                            supports_page_access: true,
+                            supports_deleted_recovery: true,
+                            supports_encryption: true,
+                            supports_timestamp_hints: true,
+                            ..ParserCapabilities::default()
+                        };
+                        Ok((
+                            Backend::Mmkv { rows },
+                            ViewMode::MainWithWal,
+                            "mmkv".to_string(),
+                            caps,
+                        ))
+                    }
+                    Err(_) => Ok((
+                        Backend::Raw,
                         ViewMode::MainWithWal,
-                        "mmkv".to_string(),
-                        caps,
-                    ))
+                        "raw".to_string(),
+                        ParserCapabilities::default(),
+                    )),
                 }
-                Err(_) => Ok((
-                    Backend::Raw,
-                    ViewMode::MainWithWal,
-                    "raw".to_string(),
-                    ParserCapabilities::default(),
-                )),
-            },
+            }
             "sqlcipher_suspected" => Ok((
                 Backend::Raw,
                 ViewMode::MainWithWal,
@@ -1822,6 +2322,8 @@ impl CoreService {
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_else(|| original_path.display().to_string());
         let wal_path = companion_path(&prepared.open_path, "-wal");
+        let wal_size_bytes = detect_wal_size_bytes(&prepared.original_path, &prepared.open_path);
+        let sibling_dbs = collect_sibling_dbs(&prepared.original_path);
         let entry = Arc::new(SourceEntry {
             source_id: source_id.clone(),
             original_path: prepared.original_path.clone(),
@@ -1835,6 +2337,9 @@ impl CoreService {
             parser_capabilities,
             mode,
             working_copy_dir: prepared.working_copy_dir.clone(),
+            companions: prepared.copied_companions.clone(),
+            wal_size_bytes,
+            sibling_dbs,
             closing_cancel: Arc::new(AtomicBool::new(false)),
             sqlcipher_params: None,
             view_mode: RwLock::new(view_mode),
@@ -1896,6 +2401,8 @@ impl CoreService {
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_else(|| original_path.display().to_string());
         let wal_path = companion_path(&prepared.open_path, "-wal");
+        let wal_size_bytes = detect_wal_size_bytes(&prepared.original_path, &prepared.open_path);
+        let sibling_dbs = collect_sibling_dbs(&prepared.original_path);
         let entry = Arc::new(SourceEntry {
             source_id: source_id.clone(),
             original_path: prepared.original_path.clone(),
@@ -1916,6 +2423,9 @@ impl CoreService {
             },
             mode,
             working_copy_dir: prepared.working_copy_dir.clone(),
+            companions: prepared.copied_companions.clone(),
+            wal_size_bytes,
+            sibling_dbs,
             closing_cancel: Arc::new(AtomicBool::new(false)),
             sqlcipher_params: None,
             view_mode: RwLock::new(view_mode),
@@ -2004,6 +2514,8 @@ impl CoreService {
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_else(|| original_path.display().to_string());
         let wal_path = companion_path(&prepared.open_path, "-wal");
+        let wal_size_bytes = detect_wal_size_bytes(&prepared.original_path, &prepared.open_path);
+        let sibling_dbs = collect_sibling_dbs(&prepared.original_path);
         let entry = Arc::new(SourceEntry {
             source_id: source_id.clone(),
             original_path: prepared.original_path.clone(),
@@ -2025,6 +2537,9 @@ impl CoreService {
             },
             mode,
             working_copy_dir: prepared.working_copy_dir.clone(),
+            companions: prepared.copied_companions.clone(),
+            wal_size_bytes,
+            sibling_dbs,
             closing_cancel: Arc::new(AtomicBool::new(false)),
             sqlcipher_params: Some(params.clone()),
             view_mode: RwLock::new(view_mode),
@@ -2036,11 +2551,181 @@ impl CoreService {
         }
         self.build_info(&entry)
     }
+
+    /// Stream a text/log source line-by-line for literal or regex matches.
+    pub fn search_log(
+        &self,
+        source_id: &SourceId,
+        query: &str,
+        is_regex: bool,
+        ignore_case: bool,
+        strip_ansi: bool,
+        max_results: u32,
+    ) -> Result<LogSearchResult, ServiceError> {
+        self.search_log_with_cancel(
+            source_id,
+            query,
+            is_regex,
+            ignore_case,
+            strip_ansi,
+            max_results,
+            None,
+        )
+    }
+
+    /// Stream a text/log source line-by-line with an optional caller-provided
+    /// cancellation flag combined with the source close cancellation flag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_log_with_cancel(
+        &self,
+        source_id: &SourceId,
+        query: &str,
+        is_regex: bool,
+        ignore_case: bool,
+        strip_ansi: bool,
+        max_results: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<LogSearchResult, ServiceError> {
+        let source = self.get_source(source_id)?;
+        search_text_log_with_cancels(
+            &source.open_path,
+            query,
+            is_regex,
+            ignore_case,
+            strip_ansi,
+            max_results as usize,
+            Some(source.closing_cancel.as_ref()),
+            cancel,
+        )
+    }
+
+    /// Read a context window of lines starting at an exact byte offset.
+    pub fn read_log_window(
+        &self,
+        source_id: &SourceId,
+        byte_offset: u64,
+        line_no_hint: u64,
+        max_lines: u32,
+        strip_ansi: bool,
+    ) -> Result<Vec<LogSearchMatch>, ServiceError> {
+        let source = self.get_source(source_id)?;
+        read_text_window_with_cancel(
+            &source.open_path,
+            byte_offset,
+            line_no_hint,
+            max_lines as usize,
+            strip_ansi,
+            Some(source.closing_cancel.as_ref()),
+        )
+    }
+
+    /// Read `before_lines` + target line + `after_lines` context around an
+    /// exact byte offset using a bounded backward scan for preceding lines.
+    pub fn read_log_context(
+        &self,
+        source_id: &SourceId,
+        byte_offset: u64,
+        line_no_hint: u64,
+        before_lines: u32,
+        after_lines: u32,
+        strip_ansi: bool,
+    ) -> Result<Vec<LogSearchMatch>, ServiceError> {
+        let source = self.get_source(source_id)?;
+        read_text_window_context(
+            &source.open_path,
+            byte_offset,
+            line_no_hint,
+            before_lines,
+            after_lines,
+            strip_ansi,
+            Some(source.closing_cancel.as_ref()),
+        )
+    }
+
+    /// Extract printable string runs from raw bytes in ASCII, UTF-8, or UTF-16LE.
+    pub fn extract_strings(
+        &self,
+        target: &RawTarget,
+        encoding: &str,
+        min_len: u32,
+        max_results: u32,
+        start_offset: u64,
+        max_scan_bytes: u32,
+    ) -> Result<Vec<ExtractedString>, ServiceError> {
+        let normalized = match encoding.trim().to_ascii_lowercase().as_str() {
+            "ascii" => "ascii",
+            "utf-8" | "utf8" => "utf-8",
+            "utf-16le" | "utf16le" => "utf-16le",
+            "utf-16be" | "utf16be" => "utf-16be",
+            other => {
+                return Err(ServiceError::InvalidArgument(format!(
+                    "unsupported string encoding '{other}' (expected ascii, utf-8, utf-16le, or utf-16be)"
+                )));
+            }
+        };
+        let min_len = min_len.clamp(2, 256) as usize;
+        let max_results = max_results.clamp(1, 5000) as usize;
+        let scan_len = max_scan_bytes.clamp(1, MAX_EXTRACT_SCAN_BYTES) as usize;
+        let bytes = self.raw_read(target, start_offset, scan_len)?;
+        Ok(extract_printable_strings(
+            &bytes,
+            start_offset,
+            normalized,
+            min_len,
+            max_results,
+        ))
+    }
+
+    /// Execute a read-only SQL console query with an optional caller cancel
+    /// flag, combined with source-close cancellation and a bounded default
+    /// 30-second deadline so slow queries cannot lock the connection forever.
+    pub fn execute_sql_with_cancel(
+        &self,
+        source_id: &SourceId,
+        sql: &str,
+        limit: u32,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<SqlQueryResult, ServiceError> {
+        let deadline = Instant::now() + DEFAULT_SQL_CONSOLE_TIMEOUT;
+        self.execute_sql_internal(source_id, sql, limit, cancel, Some(deadline))
+    }
+
+    fn execute_sql_internal(
+        &self,
+        source_id: &SourceId,
+        sql: &str,
+        limit: u32,
+        cancel: Option<Arc<AtomicBool>>,
+        deadline: Option<Instant>,
+    ) -> Result<SqlQueryResult, ServiceError> {
+        let source = self.get_source(source_id)?;
+        let mut result = {
+            let backend = read_lock(&source.backend, "backend")?;
+            match &*backend {
+                Backend::Sqlite(sqlite) => sqlite.execute_readonly_sql_with_cancels_and_deadline(
+                    sql,
+                    limit,
+                    32,
+                    Some(source.closing_cancel.clone()),
+                    cancel,
+                    deadline,
+                )?,
+                _ => {
+                    return Err(ServiceError::Unsupported(
+                        "read-only SQL console is only supported for SQLite sources".to_string(),
+                    ))
+                }
+            }
+        };
+        scope_row_blob_refs(source_id, &mut result.rows);
+        self.register_blobs(source_id, &result.rows)?;
+        Ok(result)
+    }
 }
 
 impl Service for CoreService {
     fn open(&self, path: &str, mode: OpenMode) -> Result<SourceInfo, ServiceError> {
-        self.open_with_deadline(path, mode, None)
+        self.open_with_deadline(path, mode, None, true)
     }
 
     fn close(&self, source_id: &SourceId) -> Result<(), ServiceError> {
@@ -2081,16 +2766,34 @@ impl Service for CoreService {
                 kind: DatasetKind::PlistRoot,
                 row_count_estimate: Some(rows.len() as u64),
             }]),
-            Backend::Json { rows, .. } => Ok(vec![json_dataset_summary(source_id, rows.len() as u64)]),
-            Backend::Text { label, rows } => {
-                Ok(vec![text_dataset_summary(source_id, label, rows.len() as u64)])
+            Backend::Json { rows, .. } => {
+                Ok(vec![json_dataset_summary(source_id, rows.len() as u64)])
             }
+            Backend::Text {
+                label,
+                rows,
+                summary,
+                ..
+            } => {
+                let summary = match summary {
+                    Some(summary) => {
+                        let mut summary = summary.clone();
+                        summary.source_id = source_id.clone();
+                        summary
+                    }
+                    None => text_dataset_summary(source_id, label, rows.len() as u64),
+                };
+                Ok(vec![summary])
+            }
+            Backend::TextStream { label, index } => Ok(vec![text_dataset_summary(
+                source_id,
+                label,
+                index.total_lines,
+            )]),
             Backend::LevelDb { rows } => {
                 Ok(vec![leveldb_dataset_summary(source_id, rows.len() as u64)])
             }
-            Backend::Mmkv { rows } => {
-                Ok(vec![mmkv_dataset_summary(source_id, rows.len() as u64)])
-            }
+            Backend::Mmkv { rows } => Ok(vec![mmkv_dataset_summary(source_id, rows.len() as u64)]),
             Backend::Raw => Ok(vec![DatasetSummary {
                 id: DatasetId::new(RAW_DATASET_ID),
                 source_id: source_id.clone(),
@@ -2125,7 +2828,15 @@ impl Service for CoreService {
                 })
             }
             Backend::Json { .. } => Ok(json_dataset_schema(source_id)),
-            Backend::Text { .. } => Ok(text_dataset_schema(source_id)),
+            Backend::Text { schema, .. } => match schema {
+                Some(schema) => {
+                    let mut schema = schema.clone();
+                    schema.source_id = source_id.clone();
+                    Ok(schema)
+                }
+                None => Ok(text_dataset_schema(source_id)),
+            },
+            Backend::TextStream { .. } => Ok(text_dataset_schema(source_id)),
             Backend::LevelDb { .. } => Ok(leveldb_dataset_schema(source_id)),
             Backend::Mmkv { .. } => Ok(mmkv_dataset_schema(source_id)),
             Backend::Raw => {
@@ -2178,6 +2889,7 @@ impl Service for CoreService {
                 })
             }
             Backend::Text { .. }
+            | Backend::TextStream { .. }
             | Backend::LevelDb { .. }
             | Backend::Mmkv { .. }
             | Backend::Sqlite(_) => Err(ServiceError::Unsupported(
@@ -2230,11 +2942,8 @@ impl Service for CoreService {
         let schema = self.schema(&request.source_id, &request.dataset_id)?;
         let query_filter = match request.filter.as_deref() {
             Some(raw_filter) if !raw_filter.trim().is_empty() => {
-                let tz_offset_secs = request
-                    .tz_offset_secs
-                    .unwrap_or(DEFAULT_TZ_OFFSET_SECS);
-                let (expr, validation) =
-                    forensic_db_filter::validate_filter(raw_filter, &schema);
+                let tz_offset_secs = request.tz_offset_secs.unwrap_or(DEFAULT_TZ_OFFSET_SECS);
+                let (expr, validation) = forensic_db_filter::validate_filter(raw_filter, &schema);
                 let Some(expr) = expr else {
                     let details = validation
                         .diagnostics
@@ -2309,7 +3018,7 @@ impl Service for CoreService {
         let source = self.get_source(&query.source_id)?;
         let backend = read_lock(&source.backend, "backend")?;
         let limit = n as usize;
-        let page = match &*backend {
+        let mut page = match &*backend {
             Backend::Sqlite(sqlite) => match &query.filter {
                 Some(filter) => match &filter.pushdown {
                     Some(compiled_where) => sqlite.fetch_page(
@@ -2357,8 +3066,11 @@ impl Service for CoreService {
                     &query.sort,
                 )?,
             },
-            Backend::Text { rows, .. } => {
-                let text_schema = text_dataset_schema(&query.source_id);
+            Backend::Text { rows, schema, .. } => {
+                let text_schema = match schema {
+                    Some(schema) => schema.clone(),
+                    None => text_dataset_schema(&query.source_id),
+                };
                 match &query.filter {
                     Some(filter) => fetch_filtered_in_memory(
                         rows,
@@ -2377,6 +3089,21 @@ impl Service for CoreService {
                         &query.sort,
                     )?,
                 }
+            }
+            Backend::TextStream { index, .. } => {
+                let text_schema = text_dataset_schema(&query.source_id);
+                fetch_text_stream(
+                    &query.source_id,
+                    index,
+                    &text_schema,
+                    query.filter.as_ref(),
+                    cursor.as_deref(),
+                    limit,
+                    &query.sort,
+                    Some(&query.cancel),
+                    Some(&source.closing_cancel),
+                    &self.text_stream_cache,
+                )?
             }
             Backend::LevelDb { rows } => {
                 let schema = leveldb_dataset_schema(&query.source_id);
@@ -2430,16 +3157,13 @@ impl Service for CoreService {
                     Some(&query.cancel),
                     Some(&source.closing_cancel),
                 )?,
-                None => fetch_in_memory_rows(
-                    &[],
-                    &raw_fields(),
-                    cursor.as_deref(),
-                    limit,
-                    &query.sort,
-                )?,
+                None => {
+                    fetch_in_memory_rows(&[], &raw_fields(), cursor.as_deref(), limit, &query.sort)?
+                }
             },
         };
         drop(backend);
+        scope_row_blob_refs(&query.source_id, &mut page.rows);
         self.register_blobs(&query.source_id, &page.rows)?;
         Ok(page)
     }
@@ -2466,11 +3190,7 @@ impl Service for CoreService {
                         Some(query.cancel.clone()),
                     ),
                 },
-                None => sqlite.count_rows(
-                    &query.dataset_id,
-                    Some(query.cancel.clone()),
-                    None,
-                ),
+                None => sqlite.count_rows(&query.dataset_id, Some(query.cancel.clone()), None),
             },
             Backend::Plist { rows, .. }
             | Backend::Json { rows, .. }
@@ -2490,6 +3210,12 @@ impl Service for CoreService {
                 }
                 None => Ok(exact_count(rows.len())),
             },
+            Backend::TextStream { index, .. } => count_text_stream(
+                index,
+                query.filter.as_ref(),
+                Some(&query.cancel),
+                Some(&source.closing_cancel),
+            ),
             Backend::Raw => Ok(exact_count(0)),
         }
     }
@@ -2651,6 +3377,7 @@ impl Service for CoreService {
             RawTarget::SourceWal(id) => {
                 let source = self.get_source(id)?;
                 if source.wal_path.exists() {
+                    let wal_ctx = self.build_wal_hit_context(&source)?;
                     let mut file = File::open(&source.wal_path).map_err(|error| {
                         ServiceError::Io(format!(
                             "failed to open working copy WAL {}: {error}",
@@ -2667,14 +3394,18 @@ impl Service for CoreService {
                         })?
                         .len();
                     total_bytes.store(len, AtomicOrdering::Relaxed);
-                    search_reader_with_progress(
+                    let mut outcome = search_reader_with_progress(
                         &mut file,
                         len,
                         &mode,
                         &options,
                         Some(cancel.as_ref()),
                         Some(&counters),
-                    )
+                    )?;
+                    if let Some(ctx) = wal_ctx.as_ref() {
+                        fill_wal_hit_metadata(&source.wal_path, &mut outcome.hits, ctx);
+                    }
+                    Ok(outcome)
                 } else {
                     let mut empty = io::Cursor::new(Vec::<u8>::new());
                     search_reader_with_progress(
@@ -2842,62 +3573,158 @@ impl Service for CoreService {
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             row_count: 0,
         };
-        let mut cursor: Option<String> = None;
-        let mut done = max_rows == 0;
-        let mut fetched_total = 0usize;
-        let page_iter = std::iter::from_fn(|| {
-            if done {
-                return None;
-            }
-            let remaining = max_rows.saturating_sub(fetched_total);
-            if remaining == 0 {
-                done = true;
-                return None;
-            }
-            let page_limit = STREAMING_SCAN_PAGE_SIZE.min(remaining) as u32;
-            match self.fetch(query_id, cursor.clone(), page_limit) {
-                Ok(mut page) => {
-                    if page.rows.len() > remaining {
-                        page.rows.truncate(remaining);
-                    }
-                    fetched_total = fetched_total.saturating_add(page.rows.len());
-                    if fetched_total >= max_rows {
-                        done = true;
-                        if !has_explicit_limit && page.has_more {
-                            return Some(Err(ServiceError::InvalidArgument(format!(
-                                "export exceeds the maximum of {MAX_EXPORT_ROWS} rows"
-                            ))));
-                        }
-                    } else if !page.has_more {
-                        done = true;
-                    } else {
-                        match page.next_cursor {
-                            Some(next) => cursor = Some(next),
-                            None => done = true,
-                        }
-                    }
-                    Some(Ok(page.rows))
+        let text_stream_fast_index = {
+            let backend = read_lock(&source.backend, "backend")?;
+            match &*backend {
+                Backend::TextStream { index, .. }
+                    if query.sort.is_empty()
+                        || (query.sort.len() == 1
+                            && query.sort[0].field == "line_no"
+                            && matches!(query.sort[0].dir, SortDir::Asc)) =>
+                {
+                    Some(index.clone())
                 }
-                Err(err) => {
+                _ => None,
+            }
+        };
+        let result = if let Some(index) = text_stream_fast_index {
+            // N-15: single-pass streaming export for line-ordered TextStream
+            // queries, applying filters inline without O(pages × N) rescans.
+            let filter_ref = query.filter.as_ref();
+            let query_cancel = Some(query.cancel.as_ref());
+            let source_cancel = Some(source.closing_cancel.as_ref());
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<RowData>, ServiceError>>(2);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let scan_result: Result<(), ServiceError> = (|| {
+                        let mut batch: Vec<RowData> = Vec::with_capacity(STREAMING_SCAN_PAGE_SIZE);
+                        let mut matched_count = 0usize;
+                        scan_text_lines_streaming(&index, query_cancel, |_line_no, row| {
+                            if source_cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+                            {
+                                return Err(ServiceError::Cancelled(
+                                    "text stream export cancelled".to_string(),
+                                ));
+                            }
+                            if let Some(filter) = filter_ref {
+                                if !eval_row(
+                                    &filter.expr,
+                                    &row,
+                                    &filter.schema,
+                                    filter.tz_offset_secs,
+                                )
+                                .matched
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                            if matched_count >= max_rows {
+                                if has_explicit_limit {
+                                    return Ok(false);
+                                }
+                                return Err(ServiceError::InvalidArgument(format!(
+                                    "export exceeds the maximum of {MAX_EXPORT_ROWS} rows"
+                                )));
+                            }
+                            matched_count = matched_count.saturating_add(1);
+                            batch.push(row);
+                            if batch.len() >= STREAMING_SCAN_PAGE_SIZE {
+                                let chunk = std::mem::replace(
+                                    &mut batch,
+                                    Vec::with_capacity(STREAMING_SCAN_PAGE_SIZE),
+                                );
+                                if tx.send(Ok(chunk)).is_err() {
+                                    return Ok(false);
+                                }
+                            }
+                            if has_explicit_limit && matched_count >= max_rows {
+                                return Ok(false);
+                            }
+                            Ok(true)
+                        })?;
+                        if !batch.is_empty() {
+                            let _ = tx.send(Ok(batch));
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = scan_result {
+                        let _ = tx.send(Err(err));
+                    }
+                });
+                export_rows_streaming(
+                    Path::new(&output_path),
+                    format,
+                    &schema,
+                    rx,
+                    &options,
+                    &provenance,
+                    |blob_id| self.read_blob_bytes_bounded(blob_id, MAX_EXPORT_BLOB_BYTES),
+                )
+            })?
+        } else {
+            let mut cursor: Option<String> = None;
+            let mut done = max_rows == 0;
+            let mut fetched_total = 0usize;
+            let page_iter = std::iter::from_fn(|| {
+                if done {
+                    return None;
+                }
+                let remaining = max_rows.saturating_sub(fetched_total);
+                if remaining == 0 {
                     done = true;
-                    Some(Err(err))
+                    return None;
                 }
-            }
-        });
-        let result = export_rows_streaming(
-            Path::new(&output_path),
-            format,
-            &schema,
-            page_iter,
-            &options,
-            &provenance,
-            |blob_id| self.read_blob_bytes_bounded(blob_id, MAX_EXPORT_BLOB_BYTES),
-        )?;
+                let page_limit = STREAMING_SCAN_PAGE_SIZE.min(remaining) as u32;
+                match self.fetch(query_id, cursor.clone(), page_limit) {
+                    Ok(mut page) => {
+                        if page.rows.len() > remaining {
+                            page.rows.truncate(remaining);
+                        }
+                        fetched_total = fetched_total.saturating_add(page.rows.len());
+                        if fetched_total >= max_rows {
+                            done = true;
+                            if !has_explicit_limit && page.has_more {
+                                return Some(Err(ServiceError::InvalidArgument(format!(
+                                    "export exceeds the maximum of {MAX_EXPORT_ROWS} rows"
+                                ))));
+                            }
+                        } else if !page.has_more {
+                            done = true;
+                        } else {
+                            match page.next_cursor {
+                                Some(next) => cursor = Some(next),
+                                None => done = true,
+                            }
+                        }
+                        Some(Ok(page.rows))
+                    }
+                    Err(err) => {
+                        done = true;
+                        Some(Err(err))
+                    }
+                }
+            });
+            export_rows_streaming(
+                Path::new(&output_path),
+                format,
+                &schema,
+                page_iter,
+                &options,
+                &provenance,
+                |blob_id| self.read_blob_bytes_bounded(blob_id, MAX_EXPORT_BLOB_BYTES),
+            )?
+        };
         let mut meta = BTreeMap::new();
-        meta.insert("format".to_string(), export_format_label(&result.format).to_string());
+        meta.insert(
+            "format".to_string(),
+            export_format_label(&result.format).to_string(),
+        );
         meta.insert("path".to_string(), result.path.clone());
         meta.insert("row_count".to_string(), result.row_count.to_string());
-        meta.insert("bytes_written".to_string(), result.bytes_written.to_string());
+        meta.insert(
+            "bytes_written".to_string(),
+            result.bytes_written.to_string(),
+        );
         self.evidence
             .logger()
             .log(Some(query.source_id.clone()), "export", meta)?;
@@ -2926,11 +3753,7 @@ impl Service for CoreService {
             .map_err(ServiceError::Io)
     }
 
-    fn read_page(
-        &self,
-        source_id: &SourceId,
-        page_number: u32,
-    ) -> Result<PageData, ServiceError> {
+    fn read_page(&self, source_id: &SourceId, page_number: u32) -> Result<PageData, ServiceError> {
         let source = self.get_source(source_id)?;
         if source.format != "sqlite" {
             return Err(ServiceError::Unsupported(
@@ -2956,20 +3779,8 @@ impl Service for CoreService {
         sql: &str,
         limit: u32,
     ) -> Result<SqlQueryResult, ServiceError> {
-        let source = self.get_source(source_id)?;
-        let backend = read_lock(&source.backend, "backend")?;
-        match &*backend {
-            Backend::Sqlite(sqlite) => sqlite.execute_readonly_sql_with_cancel_and_deadline(
-                sql,
-                limit,
-                32,
-                Some(source.closing_cancel.clone()),
-                None,
-            ),
-            _ => Err(ServiceError::Unsupported(
-                "read-only SQL console is only supported for SQLite sources".to_string(),
-            )),
-        }
+        let deadline = Instant::now() + DEFAULT_SQL_CONSOLE_TIMEOUT;
+        self.execute_sql_internal(source_id, sql, limit, None, Some(deadline))
     }
 
     fn locate_offset(
@@ -2986,8 +3797,9 @@ impl Service for CoreService {
         let reader = SqlitePageReader::open(&source.open_path).map_err(ServiceError::Io)?;
         let page_size = reader.page_size();
         let page_num = (offset / u64::from(page_size)) + 1;
-        let page_no_u32 = u32::try_from(page_num)
-            .map_err(|_| ServiceError::InvalidArgument("offset exceeds u32 page range".to_string()))?;
+        let page_no_u32 = u32::try_from(page_num).map_err(|_| {
+            ServiceError::InvalidArgument("offset exceeds u32 page range".to_string())
+        })?;
         let page_data = reader.read_page(page_no_u32).map_err(ServiceError::Io)?;
         let table_map = {
             let backend = read_lock(&source.backend, "backend")?;
@@ -3055,10 +3867,33 @@ impl Service for CoreService {
         let bytes = match target {
             RawTarget::Blob(blob_id) => self.read_blob_bytes(blob_id)?,
             RawTarget::SourceMain(_) | RawTarget::SourceWal(_) => {
-                let sz = total_size.min(4 * 1024 * 1024) as usize;
+                let sz =
+                    usize::try_from(total_size.min(MAX_DECODE_INPUT_BYTES)).unwrap_or(usize::MAX);
                 self.raw_read(target, 0, sz)?
             }
         };
+        if bytes.len() >= 8 && &bytes[..8] == b"bplist00" {
+            match decode_bplist_bytes_to_nodes(&bytes) {
+                Ok(nodes) => return Ok(nodes),
+                Err(err) => {
+                    let message = err.to_string();
+                    let mut nodes = decode_blob_chain(&bytes, max_depth.clamp(1, 8) as usize);
+                    nodes.insert(
+                        0,
+                        DecodeNode {
+                            kind: "warning".to_string(),
+                            label: "bplist decode error".to_string(),
+                            offset: 0,
+                            len: bytes.len() as u64,
+                            preview: Some(message.clone()),
+                            value: Some(message),
+                            children: Vec::new(),
+                        },
+                    );
+                    return Ok(nodes);
+                }
+            }
+        }
         Ok(decode_blob_chain(&bytes, max_depth.clamp(1, 8) as usize))
     }
 }
@@ -3070,10 +3905,7 @@ impl Drop for CoreService {
 }
 
 fn decode_hex_str(input: &str) -> Result<Vec<u8>, String> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if !cleaned.len().is_multiple_of(2) {
         return Err("hex string must have even length".to_string());
     }
@@ -3172,6 +4004,351 @@ fn companion_path(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(file_name)
 }
 
+fn detect_wal_size_bytes(original_path: &Path, open_path: &Path) -> Option<u64> {
+    for candidate in [
+        companion_path(original_path, "-wal"),
+        companion_path(open_path, "-wal"),
+    ] {
+        if let Ok(metadata) = std::fs::metadata(&candidate) {
+            if metadata.is_file() && metadata.len() > 0 {
+                return Some(metadata.len());
+            }
+        }
+    }
+    None
+}
+
+fn sibling_parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn scoped_blob_id(source_id: &SourceId, id: &BlobRefId) -> BlobRefId {
+    let prefix = format!("{}::", source_id.as_str());
+    if id.as_str().starts_with(&prefix) {
+        id.clone()
+    } else {
+        BlobRefId::new(format!("{prefix}{}", id.as_str()))
+    }
+}
+
+fn scope_row_blob_refs(source_id: &SourceId, rows: &mut [RowData]) {
+    for row in rows {
+        for value in &mut row.values {
+            if let CellValue::BlobRef { id, .. } = value {
+                *id = scoped_blob_id(source_id, id);
+            }
+        }
+    }
+}
+
+fn collect_sibling_dbs(original_path: &Path) -> Vec<String> {
+    let parent = sibling_parent_dir(original_path);
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || paths_equal_platform(&path, original_path) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if KNOWN_SIBLING_DBS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+        {
+            found.push(path.display().to_string());
+        }
+    }
+    found.sort_by(|left, right| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    found
+}
+
+struct ExtractRun {
+    byte_offset: usize,
+    byte_len: usize,
+    char_count: usize,
+    text: String,
+    truncated: bool,
+}
+
+impl ExtractRun {
+    fn new(byte_offset: usize) -> Self {
+        Self {
+            byte_offset,
+            byte_len: 0,
+            char_count: 0,
+            text: String::new(),
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, ch: char, width: usize) {
+        self.byte_len = self.byte_len.saturating_add(width);
+        self.char_count = self.char_count.saturating_add(1);
+        if self.char_count <= MAX_EXTRACT_TEXT_CHARS {
+            self.text.push(ch);
+        } else {
+            self.truncated = true;
+        }
+    }
+}
+
+fn flush_extract_run(
+    out: &mut Vec<ExtractedString>,
+    encoding: &str,
+    base_offset: u64,
+    run: &mut Option<ExtractRun>,
+    min_len: usize,
+    max_results: usize,
+) {
+    let Some(state) = run.take() else {
+        return;
+    };
+    if state.char_count < min_len || out.len() >= max_results {
+        return;
+    }
+    out.push(ExtractedString {
+        offset: base_offset.saturating_add(state.byte_offset as u64),
+        len: state.byte_len,
+        encoding: encoding.to_string(),
+        text: state.text,
+        truncated: state.truncated,
+    });
+}
+
+fn decode_utf8_at(bytes: &[u8], index: usize) -> Option<(char, usize)> {
+    let first = *bytes.get(index)?;
+    let width = if first < 0x80 {
+        1
+    } else if first & 0xE0 == 0xC0 {
+        2
+    } else if first & 0xF0 == 0xE0 {
+        3
+    } else if first & 0xF8 == 0xF0 {
+        4
+    } else {
+        return None;
+    };
+    let end = index.checked_add(width)?;
+    let slice = bytes.get(index..end)?;
+    let decoded = std::str::from_utf8(slice).ok()?;
+    let ch = decoded.chars().next()?;
+    Some((ch, width))
+}
+
+/// Whether a UTF-16 code unit belongs to a printable range.
+///
+/// Surrogate units (`0xD800..=0xDFFF`) are flagged here so the caller can
+/// form a valid high+low surrogate pair and emit the decoded scalar value;
+/// unpaired surrogates are rejected by `char::from_u32`.
+fn is_printable_utf16_unit(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x0009
+            | 0x0020..=0x007E
+            | 0x00A0..=0x00FF
+            | 0x0400..=0x04FF
+            | 0x2000..=0x206F
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x4E00..=0x9FFF
+            | 0xD800..=0xDFFF
+            | 0xFF00..=0xFFEF
+    )
+}
+
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xD800..=0xDBFF).contains(&unit)
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xDC00..=0xDFFF).contains(&unit)
+}
+
+fn decode_surrogate_pair(high: u16, low: u16) -> Option<char> {
+    if !is_high_surrogate(high) || !is_low_surrogate(low) {
+        return None;
+    }
+    let code_point = 0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+    char::from_u32(code_point)
+}
+
+fn decode_utf16_unit(bytes: &[u8], index: usize, big_endian: bool) -> Option<u16> {
+    let pair = bytes.get(index..index.checked_add(2)?)?;
+    Some(if big_endian {
+        u16::from_be_bytes([pair[0], pair[1]])
+    } else {
+        u16::from_le_bytes([pair[0], pair[1]])
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_utf16_printable(
+    bytes: &[u8],
+    start_offset: u64,
+    encoding: &str,
+    big_endian: bool,
+    min_len: usize,
+    max_results: usize,
+    out: &mut Vec<ExtractedString>,
+) {
+    let mut run: Option<ExtractRun> = None;
+    let mut index = 0usize;
+    while index + 1 < bytes.len() {
+        if out.len() >= max_results {
+            break;
+        }
+        let Some(unit) = decode_utf16_unit(bytes, index, big_endian) else {
+            break;
+        };
+        if is_high_surrogate(unit) {
+            if let Some(low) = decode_utf16_unit(bytes, index + 2, big_endian) {
+                if let Some(ch) = decode_surrogate_pair(unit, low) {
+                    run.get_or_insert_with(|| ExtractRun::new(index))
+                        .push(ch, 4);
+                    index = index.saturating_add(4);
+                    continue;
+                }
+            }
+        }
+        if is_printable_utf16_unit(unit) {
+            match char::from_u32(u32::from(unit)) {
+                Some(ch) => {
+                    run.get_or_insert_with(|| ExtractRun::new(index))
+                        .push(ch, 2);
+                }
+                None => {
+                    flush_extract_run(out, encoding, start_offset, &mut run, min_len, max_results)
+                }
+            }
+        } else {
+            flush_extract_run(out, encoding, start_offset, &mut run, min_len, max_results);
+        }
+        index = index.saturating_add(2);
+    }
+    flush_extract_run(out, encoding, start_offset, &mut run, min_len, max_results);
+}
+
+fn extract_printable_strings(
+    bytes: &[u8],
+    start_offset: u64,
+    encoding: &str,
+    min_len: usize,
+    max_results: usize,
+) -> Vec<ExtractedString> {
+    let mut out = Vec::new();
+    let mut run: Option<ExtractRun> = None;
+    match encoding {
+        "ascii" => {
+            for (index, &byte) in bytes.iter().enumerate() {
+                if out.len() >= max_results {
+                    break;
+                }
+                let printable = (0x20..=0x7E).contains(&byte) || byte == b'\t';
+                if printable {
+                    let ch = byte as char;
+                    run.get_or_insert_with(|| ExtractRun::new(index))
+                        .push(ch, 1);
+                } else {
+                    flush_extract_run(
+                        &mut out,
+                        encoding,
+                        start_offset,
+                        &mut run,
+                        min_len,
+                        max_results,
+                    );
+                }
+            }
+            flush_extract_run(
+                &mut out,
+                encoding,
+                start_offset,
+                &mut run,
+                min_len,
+                max_results,
+            );
+        }
+        "utf-8" => {
+            let mut index = 0usize;
+            while index < bytes.len() {
+                if out.len() >= max_results {
+                    break;
+                }
+                if let Some((ch, width)) = decode_utf8_at(bytes, index) {
+                    let printable = !ch.is_control() || ch == '\t';
+                    if printable {
+                        run.get_or_insert_with(|| ExtractRun::new(index))
+                            .push(ch, width);
+                    } else {
+                        flush_extract_run(
+                            &mut out,
+                            encoding,
+                            start_offset,
+                            &mut run,
+                            min_len,
+                            max_results,
+                        );
+                    }
+                    index = index.saturating_add(width);
+                } else {
+                    flush_extract_run(
+                        &mut out,
+                        encoding,
+                        start_offset,
+                        &mut run,
+                        min_len,
+                        max_results,
+                    );
+                    index = index.saturating_add(1);
+                }
+            }
+            flush_extract_run(
+                &mut out,
+                encoding,
+                start_offset,
+                &mut run,
+                min_len,
+                max_results,
+            );
+        }
+        "utf-16le" => {
+            extract_utf16_printable(
+                bytes,
+                start_offset,
+                encoding,
+                false,
+                min_len,
+                max_results,
+                &mut out,
+            );
+        }
+        "utf-16be" => {
+            extract_utf16_printable(
+                bytes,
+                start_offset,
+                encoding,
+                true,
+                min_len,
+                max_results,
+                &mut out,
+            );
+        }
+        _ => {}
+    }
+    out
+}
+
 fn view_mode_label(mode: &ViewMode) -> &'static str {
     match mode {
         ViewMode::MainWithWal => "main-with-wal",
@@ -3227,6 +4404,585 @@ fn exact_count(count: usize) -> CountResult {
         estimate: count,
         is_exact: true,
     }
+}
+
+fn text_stream_cancelled(
+    query_cancel: Option<&AtomicBool>,
+    source_cancel: Option<&AtomicBool>,
+) -> bool {
+    query_cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+        || source_cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+}
+
+fn text_stream_sort_limit_error() -> ServiceError {
+    ServiceError::Unsupported(
+        "大文本文件（>64 MiB 或 >50 万行）不支持按内容全量排序，请按行号浏览或先使用日志检索/过滤"
+            .to_string(),
+    )
+}
+
+fn collect_text_stream_rows(
+    index: &TextLineIndex,
+    query_cancel: Option<&AtomicBool>,
+    source_cancel: Option<&AtomicBool>,
+) -> Result<Vec<RowData>, ServiceError> {
+    if index.file_size > MAX_TEXT_SORT_BYTES {
+        return Err(text_stream_sort_limit_error());
+    }
+    let mut rows = Vec::new();
+    let mut retained_text_bytes = 0usize;
+    scan_text_lines_streaming(index, query_cancel, |_line_no, row| {
+        if source_cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+            return Err(ServiceError::Cancelled(
+                "text stream query cancelled".to_string(),
+            ));
+        }
+        if rows.len() >= MAX_TEXT_SORT_ROWS {
+            return Err(text_stream_sort_limit_error());
+        }
+        let row_bytes = row
+            .values
+            .iter()
+            .map(|value| match value {
+                CellValue::Text(text) => text.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        retained_text_bytes = retained_text_bytes.saturating_add(row_bytes);
+        if retained_text_bytes > MAX_TEXT_SORT_BYTES as usize {
+            return Err(text_stream_sort_limit_error());
+        }
+        rows.push(row);
+        Ok(true)
+    })?;
+    Ok(rows)
+}
+
+fn text_stream_filter_key(filter: Option<&QueryFilter>) -> String {
+    match filter {
+        Some(filter) => format!("{}|{}", filter.raw, filter.tz_offset_secs),
+        None => String::new(),
+    }
+}
+
+fn text_stream_sort_key(sort: &[SortSpec]) -> String {
+    let mut key = String::new();
+    for spec in sort {
+        key.push_str(&spec.field);
+        key.push(':');
+        key.push_str(match spec.dir {
+            SortDir::Asc => "asc",
+            SortDir::Desc => "desc",
+        });
+        key.push(';');
+    }
+    key
+}
+
+fn materialize_text_stream_rows(
+    index: &TextLineIndex,
+    schema: &DatasetSchema,
+    filter: Option<&QueryFilter>,
+    sort: &[SortSpec],
+    query_cancel: Option<&AtomicBool>,
+    source_cancel: Option<&AtomicBool>,
+) -> Result<(Vec<RowData>, u64), ServiceError> {
+    let rows = collect_text_stream_rows(index, query_cancel, source_cancel)?;
+    let (mut ordered, type_mismatch_count) = match filter {
+        Some(filter) => filter_rows(
+            &rows,
+            &filter.schema,
+            &filter.expr,
+            filter.tz_offset_secs,
+            query_cancel,
+            source_cancel,
+        )?,
+        None => (rows, 0),
+    };
+    sort_rows(&mut ordered, &schema.fields, sort)?;
+    Ok((ordered, type_mismatch_count))
+}
+
+fn page_from_materialized(
+    rows: &[RowData],
+    cursor: Option<&str>,
+    limit: usize,
+    type_mismatch_count: u64,
+) -> Result<PageResult<RowData>, ServiceError> {
+    let offset = match cursor {
+        None => 0usize,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ServiceError::InvalidArgument("invalid pagination cursor".to_string()))?,
+    };
+    let total = rows.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let page_rows = rows[start..end].to_vec();
+    let has_more = end < total;
+    let next_cursor = has_more.then(|| end.to_string());
+    Ok(PageResult {
+        rows: page_rows,
+        next_cursor,
+        has_more,
+        total_estimate: Some(total as u64),
+        type_mismatch_count,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_text_stream_materialized(
+    source_id: &SourceId,
+    index: &TextLineIndex,
+    schema: &DatasetSchema,
+    filter: Option<&QueryFilter>,
+    cursor: Option<&str>,
+    limit: usize,
+    sort: &[SortSpec],
+    query_cancel: Option<&AtomicBool>,
+    source_cancel: Option<&AtomicBool>,
+    cache: &Mutex<TextStreamCache>,
+) -> Result<PageResult<RowData>, ServiceError> {
+    let key = TextStreamCacheKey {
+        source_id: source_id.clone(),
+        filter_key: text_stream_filter_key(filter),
+        sort_key: text_stream_sort_key(sort),
+    };
+    let cached = {
+        let guard = mutex_lock(cache, "text_stream_cache")?;
+        guard.get(&key)
+    };
+    if let Some((rows, type_mismatch_count)) = cached {
+        if text_stream_cancelled(query_cancel, source_cancel) {
+            return Err(ServiceError::Cancelled(
+                "text stream query cancelled".to_string(),
+            ));
+        }
+        return page_from_materialized(&rows, cursor, limit, type_mismatch_count);
+    }
+    let (rows, type_mismatch_count) =
+        materialize_text_stream_rows(index, schema, filter, sort, query_cancel, source_cancel)?;
+    let rows = Arc::new(rows);
+    {
+        let mut guard = mutex_lock(cache, "text_stream_cache")?;
+        guard.put(key, Arc::clone(&rows), type_mismatch_count);
+    }
+    if text_stream_cancelled(query_cancel, source_cancel) {
+        return Err(ServiceError::Cancelled(
+            "text stream query cancelled".to_string(),
+        ));
+    }
+    page_from_materialized(&rows, cursor, limit, type_mismatch_count)
+}
+
+/// Parse an over-budget filtered `TextStream` pagination cursor.
+///
+/// Accepts both:
+/// - the legacy plain integer `<match_offset>` (scan from line 0 and skip that
+///   many matching rows), and
+/// - the N-26 resume cursor `line:<next_0based_line>:<skip_matches>` (seek
+///   directly to the given 0-based line via index checkpoints and skip
+///   `skip_matches` matches from there).
+fn parse_text_stream_filter_cursor(cursor: Option<&str>) -> Result<(u64, usize), ServiceError> {
+    let invalid = || ServiceError::InvalidArgument("invalid pagination cursor".to_string());
+    let Some(raw) = cursor else {
+        return Ok((0, 0));
+    };
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("line:") {
+        let mut parts = rest.split(':');
+        let line_raw = parts.next().ok_or_else(invalid)?;
+        let skip_raw = parts.next().ok_or_else(invalid)?;
+        if parts.next().is_some() {
+            return Err(invalid());
+        }
+        let line = line_raw.parse::<u64>().map_err(|_| invalid())?;
+        let skip = skip_raw.parse::<usize>().map_err(|_| invalid())?;
+        return Ok((line, skip));
+    }
+    let offset = trimmed.parse::<usize>().map_err(|_| invalid())?;
+    Ok((0, offset))
+}
+
+/// N-27: Parse a reverse resume cursor for over-budget filtered `line_no:desc`.
+/// Accepts `rline:<exclusive_end_0based_line>:<skip_matches>` or legacy integer `<offset>`.
+fn parse_text_stream_desc_filter_cursor(
+    cursor: Option<&str>,
+) -> Result<(Option<u64>, usize), ServiceError> {
+    let invalid = || ServiceError::InvalidArgument("invalid pagination cursor".to_string());
+    let Some(raw) = cursor else {
+        return Ok((None, 0));
+    };
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("rline:") {
+        let mut parts = rest.split(':');
+        let end_raw = parts.next().ok_or_else(invalid)?;
+        let skip_raw = parts.next().ok_or_else(invalid)?;
+        if parts.next().is_some() {
+            return Err(invalid());
+        }
+        let end_line = end_raw.parse::<u64>().map_err(|_| invalid())?;
+        let skip = skip_raw.parse::<usize>().map_err(|_| invalid())?;
+        return Ok((Some(end_line), skip));
+    }
+    let offset = trimmed.parse::<usize>().map_err(|_| invalid())?;
+    Ok((None, offset))
+}
+
+/// Fetch one page of a `TextStream` backend.
+///
+/// - Unfiltered default ascending (`line_no:asc` or no sort) uses direct sparse
+///   checkpoint seek via `read_text_line_page` in O(stride + limit) time.
+/// - Unfiltered `line_no:desc` also pages directly when the line count is complete.
+/// - Sorted/filtered queries within the materialization budget scan/sort once
+///   and reuse the bounded cache for subsequent pages.
+/// - Over-budget filtered ascending/descending requests keep the bounded-memory
+///   streaming paths; over-budget content sorts return `Unsupported`.
+#[allow(clippy::too_many_arguments)]
+fn fetch_text_stream(
+    source_id: &SourceId,
+    index: &TextLineIndex,
+    schema: &DatasetSchema,
+    filter: Option<&QueryFilter>,
+    cursor: Option<&str>,
+    limit: usize,
+    sort: &[SortSpec],
+    query_cancel: Option<&AtomicBool>,
+    source_cancel: Option<&AtomicBool>,
+    cache: &Mutex<TextStreamCache>,
+) -> Result<PageResult<RowData>, ServiceError> {
+    if limit == 0 {
+        return Err(ServiceError::InvalidArgument(
+            "limit must be greater than zero".to_string(),
+        ));
+    }
+    if text_stream_cancelled(query_cancel, source_cancel) {
+        return Err(ServiceError::Cancelled(
+            "text stream query cancelled".to_string(),
+        ));
+    }
+    let parse_plain_offset = |cursor: Option<&str>| -> Result<usize, ServiceError> {
+        match cursor {
+            None => Ok(0),
+            Some(raw) => raw.parse::<usize>().map_err(|_| {
+                ServiceError::InvalidArgument("invalid pagination cursor".to_string())
+            }),
+        }
+    };
+    let line_no_asc = sort.is_empty()
+        || (sort.len() == 1 && sort[0].field == "line_no" && matches!(sort[0].dir, SortDir::Asc));
+    let line_no_desc =
+        sort.len() == 1 && sort[0].field == "line_no" && matches!(sort[0].dir, SortDir::Desc);
+    let within_sort_budget = index.count_complete
+        && index.file_size <= MAX_TEXT_SORT_BYTES
+        && index.total_lines <= MAX_TEXT_SORT_ROWS as u64;
+
+    match filter {
+        None => {
+            if line_no_asc {
+                let offset = parse_plain_offset(cursor)?;
+                let start = u64::try_from(offset).unwrap_or(u64::MAX);
+                let (rows, has_more) = read_text_line_page(index, start, limit, query_cancel)?;
+                if source_cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+                    return Err(ServiceError::Cancelled(
+                        "text stream query cancelled".to_string(),
+                    ));
+                }
+                let next_cursor = has_more.then(|| offset.saturating_add(rows.len()).to_string());
+                return Ok(PageResult {
+                    rows,
+                    next_cursor,
+                    has_more,
+                    total_estimate: index.count_complete.then_some(index.total_lines),
+                    type_mismatch_count: 0,
+                });
+            }
+            if line_no_desc && index.count_complete {
+                let offset = parse_plain_offset(cursor)?;
+                let total = index.total_lines;
+                let offset_u64 = u64::try_from(offset).unwrap_or(u64::MAX);
+                if offset_u64 >= total {
+                    return Ok(PageResult {
+                        rows: Vec::new(),
+                        next_cursor: None,
+                        has_more: false,
+                        total_estimate: Some(total),
+                        type_mismatch_count: 0,
+                    });
+                }
+                let remaining = total - offset_u64;
+                let take = (limit as u64).min(remaining);
+                let highest_idx = total - 1 - offset_u64;
+                let lowest_idx = highest_idx + 1 - take;
+                let (mut rows, _ignored_more) =
+                    read_text_line_page(index, lowest_idx, take as usize, query_cancel)?;
+                if source_cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+                    return Err(ServiceError::Cancelled(
+                        "text stream query cancelled".to_string(),
+                    ));
+                }
+                rows.reverse();
+                let consumed = rows.len();
+                let has_more = consumed > 0 && lowest_idx > 0;
+                let next_cursor = has_more.then(|| offset.saturating_add(consumed).to_string());
+                return Ok(PageResult {
+                    rows,
+                    next_cursor,
+                    has_more,
+                    total_estimate: Some(total),
+                    type_mismatch_count: 0,
+                });
+            }
+            fetch_text_stream_materialized(
+                source_id,
+                index,
+                schema,
+                None,
+                cursor,
+                limit,
+                sort,
+                query_cancel,
+                source_cancel,
+                cache,
+            )
+        }
+        Some(filter) => {
+            let line_ordered = line_no_asc || line_no_desc;
+            if line_ordered && within_sort_budget {
+                return fetch_text_stream_materialized(
+                    source_id,
+                    index,
+                    schema,
+                    Some(filter),
+                    cursor,
+                    limit,
+                    sort,
+                    query_cancel,
+                    source_cancel,
+                    cache,
+                );
+            }
+            if !line_ordered {
+                return fetch_text_stream_materialized(
+                    source_id,
+                    index,
+                    schema,
+                    Some(filter),
+                    cursor,
+                    limit,
+                    sort,
+                    query_cancel,
+                    source_cancel,
+                    cache,
+                );
+            }
+            if line_no_asc {
+                // N-26: resume at the recorded 0-based line via sparse index
+                // checkpoints in bounded batches so each page scans only its
+                // own forward section instead of O(pages x N) from byte 0.
+                let (resume_line, skip_matches) = parse_text_stream_filter_cursor(cursor)?;
+                let mut cursor_line = resume_line;
+                let mut skipped_matches = 0usize;
+                let mut collected = Vec::with_capacity(limit.min(1024).saturating_add(1));
+                let mut has_more = false;
+                let mut next_cursor: Option<String> = None;
+                let mut type_mismatch_count = 0u64;
+                'scan: loop {
+                    if text_stream_cancelled(query_cancel, source_cancel) {
+                        return Err(ServiceError::Cancelled(
+                            "text stream query cancelled".to_string(),
+                        ));
+                    }
+                    if index.count_complete && cursor_line >= index.total_lines {
+                        break;
+                    }
+                    let (batch, batch_has_more) = read_text_line_page(
+                        index,
+                        cursor_line,
+                        TEXT_STREAM_FILTER_RESUME_BATCH,
+                        query_cancel,
+                    )?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let batch_len = batch.len() as u64;
+                    for (idx, row) in batch.into_iter().enumerate() {
+                        if source_cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+                            return Err(ServiceError::Cancelled(
+                                "text stream query cancelled".to_string(),
+                            ));
+                        }
+                        let outcome =
+                            eval_row(&filter.expr, &row, &filter.schema, filter.tz_offset_secs);
+                        type_mismatch_count =
+                            type_mismatch_count.saturating_add(outcome.type_mismatches);
+                        if outcome.matched {
+                            if skipped_matches < skip_matches {
+                                skipped_matches = skipped_matches.saturating_add(1);
+                            } else if collected.len() < limit {
+                                collected.push(row);
+                            } else {
+                                has_more = true;
+                                let next_line = cursor_line.saturating_add(idx as u64);
+                                next_cursor = Some(format!("line:{next_line}:0"));
+                                break 'scan;
+                            }
+                        }
+                    }
+                    if !batch_has_more || batch_len == 0 {
+                        break;
+                    }
+                    cursor_line = cursor_line.saturating_add(batch_len);
+                }
+                Ok(PageResult {
+                    rows: collected,
+                    next_cursor,
+                    has_more,
+                    total_estimate: None,
+                    type_mismatch_count,
+                })
+            } else if index.count_complete {
+                // N-27: reverse checkpoint-based paging for over-budget filtered `line_no:desc`.
+                // Walks backwards in bounded batches using sparse line index checkpoints so
+                // subsequent pages resume from the previous stop line instead of rescanning from 0.
+                let (end_opt, skip_matches) = parse_text_stream_desc_filter_cursor(cursor)?;
+                let mut end_line = end_opt.unwrap_or(index.total_lines).min(index.total_lines);
+                let mut skipped_matches = 0usize;
+                let mut collected = Vec::with_capacity(limit.min(1024).saturating_add(1));
+                let mut has_more = false;
+                let mut next_cursor: Option<String> = None;
+                let mut type_mismatch_count = 0u64;
+                'rscan: while end_line > 0 {
+                    if text_stream_cancelled(query_cancel, source_cancel) {
+                        return Err(ServiceError::Cancelled(
+                            "text stream query cancelled".to_string(),
+                        ));
+                    }
+                    let batch_start =
+                        end_line.saturating_sub(TEXT_STREAM_FILTER_RESUME_BATCH as u64);
+                    let batch_len = (end_line - batch_start) as usize;
+                    let (batch, _) =
+                        read_text_line_page(index, batch_start, batch_len, query_cancel)?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for (idx, row) in batch.into_iter().enumerate().rev() {
+                        if source_cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+                            return Err(ServiceError::Cancelled(
+                                "text stream query cancelled".to_string(),
+                            ));
+                        }
+                        let outcome =
+                            eval_row(&filter.expr, &row, &filter.schema, filter.tz_offset_secs);
+                        type_mismatch_count =
+                            type_mismatch_count.saturating_add(outcome.type_mismatches);
+                        if outcome.matched {
+                            if skipped_matches < skip_matches {
+                                skipped_matches = skipped_matches.saturating_add(1);
+                            } else if collected.len() < limit {
+                                collected.push(row);
+                            } else {
+                                has_more = true;
+                                let next_end_exclusive = batch_start.saturating_add(idx as u64 + 1);
+                                next_cursor = Some(format!("rline:{next_end_exclusive}:0"));
+                                break 'rscan;
+                            }
+                        }
+                    }
+                    end_line = batch_start;
+                }
+                Ok(PageResult {
+                    rows: collected,
+                    next_cursor,
+                    has_more,
+                    total_estimate: None,
+                    type_mismatch_count,
+                })
+            } else {
+                let offset = parse_plain_offset(cursor)?;
+                let keep = offset.saturating_add(limit).saturating_add(1);
+                let mut total_matches = 0usize;
+                let mut tail: VecDeque<RowData> = VecDeque::new();
+                let mut type_mismatch_count = 0u64;
+                scan_text_lines_streaming(index, query_cancel, |_line_no, row| {
+                    if source_cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+                        return Err(ServiceError::Cancelled(
+                            "text stream query cancelled".to_string(),
+                        ));
+                    }
+                    let outcome =
+                        eval_row(&filter.expr, &row, &filter.schema, filter.tz_offset_secs);
+                    type_mismatch_count =
+                        type_mismatch_count.saturating_add(outcome.type_mismatches);
+                    if outcome.matched {
+                        total_matches = total_matches.saturating_add(1);
+                        tail.push_back(row);
+                        while tail.len() > keep {
+                            tail.pop_front();
+                        }
+                    }
+                    Ok(true)
+                })?;
+                let mut desc_rows: Vec<RowData> = tail.into_iter().rev().collect();
+                let start = offset.min(desc_rows.len());
+                let end = offset.saturating_add(limit).min(desc_rows.len());
+                let page_rows: Vec<RowData> = desc_rows.drain(start..end).collect();
+                let has_more = total_matches > offset.saturating_add(page_rows.len());
+                let next_cursor =
+                    has_more.then(|| offset.saturating_add(page_rows.len()).to_string());
+                Ok(PageResult {
+                    rows: page_rows,
+                    next_cursor,
+                    has_more,
+                    total_estimate: Some(total_matches as u64),
+                    type_mismatch_count,
+                })
+            }
+        }
+    }
+}
+
+fn count_text_stream(
+    index: &TextLineIndex,
+    filter: Option<&QueryFilter>,
+    query_cancel: Option<&AtomicBool>,
+    source_cancel: Option<&AtomicBool>,
+) -> Result<CountResult, ServiceError> {
+    if text_stream_cancelled(query_cancel, source_cancel) {
+        return Err(ServiceError::Cancelled(
+            "text stream count cancelled".to_string(),
+        ));
+    }
+    if filter.is_none() && index.count_complete {
+        let count = index.total_lines;
+        return Ok(CountResult {
+            exact: Some(count),
+            estimate: count,
+            is_exact: true,
+        });
+    }
+    let mut matched = 0u64;
+    scan_text_lines_streaming(index, query_cancel, |_line_no, row| {
+        if source_cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+            return Err(ServiceError::Cancelled(
+                "text stream count cancelled".to_string(),
+            ));
+        }
+        match filter {
+            Some(filter) => {
+                if eval_row(&filter.expr, &row, &filter.schema, filter.tz_offset_secs).matched {
+                    matched = matched.saturating_add(1);
+                }
+            }
+            None => matched = matched.saturating_add(1),
+        }
+        Ok(true)
+    })?;
+    Ok(CountResult {
+        exact: Some(matched),
+        estimate: matched,
+        is_exact: true,
+    })
 }
 
 fn fetch_in_memory_rows(
@@ -3411,7 +5167,9 @@ fn filter_rows(
             && (query_cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
                 || source_cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)))
         {
-            return Err(ServiceError::Cancelled("in-memory filter cancelled".to_string()));
+            return Err(ServiceError::Cancelled(
+                "in-memory filter cancelled".to_string(),
+            ));
         }
         let outcome = eval_row(expr, row, schema, tz_offset_secs);
         type_mismatch_count = type_mismatch_count.saturating_add(outcome.type_mismatches);
@@ -3606,7 +5364,11 @@ mod tests {
             .join("..")
             .join("..")
             .join("plugins");
-        if !plugins_dir.join("wechat-ios").join("manifest.json").is_file() {
+        if !plugins_dir
+            .join("wechat-ios")
+            .join("manifest.json")
+            .is_file()
+        {
             return;
         }
 
@@ -3646,18 +5408,26 @@ mod tests {
         let create_sql = format!(
             "CREATE TABLE \"Chat_{alice_md5}\" (CreateTime INTEGER, Des INTEGER, Message TEXT, Type INTEGER)"
         );
-        msg_conn.execute(&create_sql, []).expect("create chat table");
+        msg_conn
+            .execute(&create_sql, [])
+            .expect("create chat table");
         let insert_sql = format!(
             "INSERT INTO \"Chat_{alice_md5}\" (CreateTime, Des, Message, Type) VALUES (?1, ?2, ?3, ?4)"
         );
         msg_conn
-            .execute(&insert_sql, rusqlite::params![1700000100_i64, 0, "base_msg", 1])
+            .execute(
+                &insert_sql,
+                rusqlite::params![1700000100_i64, 0, "base_msg", 1],
+            )
             .expect("insert base msg");
         msg_conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .expect("checkpoint base");
         msg_conn
-            .execute(&insert_sql, rusqlite::params![1700000200_i64, 1, "wal_only_secret_msg", 1])
+            .execute(
+                &insert_sql,
+                rusqlite::params![1700000200_i64, 1, "wal_only_secret_msg", 1],
+            )
             .expect("insert wal-only msg");
 
         assert!(
@@ -3709,11 +5479,8 @@ mod tests {
         let db_path = work.path().join("btree.sqlite");
         {
             let conn = rusqlite::Connection::open(&db_path).expect("open db");
-            conn.execute(
-                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
-                [],
-            )
-            .expect("create notes");
+            conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)", [])
+                .expect("create notes");
             // Insert enough rows with ~200B payload to force multi-page interior+leaf B-Tree.
             let mut stmt = conn
                 .prepare("INSERT INTO notes (id, body) VALUES (?1, ?2)")
@@ -3737,7 +5504,11 @@ mod tests {
             .expect("locate row 85");
         assert_eq!(located.rowid, Some(85));
         assert_eq!(located.table.as_deref(), Some("notes"));
-        assert!(located.page >= 2, "expected leaf page >= 2, got {}", located.page);
+        assert!(
+            located.page >= 2,
+            "expected leaf page >= 2, got {}",
+            located.page
+        );
 
         // Verify the located offset actually points to the cell containing ROW_MARKER_0085.
         let slice = service
@@ -3848,7 +5619,10 @@ mod tests {
             limit: None,
         };
         let err2 = service.export(&qid, forensic_db_service::ExportFormat::JsonLines, opts_wal);
-        assert!(err2.is_err(), "exporting onto -wal companion must be rejected");
+        assert!(
+            err2.is_err(),
+            "exporting onto -wal companion must be rejected"
+        );
 
         // R-07: Hardlink pointing to original DB must also be rejected.
         let hardlink_path = work.path().join("guard_hardlink.sqlite");
@@ -3862,7 +5636,10 @@ mod tests {
                 limit: None,
             };
             let err3 = service.export(&qid, forensic_db_service::ExportFormat::Csv, opts_hl);
-            assert!(err3.is_err(), "exporting onto hardlink of original DB must be rejected");
+            assert!(
+                err3.is_err(),
+                "exporting onto hardlink of original DB must be rejected"
+            );
         }
 
         assert_eq!(
@@ -4031,7 +5808,9 @@ mod tests {
             )
             .expect("start_byte_search");
 
-        let report = service.close_with_report(&info.id).expect("close_with_report");
+        let report = service
+            .close_with_report(&info.id)
+            .expect("close_with_report");
         assert!(report.ok);
         assert!(
             query_cancel_flag.load(AtomicOrdering::Relaxed),
@@ -4189,8 +5968,10 @@ mod tests {
         let db_path = work.path().join("plugin_slow.db");
         {
             let conn = rusqlite::Connection::open(&db_path).expect("create db");
-            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
-                .expect("seed");
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+            )
+            .expect("seed");
         }
 
         // Create a real plugin manifest + Python script that invokes `host.sqlite.query`
@@ -4325,13 +6106,14 @@ import time; time.sleep(10)
         let db_path = work.path().join("concurrent_sql.db");
         {
             let conn = rusqlite::Connection::open(&db_path).expect("create db");
-            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
-                .expect("seed");
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+            )
+            .expect("seed");
         }
 
-        let service = Arc::new(
-            CoreService::new(Some(sidecar.path().to_path_buf())).expect("service"),
-        );
+        let service =
+            Arc::new(CoreService::new(Some(sidecar.path().to_path_buf())).expect("service"));
         let info = service
             .open(
                 &db_path.to_string_lossy(),
@@ -4376,7 +6158,10 @@ import time; time.sleep(10)
 
         let sql_res = handle.join().expect("join bg thread");
         assert!(
-            matches!(sql_res, Err(ServiceError::Cancelled(_)) | Err(ServiceError::NotFound(_))),
+            matches!(
+                sql_res,
+                Err(ServiceError::Cancelled(_)) | Err(ServiceError::NotFound(_))
+            ),
             "expected concurrent execute_sql to be cancelled on close, got: {sql_res:?}"
         );
     }
@@ -4472,8 +6257,14 @@ import time; time.sleep(10)
             .into_iter()
             .map(|info| info.id)
             .collect();
-        assert!(listed.contains(&sqlite_info.id), "busy sqlite source must remain listed");
-        assert!(listed.contains(&json_info.id), "busy json source must remain listed");
+        assert!(
+            listed.contains(&sqlite_info.id),
+            "busy sqlite source must remain listed"
+        );
+        assert!(
+            listed.contains(&json_info.id),
+            "busy json source must remain listed"
+        );
         assert!(
             !sqlite_held.closing_cancel.load(AtomicOrdering::Relaxed),
             "sqlite closing_cancel must be rolled back"
@@ -4536,8 +6327,10 @@ import time; time.sleep(10)
         let db_path = work.path().join("r3_01_remove_fail.db");
         {
             let conn = rusqlite::Connection::open(&db_path).expect("create db");
-            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
-                .expect("seed");
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+            )
+            .expect("seed");
         }
         let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
         let info = service
@@ -4625,8 +6418,10 @@ import time; time.sleep(10)
         let db_path = work.path().join("r3_02_ephemeral.db");
         {
             let conn = rusqlite::Connection::open(&db_path).expect("create db");
-            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
-                .expect("seed");
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+            )
+            .expect("seed");
         }
         let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
         let info = service
@@ -4655,7 +6450,11 @@ import time; time.sleep(10)
                 .pending_ephemeral_cleanup
                 .lock()
                 .expect("pending cleanup lock");
-            assert_eq!(pending.len(), 1, "busy ephemeral source must be queued once");
+            assert_eq!(
+                pending.len(),
+                1,
+                "busy ephemeral source must be queued once"
+            );
             assert!(
                 pending.get(&info.id).is_some_and(|entry| entry.is_some()),
                 "busy ephemeral source must be quarantined with its entry"
@@ -5059,7 +6858,10 @@ import time; time.sleep(10)
                 source.working_copy_dir.clone().expect("copy dir")
             };
             let wal_copy = copy_dir.join("r5_02_wal.db-wal");
-            assert!(wal_copy.is_file(), "working copy must include -wal companion");
+            assert!(
+                wal_copy.is_file(),
+                "working copy must include -wal companion"
+            );
 
             // Confirm both base and WAL rows are visible before close attempt.
             let before = service
@@ -5123,8 +6925,574 @@ import time; time.sleep(10)
 
             // Deferred cleanup must remove the remaining directory cleanly.
             let remaining = service.retry_pending_ephemeral_cleanups();
-            assert_eq!(remaining, 0, "deferred cleanup must remove partial copy dir");
-            assert!(!copy_dir.exists(), "partial working copy dir must be deleted");
+            assert_eq!(
+                remaining, 0,
+                "deferred cleanup must remove partial copy dir"
+            );
+            assert!(
+                !copy_dir.exists(),
+                "partial working copy dir must be deleted"
+            );
         }
+    }
+
+    #[test]
+    fn u01_open_with_options_can_open_wal_directly_without_auto_linking() {
+        let work = tempfile::tempdir().expect("workdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("u01_direct.db");
+        let wal_path = work.path().join("u01_direct.db-wal");
+        let conn = rusqlite::Connection::open(&db_path).expect("create db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO items (id, body) VALUES (1, 'WAL_DIRECT_MARKER');",
+        )
+        .expect("seed wal db");
+        assert!(wal_path.is_file(), "WAL companion must exist");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let direct = service
+            .open_with_options(
+                &wal_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+                false,
+            )
+            .expect("open WAL directly");
+        assert_eq!(
+            PathBuf::from(&direct.path),
+            wal_path,
+            "auto_link_companions=false must keep the requested -wal path"
+        );
+        assert!(
+            direct.name.ends_with("-wal"),
+            "source name should reflect the -wal file, got {}",
+            direct.name
+        );
+        service
+            .close_with_report(&direct.id)
+            .expect("close direct WAL source");
+
+        let linked = service
+            .open_with_options(
+                &wal_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+                true,
+            )
+            .expect("open with auto-link");
+        assert_eq!(
+            PathBuf::from(&linked.path),
+            db_path,
+            "auto_link_companions=true must redirect -wal to the sibling main database"
+        );
+        assert_eq!(linked.format, "sqlite");
+        service
+            .close_with_report(&linked.id)
+            .expect("close linked source");
+        drop(conn);
+    }
+
+    #[test]
+    fn g04_wal_byte_search_hits_include_frame_page_and_table() {
+        let work = tempfile::tempdir().expect("workdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("g04_wal_hits.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("create db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE assets (id INTEGER PRIMARY KEY, filename TEXT);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO assets (id, filename) VALUES (1, 'WAL_HIT_MARKER_XYZ');",
+        )
+        .expect("seed wal db");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open source");
+        let search_id = service
+            .start_byte_search(
+                &RawTarget::SourceWal(info.id.clone()),
+                ByteSearchMode::Text {
+                    pattern: "WAL_HIT_MARKER_XYZ".to_string(),
+                    encodings: vec!["utf-8".to_string()],
+                    ascii_case_insensitive: false,
+                },
+            )
+            .expect("start WAL byte search");
+        let mut status = None;
+        for _ in 0..200 {
+            let current = service.search_status(&search_id).expect("status");
+            if current.state != "running" {
+                status = Some(current);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = status.expect("search should finish");
+        assert_eq!(status.state, "completed");
+        assert!(
+            status.hit_count >= 1,
+            "expected WAL marker hit, got {status:?}"
+        );
+        let hits = service.search_hits(&search_id, 0, 10).expect("hits");
+        assert!(
+            hits.rows.iter().any(|hit| {
+                hit.wal_frame.is_some()
+                    && hit.page_number.is_some()
+                    && hit.table_name.as_deref() == Some("assets")
+            }),
+            "expected WAL hit metadata (wal_frame/page_number/table_name), got {:?}",
+            hits.rows
+        );
+        service.close_with_report(&info.id).expect("close source");
+        drop(conn);
+    }
+
+    #[test]
+    fn g01_core_recover_deleted_report_filtered_returns_records() {
+        let work = tempfile::tempdir().expect("workdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("g01_core_rec.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("create db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE assets (id INTEGER PRIMARY KEY, filename TEXT);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO assets (id, filename) VALUES (1, 'CORE_OLD_NAME');
+             UPDATE assets SET filename = 'CORE_LIVE_NAME' WHERE id = 1;",
+        )
+        .expect("seed wal db");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open source");
+        let report = service
+            .recover_deleted_report_filtered(&info.id, 64, 1, Some("core_old_name"))
+            .expect("filtered recover");
+        let record = report
+            .records
+            .iter()
+            .find(|record| {
+                record
+                    .fields
+                    .iter()
+                    .any(|field| field.name == "filename" && field.value == "CORE_OLD_NAME")
+            })
+            .unwrap_or_else(|| panic!("expected recovered record, got {:?}", report.records));
+        assert_eq!(record.table_name.as_deref(), Some("assets"));
+        assert_eq!(record.rowid, 1);
+        assert!(
+            report.fragments.iter().all(|fragment| fragment
+                .text_preview
+                .to_lowercase()
+                .contains("core_old_name")
+                || fragment
+                    .table_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("assets"))),
+            "filtered fragments must match query or table name: {:?}",
+            report.fragments
+        );
+        service.close_with_report(&info.id).expect("close source");
+        drop(conn);
+    }
+
+    #[test]
+    fn a21_zero_copy_immutable_companion_autolink_is_rejected_not_downgraded() {
+        use rusqlite::Connection;
+
+        let work = tempfile::tempdir().expect("workdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("a21_evidence.db");
+        let wal_path = work.path().join("a21_evidence.db-wal");
+        let conn = Connection::open(&db_path).expect("create db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO items (id, body) VALUES (1, 'A21_WAL_ROW');",
+        )
+        .expect("seed wal db");
+        assert!(wal_path.is_file(), "WAL companion must exist");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let err = service
+            .open_with_options(
+                &wal_path.to_string_lossy(),
+                OpenMode::ZeroCopyImmutable,
+                true,
+            )
+            .expect_err("ZeroCopyImmutable + auto-link must fail instead of downgrading");
+        assert!(
+            matches!(err, ServiceError::Unsupported(_)),
+            "expected explicit Unsupported error, got: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("WorkingCopy") && message.contains("auto_link_companions"),
+            "error must instruct caller to switch to WorkingCopy or disable auto-link: {message}"
+        );
+        assert!(
+            service.list_sources().expect("list sources").is_empty(),
+            "rejected companion open must not leave a downgraded WorkingCopy source registered"
+        );
+        drop(conn);
+    }
+
+    #[test]
+    fn a20_zero_copy_recovery_preserves_wal_shm_and_original_directory() {
+        use rusqlite::Connection;
+        use sha2::{Digest, Sha256};
+        use std::time::SystemTime;
+
+        fn sha256_file(path: &Path) -> String {
+            let mut file = File::open(path).expect("open for hash");
+            let mut hasher = Sha256::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                let read = file.read(&mut buffer).expect("read for hash");
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+            hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        }
+
+        fn stamp(path: &Path) -> (String, SystemTime) {
+            let mtime = std::fs::metadata(path)
+                .expect("stat evidence file")
+                .modified()
+                .expect("mtime");
+            (sha256_file(path), mtime)
+        }
+
+        fn dir_entries(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .expect("read dir")
+                .map(|entry| {
+                    entry
+                        .expect("dir entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        }
+
+        let work = tempfile::tempdir().expect("workdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_path = work.path().join("evidence.db");
+        let wal_path = work.path().join("evidence.db-wal");
+        let shm_path = work.path().join("evidence.db-shm");
+        let conn = Connection::open(&db_path).expect("create evidence db");
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             PRAGMA secure_delete = OFF;
+             CREATE TABLE assets (id INTEGER PRIMARY KEY, filename TEXT);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO assets (id, filename) VALUES (1, 'A20_OLD_WAL_NAME');
+             UPDATE assets SET filename = 'A20_LIVE_WAL_NAME' WHERE id = 1;",
+        )
+        .expect("seed WAL evidence");
+        assert!(db_path.is_file(), "evidence.db must exist");
+        assert!(wal_path.is_file(), "evidence.db-wal must exist");
+        assert!(shm_path.is_file(), "evidence.db-shm must exist");
+
+        let db_before = stamp(&db_path);
+        let wal_before = stamp(&wal_path);
+        let shm_before = stamp(&shm_path);
+        let entries_before = dir_entries(work.path());
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(&db_path.to_string_lossy(), OpenMode::ZeroCopyImmutable)
+            .expect("open zero-copy immutable");
+        let report = service
+            .recover_deleted_report_filtered(&info.id, 64, 10, Some("a20_old_wal_name"))
+            .expect("recover deleted report filtered");
+        assert!(report.pages_scanned >= 1);
+        service
+            .close_with_report(&info.id)
+            .expect("close zero-copy source");
+
+        assert_eq!(stamp(&db_path), db_before, "evidence.db must be unchanged");
+        assert_eq!(
+            stamp(&wal_path),
+            wal_before,
+            "evidence.db-wal must be unchanged"
+        );
+        assert_eq!(
+            stamp(&shm_path),
+            shm_before,
+            "evidence.db-shm must be unchanged"
+        );
+        assert_eq!(
+            dir_entries(work.path()),
+            entries_before,
+            "zero-copy recovery must not create extra files (e.g. -shm/-wal) or remove entries"
+        );
+        drop(conn);
+    }
+
+    #[test]
+    fn extract_strings_handles_ascii_utf8_and_utf16le() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let path = work.path().join("mixed_strings.bin");
+        let utf8_text = "中文提取测试";
+        let utf16_text = "ping 192.168.68.57";
+
+        let mut data = Vec::new();
+        data.extend_from_slice(b"\x00\x01HELLO_ASCII\x00\xff\x00");
+        data.extend_from_slice(utf8_text.as_bytes());
+        data.extend_from_slice(&[0u8, 0]);
+        if !data.len().is_multiple_of(2) {
+            data.push(0);
+        }
+        let utf16_offset = data.len() as u64;
+        let utf16_bytes: Vec<u8> = utf16_text
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        data.extend_from_slice(&utf16_bytes);
+        data.extend_from_slice(&[0u8, 0, 0xff, 0xff]);
+        std::fs::write(&path, &data).expect("write synthetic strings");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open source");
+        let target = RawTarget::SourceMain(info.id.clone());
+        let scan_len = (data.len() as u32).max(1);
+
+        let ascii = service
+            .extract_strings(&target, "ascii", 4, 100, 0, scan_len)
+            .expect("extract ascii");
+        let ascii_hit = ascii
+            .iter()
+            .find(|item| item.text == "HELLO_ASCII")
+            .expect("ascii hit");
+        assert_eq!(ascii_hit.encoding, "ascii");
+        assert_eq!(ascii_hit.offset, 2);
+        assert_eq!(ascii_hit.len, "HELLO_ASCII".len());
+        let start = ascii_hit.offset as usize;
+        assert_eq!(
+            &data[start..start + ascii_hit.len],
+            b"HELLO_ASCII",
+            "ascii offset/len must slice exact raw bytes"
+        );
+
+        let utf8 = service
+            .extract_strings(&target, "utf-8", 4, 100, 0, scan_len)
+            .expect("extract utf-8");
+        let utf8_hit = utf8
+            .iter()
+            .find(|item| item.text == utf8_text)
+            .expect("utf-8 CJK hit");
+        assert_eq!(utf8_hit.encoding, "utf-8");
+        assert_eq!(utf8_hit.len, utf8_text.len());
+        let start = utf8_hit.offset as usize;
+        assert_eq!(&data[start..start + utf8_hit.len], utf8_text.as_bytes());
+
+        let utf16 = service
+            .extract_strings(&target, "utf-16le", 4, 100, 0, scan_len)
+            .expect("extract utf-16le");
+        let utf16_hit = utf16
+            .iter()
+            .find(|item| item.text == utf16_text)
+            .expect("utf-16le ping hit");
+        assert_eq!(utf16_hit.encoding, "utf-16le");
+        assert_eq!(utf16_hit.offset, utf16_offset);
+        assert_eq!(utf16_hit.len, utf16_bytes.len());
+        let start = utf16_hit.offset as usize;
+        assert_eq!(&data[start..start + utf16_hit.len], utf16_bytes.as_slice());
+
+        assert!(matches!(
+            service.extract_strings(&target, "latin-1", 4, 100, 0, scan_len),
+            Err(ServiceError::InvalidArgument(_))
+        ));
+        let _ = service.close(&info.id);
+    }
+
+    #[test]
+    fn a09_extract_strings_truncated_flag_unicode_and_utf16be() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let path = work.path().join("strings_unicode.bin");
+        let long_ascii = "Z".repeat(350);
+        let utf16be_text = "こんにちはカタカナКириллица😀";
+        let utf16be_bytes: Vec<u8> = utf16be_text
+            .encode_utf16()
+            .flat_map(|unit| unit.to_be_bytes())
+            .collect();
+        let mut data = Vec::new();
+        data.extend_from_slice(long_ascii.as_bytes());
+        data.push(0u8);
+        data.extend_from_slice(b"AFTER_SEP");
+        data.push(0u8);
+        if !data.len().is_multiple_of(2) {
+            data.push(0u8);
+        }
+        data.extend_from_slice(&[0xFFu8, 0xFFu8]);
+        let utf16be_offset = data.len() as u64;
+        data.extend_from_slice(&utf16be_bytes);
+        data.extend_from_slice(&[0u8, 0u8, 0xFFu8, 0xFFu8]);
+        std::fs::write(&path, &data).expect("write synthetic strings");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open source");
+        let target = RawTarget::SourceMain(info.id.clone());
+        let scan_len = (data.len() as u32).max(1);
+
+        let ascii = service
+            .extract_strings(&target, "ascii", 4, 100, 0, scan_len)
+            .expect("extract ascii");
+        let long_hit = ascii
+            .iter()
+            .find(|item| item.offset == 0)
+            .expect("long ascii hit");
+        assert!(
+            long_hit.truncated,
+            "run exceeding 300 chars must set truncated"
+        );
+        assert_eq!(long_hit.text.chars().count(), MAX_EXTRACT_TEXT_CHARS);
+        assert_eq!(long_hit.len, 350);
+        let short_hit = ascii
+            .iter()
+            .find(|item| item.text == "AFTER_SEP")
+            .expect("short ascii hit");
+        assert!(!short_hit.truncated);
+
+        let utf16be = service
+            .extract_strings(&target, "utf-16be", 4, 100, 0, scan_len)
+            .expect("extract utf-16be");
+        let be_hit = utf16be
+            .iter()
+            .find(|item| item.text == utf16be_text)
+            .expect("utf-16be unicode hit");
+        assert_eq!(be_hit.encoding, "utf-16be");
+        assert_eq!(be_hit.offset, utf16be_offset);
+        assert_eq!(be_hit.len, utf16be_bytes.len());
+        assert!(!be_hit.truncated);
+        let _ = service.close(&info.id);
+    }
+
+    #[test]
+    fn a15_blob_ref_ids_are_scoped_by_source_id() {
+        let work = tempfile::tempdir().expect("workdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_a = work.path().join("a.sqlite");
+        let db_b = work.path().join("b.sqlite");
+        let payload_a = b"SOURCE_A_BLOB_BYTES";
+        let payload_b = b"SOURCE_B_OTHER_DATA";
+        for (path, payload) in [(&db_a, &payload_a[..]), (&db_b, &payload_b[..])] {
+            let conn = rusqlite::Connection::open(path).expect("create db");
+            conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, data BLOB);")
+                .expect("create table");
+            conn.execute(
+                "INSERT INTO items (id, data) VALUES (1, ?1)",
+                rusqlite::params![payload],
+            )
+            .expect("insert blob");
+        }
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info_a = service
+            .open(
+                &db_a.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open a");
+        let info_b = service
+            .open(
+                &db_b.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open b");
+
+        let fetch_blob_id = |service: &CoreService, source_id: &SourceId| -> BlobRefId {
+            let query_id = service
+                .query(QueryRequest {
+                    source_id: source_id.clone(),
+                    dataset_id: DatasetId::new("items"),
+                    filter: None,
+                    sort: Vec::new(),
+                    page_size: Some(10),
+                    tz_offset_secs: None,
+                })
+                .expect("query");
+            let page = service.fetch(&query_id, None, 10).expect("fetch");
+            match &page.rows[0].values[1] {
+                CellValue::BlobRef { id, .. } => id.clone(),
+                other => panic!("expected BlobRef, got {other:?}"),
+            }
+        };
+
+        let id_a = fetch_blob_id(&service, &info_a.id);
+        let id_b = fetch_blob_id(&service, &info_b.id);
+        assert_ne!(id_a, id_b, "blob ids must differ across sources");
+        assert!(
+            id_a.as_str().starts_with(&format!("{}::", info_a.id)),
+            "blob id must be source scoped: {id_a}"
+        );
+        assert!(
+            id_b.as_str().starts_with(&format!("{}::", info_b.id)),
+            "blob id must be source scoped: {id_b}"
+        );
+        assert_eq!(
+            service
+                .raw_read(&RawTarget::Blob(id_a), 0, 64)
+                .expect("read a blob"),
+            payload_a
+        );
+        assert_eq!(
+            service
+                .raw_read(&RawTarget::Blob(id_b), 0, 64)
+                .expect("read b blob"),
+            payload_b
+        );
+        let _ = service.close(&info_a.id);
+        let _ = service.close(&info_b.id);
+    }
+
+    #[test]
+    fn a25_single_segment_relative_path_uses_current_dir() {
+        assert_eq!(
+            sibling_parent_dir(Path::new("single_segment.db")),
+            Path::new(".")
+        );
+        assert_eq!(sibling_parent_dir(Path::new("")), Path::new("."));
+        let found = collect_sibling_dbs(Path::new("single_segment.db"));
+        assert!(found.iter().all(|path| !path.is_empty()));
     }
 }

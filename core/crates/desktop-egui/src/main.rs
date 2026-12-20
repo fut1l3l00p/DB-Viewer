@@ -1,0 +1,725 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod chrome;
+mod hex_view;
+mod inspector;
+mod log_view;
+mod modals;
+mod sidebar;
+mod state;
+mod table_view;
+mod theme;
+
+use eframe::egui::{self, CornerRadius, RichText, ViewportCommand};
+use state::{CenterTab, ForensicApp};
+use theme::{
+    glass_panel_frame, paint_backdrop, STATUS_DANGER, TEXT_PRIMARY, TEXT_SECONDARY,
+    THEME_STORAGE_KEY,
+};
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        // Disable eframe's persisted window geometry on frameless Windows windows:
+        // restoring saved `maximized: true` / `scale_factor` caused tiny startup slivers.
+        persist_window: false,
+        viewport: egui::ViewportBuilder::default()
+            .with_title("ForensicDB Viewer")
+            .with_decorations(false)
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([960.0, 620.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "ForensicDB Viewer",
+        options,
+        Box::new(|cc| {
+            let mut app = ForensicApp::new(cc);
+            // E-12: Open all existing argv paths and report missing ones clearly
+            for arg_path in std::env::args().skip(1) {
+                if std::path::Path::new(&arg_path).exists() {
+                    app.open_path(&cc.egui_ctx, arg_path);
+                } else {
+                    app.set_toast(true, format!("启动参数路径不存在: {arg_path}"));
+                }
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+impl eframe::App for ForensicApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if let Ok(json) = serde_json::to_string(&self.theme) {
+            storage.set_string(THEME_STORAGE_KEY, json);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // E-03: Cleanly close all open sources & verify original evidence on normal exit
+        self.close_all_sources_on_exit();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // Drain async worker results + run debounced filter validation (E-01)
+        self.drain_results(&ctx);
+        self.poll_debounced_filter_validation(&ctx);
+
+        // E-12: Open ALL dropped files on multi-file drag-and-drop
+        let dropped: Vec<String> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| {
+                    let p = f.path();
+                    (!p.as_os_str().is_empty()).then(|| p.to_string_lossy().into_owned())
+                })
+                .collect()
+        });
+        for path in dropped {
+            self.open_path(&ctx, path);
+        }
+
+        // Paint seamless full-bleed Sky Glass backdrop (gradient + optional wallpaper)
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let full_rect = ctx.content_rect();
+        if !self.startup_size_checked && !is_minimized && !is_maximized {
+            self.startup_size_checked = true;
+            if full_rect.width() < 900.0 || full_rect.height() < 560.0 {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(1360.0, 860.0)));
+            }
+        }
+        paint_backdrop(
+            &ctx,
+            full_rect,
+            &self.theme,
+            self.wallpaper_tex.as_ref(),
+            is_maximized,
+        );
+
+        // 8-direction invisible edge resize handles for frameless window
+        chrome::handle_frameless_resize(&ctx);
+
+        // Update edge-hover auto-reveal state before drawing sidebars/chrome
+        self.update_edge_peek_state(&ctx, full_rect);
+
+        // Seamless integrated top bar & bottom status bar
+        chrome::render_titlebar(&ctx, ui, self);
+        chrome::render_status_bar(&ctx, ui, self);
+
+        // E-12: Graceful init error screen instead of panicking at startup
+        if let Some(ref err) = self.init_error {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(24)))
+                .show(ui, |ui| {
+                    glass_panel_frame(&self.theme).show(ui, |ui| {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(RichText::new(err).size(16.0).color(STATUS_DANGER));
+                        });
+                    });
+                });
+            return;
+        }
+
+        // Docked left & right glass panels (when pinned); edge-hover overlays render after CentralPanel.
+        sidebar::render_sidebar_docked(&ctx, ui, self);
+        inspector::render_inspector_docked(&ctx, ui, self);
+
+        // Center workspace glass panel (extra outer margin when unpinned so row clicks clear the 14px peek band, N-32)
+        let center_left_margin = if self.theme.sidebar_pinned { 4 } else { 16 };
+        let center_right_margin = if self.theme.inspector_pinned { 4 } else { 16 };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                left: center_left_margin,
+                right: center_right_margin,
+                top: 8,
+                bottom: 8,
+            }))
+            .show(ui, |ui| {
+                glass_panel_frame(&self.theme).show(ui, |ui| {
+                    ui.set_min_height(ui.available_height());
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let tabs = [
+                            (CenterTab::Table, "数据表"),
+                            (CenterTab::Tree, "树视图"),
+                            (CenterTab::Hex, "十六进制 / 字符串"),
+                            (CenterTab::Log, "日志检索"),
+                        ];
+                        for (tab, label) in tabs {
+                            let active = self.center_tab == tab;
+                            let btn =
+                                egui::Button::new(RichText::new(label).strong().color(if active {
+                                    self.theme.accent()
+                                } else {
+                                    TEXT_SECONDARY
+                                }))
+                                .fill(if active {
+                                    self.theme.accent_soft(46)
+                                } else {
+                                    self.theme.surface_subtle()
+                                })
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(CornerRadius::same(9));
+                            if ui.add(btn).clicked() {
+                                self.center_tab = tab;
+                                if tab == CenterTab::Hex && self.hex_bytes.is_empty() {
+                                    self.load_hex(&ctx);
+                                } else if tab == CenterTab::Tree && self.tree_root.is_none() {
+                                    self.load_tree(&ctx);
+                                }
+                            }
+                        }
+
+                        if let Some(ds) = self.active_dataset_id.as_ref() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!("当前表: {}", ds.0))
+                                            .small()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                },
+                            );
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    match self.center_tab {
+                        CenterTab::Table => table_view::render_table_view(&ctx, ui, self),
+                        CenterTab::Tree => table_view::render_tree_view(&ctx, ui, self),
+                        CenterTab::Hex => hex_view::render_hex_view(&ctx, ui, self),
+                        CenterTab::Log => log_view::render_log_view(&ctx, ui, self),
+                    }
+                });
+            });
+
+        // Edge-hover auto-reveal floating sidebars & subtle edge handles (when unpinned)
+        sidebar::render_sidebar_peek_overlay(&ctx, self, full_rect);
+        inspector::render_inspector_peek_overlay(&ctx, self, full_rect);
+
+        // Floating Sky Glass modals/drawers (centered cleanly below titlebar)
+        modals::render_active_modal(&ctx, self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use forensic_db_format_sqlite::{RecoveredRecord, RecoveredRecordField, RecoveryReport};
+    use forensic_db_service::{
+        CellValue, DatasetId, DatasetSchema, FieldSchema, PageResult, RawTarget, RowData, SourceId,
+    };
+
+    use crate::state::{
+        cell_contains_truncated_line_marker, count_truncated_line_cells, extract_tombstone_context,
+        normalize_sqlcipher_key, page_has_next_page, partition_tombstone_records,
+        plan_tombstone_recovery, recovery_fragment_target, TombstoneRecoveryPlan,
+        TRUNCATED_LINE_MARKER,
+    };
+
+    fn make_field(name: &str) -> FieldSchema {
+        FieldSchema {
+            name: name.to_string(),
+            declared_type: "TEXT".to_string(),
+            storage_affinity: "TEXT".to_string(),
+            semantic: None,
+            pushdown: true,
+        }
+    }
+
+    #[test]
+    fn e07_normalize_sqlcipher_key_handles_prefix_and_raw_flag() {
+        assert_eq!(
+            normalize_sqlcipher_key("0xDEADBEEF", false),
+            ("DEADBEEF".to_string(), true)
+        );
+        assert_eq!(
+            normalize_sqlcipher_key("x'0123abcd'", false),
+            ("0123abcd".to_string(), true)
+        );
+        assert_eq!(
+            normalize_sqlcipher_key("X'CAFEBABE'", false),
+            ("CAFEBABE".to_string(), true)
+        );
+        assert_eq!(
+            normalize_sqlcipher_key("aabbccdd", true),
+            ("aabbccdd".to_string(), true)
+        );
+        assert_eq!(
+            normalize_sqlcipher_key("my-passphrase", false),
+            ("my-passphrase".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn e09_extract_tombstone_context_reads_zchangedentity_and_ztombstone_tokens() {
+        let schema = DatasetSchema {
+            source_id: SourceId::new("s1"),
+            dataset_id: DatasetId::new("ACHANGE"),
+            fields: vec![
+                make_field("ZCHANGEDENTITY"),
+                make_field("ZENTITYPK"),
+                make_field("ZCHANGETYPE"),
+                make_field("ZTOMBSTONE0"),
+                make_field("ZTOMBSTONE1"),
+            ],
+            rowid_column: Some("rowid".to_string()),
+            primary_key: vec![],
+        };
+        let row = RowData {
+            rowid: Some(1),
+            values: vec![
+                CellValue::Int(18),
+                CellValue::Int(42),
+                CellValue::Int(2),
+                CellValue::Null,
+                CellValue::Text("A1B2C3D4-1111-2222-3333-444455556666".to_string()),
+            ],
+        };
+        let mut ent_map = HashMap::new();
+        ent_map.insert(18, "ZASSET".to_string());
+
+        let ctx = extract_tombstone_context(&schema, &row, Some(&ent_map))
+            .expect("should detect ACHANGE tombstone context");
+        assert_eq!(ctx.entity_id, Some(18));
+        assert_eq!(ctx.entity_pk, 42);
+        assert_eq!(ctx.change_type, Some(2));
+        assert_eq!(ctx.resolved_table.as_deref(), Some("ZASSET"));
+        assert_eq!(
+            ctx.best_token.as_deref(),
+            Some("A1B2C3D4-1111-2222-3333-444455556666")
+        );
+    }
+
+    #[test]
+    fn e09_partition_never_marks_unresolved_table_as_exact_match() {
+        let rec = RecoveredRecord {
+            page_number: 5,
+            wal_frame_index: Some(1),
+            file_offset: 4096,
+            table_name: Some("ZOTHER".to_string()),
+            rowid: 42,
+            region_kind: "WalOldFrame".to_string(),
+            fields: vec![RecoveredRecordField {
+                name: "col".to_string(),
+                value: "v".to_string(),
+            }],
+        };
+        let report = RecoveryReport {
+            pages_scanned: 10,
+            total_pages: 10,
+            freelist_trunks_scanned: 0,
+            freelist_leaves_scanned: 0,
+            wal_frames_total: 1,
+            wal_frames_scanned: 1,
+            wal_old_frames_scanned: 1,
+            wal_truncated: false,
+            truncated_pages: false,
+            truncated_results: false,
+            records_truncated: false,
+            fragments: vec![],
+            records: vec![rec],
+        };
+
+        // When resolved_table is None, rowid=42 must go to unresolved_table_matches, NOT exact_matches!
+        let view = partition_tombstone_records(None, 42, None, None, None, report.clone());
+        assert!(view.exact_matches.is_empty());
+        assert_eq!(view.unresolved_table_matches.len(), 1);
+
+        // When resolved_table matches ZOTHER, it is an exact match.
+        let exact = partition_tombstone_records(
+            Some(9),
+            42,
+            Some("ZOTHER".to_string()),
+            None,
+            None,
+            report,
+        );
+        assert_eq!(exact.exact_matches.len(), 1);
+        assert!(exact.unresolved_table_matches.is_empty());
+    }
+
+    #[test]
+    fn e10_recovery_fragment_target_routes_wal_old_frame_to_source_wal() {
+        let sid = SourceId::new("src-1");
+        assert_eq!(
+            recovery_fragment_target(&sid, "WalOldFrame"),
+            RawTarget::SourceWal(sid.clone())
+        );
+        assert_eq!(
+            recovery_fragment_target(&sid, "Freeblock"),
+            RawTarget::SourceMain(sid)
+        );
+    }
+
+    #[test]
+    fn n05_partition_keeps_table_rowid_exact_when_token_absent_from_row_fields() {
+        let token = "TOKEN-NOT-IN-ROW-FIELDS".to_string();
+        let rec = RecoveredRecord {
+            page_number: 7,
+            wal_frame_index: Some(3),
+            file_offset: 8192,
+            table_name: Some("ZASSET".to_string()),
+            rowid: 42,
+            region_kind: "WalOldFrame".to_string(),
+            fields: vec![RecoveredRecordField {
+                name: "ZNAME".to_string(),
+                value: "unrelated-value".to_string(),
+            }],
+        };
+        let report = RecoveryReport {
+            pages_scanned: 12,
+            total_pages: 12,
+            freelist_trunks_scanned: 0,
+            freelist_leaves_scanned: 0,
+            wal_frames_total: 2,
+            wal_frames_scanned: 2,
+            wal_old_frames_scanned: 1,
+            wal_truncated: false,
+            truncated_pages: false,
+            truncated_results: false,
+            records_truncated: false,
+            fragments: vec![],
+            records: vec![rec],
+        };
+
+        let view = partition_tombstone_records(
+            Some(18),
+            42,
+            Some("ZASSET".to_string()),
+            Some(token.clone()),
+            None,
+            report,
+        );
+        assert_eq!(view.exact_matches.len(), 1);
+        assert!(view.unresolved_table_matches.is_empty());
+        assert!(view.fallback_candidates.is_empty());
+        assert_eq!(view.query_token.as_deref(), Some(token.as_str()));
+        assert!(!view.exact_matches[0]
+            .fields
+            .iter()
+            .any(|f| f.value.contains(&token)));
+    }
+
+    #[test]
+    fn n05_plan_uses_targeted_lookup_without_token_filter_when_target_known() {
+        assert_eq!(
+            plan_tombstone_recovery(
+                Some("tok".to_string()),
+                Some("ZASSET".to_string()),
+                Some(42)
+            ),
+            TombstoneRecoveryPlan::Targeted {
+                query: None,
+                target_table: Some("ZASSET".to_string()),
+                target_rowid: Some(42),
+            }
+        );
+        assert_eq!(
+            plan_tombstone_recovery(Some("tok".to_string()), Some("ZASSET".to_string()), None),
+            TombstoneRecoveryPlan::Targeted {
+                query: None,
+                target_table: Some("ZASSET".to_string()),
+                target_rowid: None,
+            }
+        );
+        assert_eq!(
+            plan_tombstone_recovery(Some("tok".to_string()), None, None),
+            TombstoneRecoveryPlan::Filtered {
+                query: Some("tok".to_string()),
+            }
+        );
+        assert_eq!(
+            plan_tombstone_recovery(Some("   ".to_string()), None, None),
+            TombstoneRecoveryPlan::Filtered { query: None }
+        );
+    }
+
+    #[test]
+    fn n04_truncation_marker_and_next_page_helpers() {
+        let marker_row = RowData {
+            rowid: Some(1),
+            values: vec![CellValue::Text(format!("abc ... {TRUNCATED_LINE_MARKER}"))],
+        };
+        let normal_row = RowData {
+            rowid: Some(2),
+            values: vec![CellValue::Text("normal".to_string())],
+        };
+        assert!(cell_contains_truncated_line_marker(&marker_row.values[0]));
+        assert!(!cell_contains_truncated_line_marker(&normal_row.values[0]));
+        assert_eq!(count_truncated_line_cells(&[marker_row, normal_row]), 1);
+
+        let more: PageResult<RowData> = PageResult {
+            rows: vec![],
+            next_cursor: Some("2".to_string()),
+            has_more: true,
+            total_estimate: Some(100),
+            type_mismatch_count: 0,
+        };
+        assert!(page_has_next_page(&more));
+        let no_more = PageResult {
+            next_cursor: None,
+            has_more: false,
+            ..more.clone()
+        };
+        assert!(!page_has_next_page(&no_more));
+        let missing_cursor = PageResult {
+            next_cursor: None,
+            has_more: true,
+            ..more
+        };
+        assert!(!page_has_next_page(&missing_cursor));
+    }
+
+    #[test]
+    fn tombstone_separates_same_table_freeblock_overwritten_rows() {
+        let fb = RecoveredRecord {
+            page_number: 12,
+            wal_frame_index: None,
+            file_offset: 4096,
+            table_name: Some("ZASSET".to_string()),
+            rowid: -1,
+            region_kind: "Freeblock".to_string(),
+            fields: vec![RecoveredRecordField {
+                name: "ZFILENAME".to_string(),
+                value: "IMG_0042.JPG".to_string(),
+            }],
+        };
+        let report = RecoveryReport {
+            pages_scanned: 16,
+            total_pages: 16,
+            freelist_trunks_scanned: 0,
+            freelist_leaves_scanned: 0,
+            wal_frames_total: 0,
+            wal_frames_scanned: 0,
+            wal_old_frames_scanned: 0,
+            wal_truncated: false,
+            truncated_pages: false,
+            truncated_results: false,
+            records_truncated: false,
+            fragments: vec![],
+            records: vec![fb],
+        };
+        let view = partition_tombstone_records(
+            Some(3),
+            42,
+            Some("ZASSET".to_string()),
+            None,
+            None,
+            report,
+        );
+        assert!(view.exact_matches.is_empty());
+        assert_eq!(view.same_table_freeblock_matches.len(), 1);
+        assert!(view.fallback_candidates.is_empty());
+    }
+
+    #[test]
+    fn n21_tombstone_includes_unallocated_gap_rowid_unknown_candidates() {
+        let gap = RecoveredRecord {
+            page_number: 14,
+            wal_frame_index: None,
+            file_offset: 5120,
+            table_name: Some("ZASSET".to_string()),
+            rowid: -1,
+            region_kind: "UnallocatedGap".to_string(),
+            fields: vec![RecoveredRecordField {
+                name: "ZFILENAME".to_string(),
+                value: "IMG_0099.JPG".to_string(),
+            }],
+        };
+        let report = RecoveryReport {
+            pages_scanned: 16,
+            total_pages: 16,
+            freelist_trunks_scanned: 0,
+            freelist_leaves_scanned: 0,
+            wal_frames_total: 0,
+            wal_frames_scanned: 0,
+            wal_old_frames_scanned: 0,
+            wal_truncated: false,
+            truncated_pages: false,
+            truncated_results: false,
+            records_truncated: false,
+            fragments: vec![],
+            records: vec![gap],
+        };
+        let view = partition_tombstone_records(
+            Some(3),
+            99,
+            Some("ZASSET".to_string()),
+            None,
+            None,
+            report,
+        );
+        assert!(view.exact_matches.is_empty());
+        assert_eq!(view.same_table_freeblock_matches.len(), 1);
+        assert!(view.fallback_candidates.is_empty());
+    }
+
+    #[test]
+    fn n22_build_filter_eq_expr_backtick_quotes_special_columns() {
+        use crate::table_view::build_filter_eq_expr;
+
+        assert_eq!(
+            build_filter_eq_expr("lower", &CellValue::Text("x".to_string())),
+            Some("`lower` == \"x\"".to_string())
+        );
+        assert_eq!(
+            build_filter_eq_expr("weird col", &CellValue::Text("v".to_string())),
+            Some("`weird col` == \"v\"".to_string())
+        );
+        assert_eq!(
+            build_filter_eq_expr("a\"b", &CellValue::Text("q\"z".to_string())),
+            Some("`a\"b` == \"q\\\"z\"".to_string())
+        );
+        assert_eq!(
+            build_filter_eq_expr("tick`col", &CellValue::Null),
+            Some("`tick\\`col` is null".to_string())
+        );
+        assert_eq!(
+            build_filter_eq_expr("select", &CellValue::Int(7)),
+            Some("`select` == 7".to_string())
+        );
+    }
+
+    #[test]
+    fn titlebar_wrap_threshold_prevents_narrow_overlap() {
+        use crate::chrome::should_wrap_titlebar;
+
+        assert!(should_wrap_titlebar(960.0));
+        assert!(should_wrap_titlebar(1220.0));
+        assert!(should_wrap_titlebar(1360.0));
+        assert!(!should_wrap_titlebar(1440.0));
+    }
+
+    #[test]
+    fn edge_peek_transition_handles_hover_grace_and_modal_block() {
+        use std::time::{Duration, Instant};
+
+        use crate::state::{
+            compute_edge_peek_transition, EDGE_PEEK_CLOSE_GRACE, EDGE_PEEK_OPEN_DELAY,
+        };
+
+        let t0 = Instant::now();
+        // Closed + away from edge -> stays closed
+        assert_eq!(
+            compute_edge_peek_transition(false, None, None, false, false, false, false, false, t0),
+            (false, None, None)
+        );
+        // Closed + pointer down at edge (e.g. border resize) -> stays closed (N-32)
+        assert_eq!(
+            compute_edge_peek_transition(false, None, None, true, false, true, false, false, t0),
+            (false, None, None)
+        );
+        // Closed + near edge -> starts dwell timer before opening (N-32)
+        assert_eq!(
+            compute_edge_peek_transition(false, None, None, true, false, false, false, false, t0),
+            (false, Some(t0), None)
+        );
+        // Closed + dwell elapsed -> opens
+        let t_open = t0 + EDGE_PEEK_OPEN_DELAY;
+        assert_eq!(
+            compute_edge_peek_transition(
+                false,
+                Some(t0),
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+                t_open
+            ),
+            (true, None, None)
+        );
+        // Open + pointer leaves panel -> starts grace timer
+        assert_eq!(
+            compute_edge_peek_transition(true, None, None, false, false, false, false, false, t0),
+            (true, None, Some(t0))
+        );
+        // Open + before grace elapsed -> stays open
+        let t_mid = t0 + Duration::from_millis(100);
+        assert_eq!(
+            compute_edge_peek_transition(
+                true,
+                None,
+                Some(t0),
+                false,
+                false,
+                false,
+                false,
+                false,
+                t_mid
+            ),
+            (true, None, Some(t0))
+        );
+        // Open + pointer re-enters panel -> clears grace timer
+        assert_eq!(
+            compute_edge_peek_transition(
+                true,
+                None,
+                Some(t0),
+                false,
+                true,
+                false,
+                false,
+                false,
+                t_mid
+            ),
+            (true, None, None)
+        );
+        // Open + after grace elapsed -> closes cleanly
+        let t_after = t0 + EDGE_PEEK_CLOSE_GRACE;
+        assert_eq!(
+            compute_edge_peek_transition(
+                true,
+                None,
+                Some(t0),
+                false,
+                false,
+                false,
+                false,
+                false,
+                t_after
+            ),
+            (false, None, None)
+        );
+        // Hold open (popup/drag) -> never closes
+        assert_eq!(
+            compute_edge_peek_transition(
+                true,
+                None,
+                Some(t0),
+                false,
+                false,
+                false,
+                true,
+                false,
+                t_after
+            ),
+            (true, None, None)
+        );
+        // Modal open -> forces closed
+        assert_eq!(
+            compute_edge_peek_transition(
+                true,
+                Some(t0),
+                Some(t0),
+                true,
+                true,
+                false,
+                true,
+                true,
+                t0
+            ),
+            (false, None, None)
+        );
+    }
+}

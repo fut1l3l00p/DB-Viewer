@@ -130,10 +130,7 @@ impl<'a> EvalCtx<'a> {
                 left_val || right_val
             }
             Expr::Comparison {
-                left,
-                op,
-                right,
-                ..
+                left, op, right, ..
             } => self.eval_comparison(left, *op, right),
             Expr::InSet { expr, values, .. } => self.eval_in_set(expr, values),
             Expr::IsNull { expr, negated, .. } => self.eval_is_null(expr, *negated),
@@ -254,8 +251,7 @@ impl<'a> EvalCtx<'a> {
                     return self.fail();
                 }
                 let truncated = v.trunc();
-                if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
-                    .contains(&truncated)
+                if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&truncated)
                 {
                     Ok(Value::Int(truncated as i64))
                 } else {
@@ -381,8 +377,14 @@ impl<'a> EvalCtx<'a> {
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(&b)),
             (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(&b)),
             (
-                Value::Blob { id: id_a, len: len_a },
-                Value::Blob { id: id_b, len: len_b },
+                Value::Blob {
+                    id: id_a,
+                    len: len_a,
+                },
+                Value::Blob {
+                    id: id_b,
+                    len: len_b,
+                },
             ) => Some((len_a, id_a).cmp(&(len_b, id_b))),
             (Value::Null, _) | (_, Value::Null) => return false,
             _ => {
@@ -470,8 +472,14 @@ fn same_type_equals(left: &Value, right: &Value) -> Option<bool> {
         (Value::Bool(a), Value::Bool(b)) => Some(a == b),
         (Value::Timestamp(a), Value::Timestamp(b)) => Some(a == b),
         (
-            Value::Blob { id: id_a, len: len_a },
-            Value::Blob { id: id_b, len: len_b },
+            Value::Blob {
+                id: id_a,
+                len: len_a,
+            },
+            Value::Blob {
+                id: id_b,
+                len: len_b,
+            },
         ) => Some(len_a == len_b && id_a == id_b),
         _ => None,
     }
