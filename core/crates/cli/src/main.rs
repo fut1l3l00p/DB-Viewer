@@ -41,6 +41,9 @@ struct Cli {
     /// Disable automatic linking of SQLite companion files (-wal/-shm/-journal).
     #[arg(long, global = true)]
     no_auto_link_companions: bool,
+    /// Skip full original-file SHA-256 re-verification when closing sources on exit (N-39).
+    #[arg(long, alias = "no-verify-on-close", global = true)]
+    fast_close: bool,
     /// SQLCipher key/passphrase; when present the source is opened via open_sqlcipher.
     #[arg(long, global = true)]
     sqlcipher_key: Option<String>,
@@ -609,7 +612,7 @@ fn main() -> ExitCode {
     };
 
     if matches!(cli.command, Command::Session) {
-        return run_jsonl_session(&service, &open_options);
+        return run_jsonl_session(&service, &open_options, cli.fast_close);
     }
 
     let Some(path) = command_path(&cli.command) else {
@@ -627,12 +630,18 @@ fn main() -> ExitCode {
     };
 
     let operation = run_command(&service, &info, &cli.command, cli.json);
-    // N-36: When an operation fails (e.g. `--hash-timeout` or `--no-wait-hash`), use fast close
-    // so exit verification never blocks for another full-file SHA-256 wait + rehash.
-    let close_result = if operation.is_ok() {
-        service.close(&info.id)
-    } else {
+    // N-36 / N-39: Skip full original-file SHA-256 wait+rehash on exit when:
+    // - the operation failed (fast-fail / timeout semantics), or
+    // - `--fast-close` / `--no-verify-on-close` was explicitly requested.
+    let close_result = if operation.is_err() || cli.fast_close {
         service.close_fast_on_exit(&info.id)
+    } else {
+        let show_close_notice =
+            !cli.json || matches!(cli.command, Command::Export { progress: true, .. });
+        if show_close_notice {
+            eprintln!("[fdbv] Verifying original evidence SHA-256 on close…");
+        }
+        service.close(&info.id)
     };
 
     match operation {
@@ -670,6 +679,16 @@ fn main() -> ExitCode {
 fn is_hash_not_ready_error(err: &ServiceError) -> bool {
     let msg = err.to_string();
     msg.to_ascii_lowercase().contains("hash") || msg.contains("哈希校验尚未完成")
+}
+
+/// N-43: Append guidance hint without duplicating the `invalid argument:` Display prefix.
+fn append_invalid_arg_hint(err: ServiceError, hint: &str) -> ServiceError {
+    match err {
+        ServiceError::InvalidArgument(msg) => {
+            ServiceError::InvalidArgument(format!("{msg}; {hint}"))
+        }
+        other => ServiceError::InvalidArgument(format!("{other}; {hint}")),
+    }
 }
 
 fn wait_hash_with_options(
@@ -901,9 +920,10 @@ fn run_command(
                 .export(&query_id, format.into_format(), options)
                 .map_err(|err| {
                     if *no_wait_hash && is_hash_not_ready_error(&err) {
-                        ServiceError::InvalidArgument(format!(
-                            "{err}; re-run without --no-wait-hash so CLI waits for SHA-256 verification"
-                        ))
+                        append_invalid_arg_hint(
+                            err,
+                            "re-run without --no-wait-hash so CLI waits for SHA-256 verification",
+                        )
                     } else {
                         err
                     }
@@ -1188,17 +1208,22 @@ enum SessionLineOutcome {
     Quit(serde_json::Value),
 }
 
-fn run_jsonl_session(service: &CoreService, open_options: &OpenCliOptions) -> ExitCode {
+fn run_jsonl_session(
+    service: &CoreService,
+    open_options: &OpenCliOptions,
+    fast_close: bool,
+) -> ExitCode {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut writer = stdout.lock();
-    let _ = run_jsonl_session_stream(service, open_options, stdin.lock(), &mut writer);
+    let _ = run_jsonl_session_stream(service, open_options, fast_close, stdin.lock(), &mut writer);
     ExitCode::SUCCESS
 }
 
 fn run_jsonl_session_stream<R: BufRead, W: Write>(
     service: &CoreService,
     open_options: &OpenCliOptions,
+    fast_close: bool,
     reader: R,
     writer: &mut W,
 ) -> io::Result<()> {
@@ -1207,7 +1232,7 @@ fn run_jsonl_session_stream<R: BufRead, W: Write>(
         let Ok(line) = line_res else {
             break;
         };
-        match process_session_line(service, open_options, &mut opened, &line) {
+        match process_session_line(service, open_options, fast_close, &mut opened, &line) {
             None => continue,
             Some(SessionLineOutcome::Quit(value)) => {
                 if let Ok(text) = serde_json::to_string(&value) {
@@ -1224,8 +1249,15 @@ fn run_jsonl_session_stream<R: BufRead, W: Write>(
             }
         }
     }
+    if !opened.is_empty() && !fast_close {
+        eprintln!("[fdbv] Verifying original evidence SHA-256 on close…");
+    }
     for sid in opened {
-        let _ = service.close(&sid);
+        if fast_close {
+            let _ = service.close_fast_on_exit(&sid);
+        } else {
+            let _ = service.close(&sid);
+        }
     }
     Ok(())
 }
@@ -1233,6 +1265,7 @@ fn run_jsonl_session_stream<R: BufRead, W: Write>(
 fn process_session_line(
     service: &CoreService,
     open_options: &OpenCliOptions,
+    default_fast_close: bool,
     opened: &mut Vec<SourceId>,
     line: &str,
 ) -> Option<SessionLineOutcome> {
@@ -1255,10 +1288,25 @@ fn process_session_line(
                 "open_sqlcipher" => session_open_sqlcipher(service, open_options, &req, opened),
                 "close" => {
                     let sid = session_source_id(&req);
-                    opened.retain(|existing| existing != &sid);
-                    service
-                        .close(&sid)
-                        .map(|()| serde_json::json!({ "closed": true }))
+                    let fast_opt = session_bool_strict(&req, &["fast", "fast_close"]);
+                    let verify_opt = session_bool_strict(&req, &["verify_on_close"]);
+                    match (fast_opt, verify_opt) {
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                        (Ok(fast_arg), Ok(verify_arg)) => {
+                            let fast = match (fast_arg, verify_arg) {
+                                (Some(f), _) => f,
+                                (None, Some(verify)) => !verify,
+                                (None, None) => default_fast_close,
+                            };
+                            opened.retain(|existing| existing != &sid);
+                            let close_res = if fast {
+                                service.close_fast_on_exit(&sid)
+                            } else {
+                                service.close(&sid)
+                            };
+                            close_res.map(|()| serde_json::json!({ "closed": true, "fast": fast }))
+                        }
+                    }
                 }
                 "datasets" => {
                     let sid = session_source_id(&req);
@@ -1390,8 +1438,40 @@ fn session_string(req: &Value, keys: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn session_bool(req: &Value, keys: &[&str]) -> Option<bool> {
-    session_lookup(req, keys).and_then(Value::as_bool)
+fn session_string_strict(req: &Value, keys: &[&str]) -> Result<Option<String>, ServiceError> {
+    match session_lookup(req, keys) {
+        None => Ok(None),
+        Some(value) => value.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+            ServiceError::InvalidArgument(format!("field '{}' must be a string", keys[0]))
+        }),
+    }
+}
+
+fn session_bool_strict(req: &Value, keys: &[&str]) -> Result<Option<bool>, ServiceError> {
+    match session_lookup(req, keys) {
+        None => Ok(None),
+        Some(value) => value.as_bool().map(Some).ok_or_else(|| {
+            ServiceError::InvalidArgument(format!("field '{}' must be a boolean", keys[0]))
+        }),
+    }
+}
+
+fn session_u64_strict(req: &Value, keys: &[&str]) -> Result<Option<u64>, ServiceError> {
+    match session_lookup(req, keys) {
+        None => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            ServiceError::InvalidArgument(format!(
+                "field '{}' must be an unsigned integer",
+                keys[0]
+            ))
+        }),
+    }
+}
+
+fn value_bool_strict(value: &Value, field: &str) -> Result<bool, ServiceError> {
+    value
+        .as_bool()
+        .ok_or_else(|| ServiceError::InvalidArgument(format!("field '{field}' must be a boolean")))
 }
 
 fn session_u64(req: &Value, keys: &[&str]) -> Option<u64> {
@@ -1434,17 +1514,36 @@ fn session_tz_offset(req: &Value) -> Result<i32, ServiceError> {
     }
 }
 
-fn parse_session_filter(req: &Value) -> Option<String> {
+fn parse_session_filter(req: &Value) -> Result<Option<String>, ServiceError> {
     match session_lookup(req, &["filter"]) {
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(Value::Array(parts)) => Some(
-            parts
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        _ => None,
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(Value::Array(parts)) => {
+            let mut collected = Vec::with_capacity(parts.len());
+            for (idx, part) in parts.iter().enumerate() {
+                let s = part.as_str().ok_or_else(|| {
+                    ServiceError::InvalidArgument(format!("field 'filter[{idx}]' must be a string"))
+                })?;
+                collected.push(s);
+            }
+            Ok(Some(collected.join(" ")))
+        }
+        Some(_) => Err(ServiceError::InvalidArgument(
+            "field 'filter' must be a string or an array of strings".to_string(),
+        )),
+    }
+}
+
+fn parse_session_cursor(req: &Value) -> Result<Option<String>, ServiceError> {
+    match session_lookup(req, &["cursor"]) {
+        None => Ok(None),
+        Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
+        Some(Value::String(_)) => Err(ServiceError::InvalidArgument(
+            "field 'cursor' must not be empty".to_string(),
+        )),
+        Some(_) => Err(ServiceError::InvalidArgument(
+            "field 'cursor' must be a string".to_string(),
+        )),
     }
 }
 
@@ -1456,13 +1555,15 @@ fn session_open(
 ) -> Result<Value, ServiceError> {
     let path = session_string(req, &["path"])
         .ok_or_else(|| ServiceError::InvalidArgument("open requires 'path'".to_string()))?;
-    let zero_copy = session_bool(req, &["zero_copy", "zeroCopy"]).unwrap_or(open_options.zero_copy);
-    let copy_dir =
-        session_string(req, &["copy_dir", "copyDir"]).or_else(|| open_options.copy_dir.clone());
-    let auto_link = match session_bool(req, &["auto_link_companions", "autoLinkCompanions"]) {
+    let zero_copy =
+        session_bool_strict(req, &["zero_copy", "zeroCopy"])?.unwrap_or(open_options.zero_copy);
+    let copy_dir = session_string_strict(req, &["copy_dir", "copyDir"])?
+        .or_else(|| open_options.copy_dir.clone());
+    let auto_link = match session_bool_strict(req, &["auto_link_companions", "autoLinkCompanions"])?
+    {
         Some(value) => value,
         None => {
-            if session_bool(req, &["no_auto_link_companions"]).unwrap_or(false) {
+            if session_bool_strict(req, &["no_auto_link_companions"])?.unwrap_or(false) {
                 false
             } else {
                 open_options.auto_link_companions
@@ -1484,13 +1585,13 @@ fn session_open_sqlcipher(
         ServiceError::InvalidArgument("open_sqlcipher requires 'path'".to_string())
     })?;
     let mut sql = open_options.sqlcipher.clone();
-    if let Some(key) = session_string(req, &["key"]) {
+    if let Some(key) = session_string_strict(req, &["key"])? {
         sql.key = Some(key);
     }
-    if let Some(preset) = session_string(req, &["preset", "sqlcipher_preset"]) {
+    if let Some(preset) = session_string_strict(req, &["preset", "sqlcipher_preset"])? {
         sql.preset = Some(preset);
     }
-    if let Some(value) = session_bool(req, &["key_is_raw_hex", "raw_hex"]) {
+    if let Some(value) = session_bool_strict(req, &["key_is_raw_hex", "raw_hex"])? {
         sql.key_is_raw_hex = Some(value);
     }
     if let Some(value) = session_u32_opt(req, &["cipher_compatibility", "compatibility"])? {
@@ -1504,10 +1605,10 @@ fn session_open_sqlcipher(
     if let Some(value) = session_u32_opt(req, &["page_size", "cipher_page_size"])? {
         sql.page_size = Some(value);
     }
-    if let Some(value) = session_string(req, &["hmac_algo", "hmac_algorithm"]) {
+    if let Some(value) = session_string_strict(req, &["hmac_algo", "hmac_algorithm"])? {
         sql.hmac_algo = Some(value);
     }
-    if let Some(value) = session_string(req, &["kdf_algo", "kdf_algorithm"]) {
+    if let Some(value) = session_string_strict(req, &["kdf_algo", "kdf_algorithm"])? {
         sql.kdf_algo = Some(value);
     }
     if let Some(value) = session_u32_opt(
@@ -1517,9 +1618,10 @@ fn session_open_sqlcipher(
         sql.plaintext_header_size = Some(value);
     }
     let params = build_sqlcipher_params(service, &sql)?;
-    let zero_copy = session_bool(req, &["zero_copy", "zeroCopy"]).unwrap_or(open_options.zero_copy);
-    let copy_dir =
-        session_string(req, &["copy_dir", "copyDir"]).or_else(|| open_options.copy_dir.clone());
+    let zero_copy =
+        session_bool_strict(req, &["zero_copy", "zeroCopy"])?.unwrap_or(open_options.zero_copy);
+    let copy_dir = session_string_strict(req, &["copy_dir", "copyDir"])?
+        .or_else(|| open_options.copy_dir.clone());
     let info = service.open_sqlcipher(&path, build_open_mode(zero_copy, copy_dir), params)?;
     opened.push(info.id.clone());
     serde_json::to_value(info).map_err(Into::into)
@@ -1537,10 +1639,10 @@ fn session_rows(service: &CoreService, req: &Value) -> Result<Value, ServiceErro
     let sid = session_source_id(req);
     let dataset = session_string(req, &["dataset", "dataset_id"])
         .ok_or_else(|| ServiceError::InvalidArgument("rows requires 'dataset'".to_string()))?;
-    let filter = parse_session_filter(req);
+    let filter = parse_session_filter(req)?;
     let sort = parse_session_sort(session_lookup(req, &["sort"]))?;
     let limit = session_u32_or(req, &["limit", "page_size"], 20)?;
-    let cursor = session_string(req, &["cursor"]);
+    let cursor = parse_session_cursor(req)?;
     let tz_offset = session_tz_offset(req)?;
     let query_id = service.query(QueryRequest {
         source_id: sid,
@@ -1644,7 +1746,7 @@ fn session_hex(service: &CoreService, req: &Value) -> Result<Value, ServiceError
     }))
 }
 
-fn parse_encodings_value(value: &Value) -> Option<Vec<String>> {
+fn parse_encodings_value(value: &Value) -> Result<Vec<String>, ServiceError> {
     match value {
         Value::String(raw) => {
             let list = raw
@@ -1653,19 +1755,43 @@ fn parse_encodings_value(value: &Value) -> Option<Vec<String>> {
                 .filter(|item| !item.is_empty())
                 .map(str::to_string)
                 .collect::<Vec<_>>();
-            (!list.is_empty()).then_some(list)
+            if list.is_empty() {
+                Err(ServiceError::InvalidArgument(
+                    "field 'encodings' must not be empty".to_string(),
+                ))
+            } else {
+                Ok(list)
+            }
         }
         Value::Array(items) => {
-            let list = items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            (!list.is_empty()).then_some(list)
+            let mut list = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgument(format!(
+                            "field 'encodings[{idx}]' must be a string"
+                        ))
+                    })?
+                    .trim();
+                if s.is_empty() {
+                    return Err(ServiceError::InvalidArgument(format!(
+                        "field 'encodings[{idx}]' must not be empty"
+                    )));
+                }
+                list.push(s.to_string());
+            }
+            if list.is_empty() {
+                Err(ServiceError::InvalidArgument(
+                    "field 'encodings' must not be empty".to_string(),
+                ))
+            } else {
+                Ok(list)
+            }
         }
-        _ => None,
+        _ => Err(ServiceError::InvalidArgument(
+            "field 'encodings' must be a string or an array of strings".to_string(),
+        )),
     }
 }
 
@@ -1683,18 +1809,23 @@ fn build_search_mode_from_shorthand(
             ServiceError::InvalidArgument(format!("search mode '{mode_name}' requires 'pattern'"))
         })?;
     let mode_key = mode_name.trim().to_ascii_lowercase().replace('-', "_");
-    let ignore_case = mode_scope
+    let ignore_case = match mode_scope
         .and_then(|scope| value_lookup(scope, &["ascii_case_insensitive", "ignore_case"]))
-        .and_then(Value::as_bool)
-        .or_else(|| session_bool(req, &["ignore_case", "ascii_case_insensitive"]))
-        .unwrap_or(false);
+    {
+        Some(value) => value_bool_strict(value, "ignore_case")?,
+        None => {
+            session_bool_strict(req, &["ignore_case", "ascii_case_insensitive"])?.unwrap_or(false)
+        }
+    };
     match mode_key.as_str() {
         "text" | "bytetext" | "byte_text" => {
-            let encodings = mode_scope
-                .and_then(|scope| value_lookup(scope, &["encodings"]))
-                .and_then(parse_encodings_value)
-                .or_else(|| session_lookup(req, &["encodings"]).and_then(parse_encodings_value))
-                .unwrap_or_else(|| vec!["utf-8".to_string()]);
+            let encodings = match mode_scope.and_then(|scope| value_lookup(scope, &["encodings"])) {
+                Some(value) => parse_encodings_value(value)?,
+                None => match session_lookup(req, &["encodings"]) {
+                    Some(value) => parse_encodings_value(value)?,
+                    None => vec!["utf-8".to_string()],
+                },
+            };
             Ok(ByteSearchMode::Text {
                 pattern,
                 encodings,
@@ -1804,9 +1935,8 @@ fn session_export(service: &CoreService, req: &Value) -> Result<Value, ServiceEr
     let sid = session_source_id(req);
     // N-20 / N-30: wait for SHA-256 readiness by default (callers may opt out with
     // `wait_hash: false` or bound waiting via `hash_timeout_secs`).
-    let wait_hash = session_bool(req, &["wait_hash", "waitHash"]).unwrap_or(true);
-    let timeout_secs =
-        session_lookup(req, &["hash_timeout_secs", "hashTimeoutSecs"]).and_then(|v| v.as_u64());
+    let wait_hash = session_bool_strict(req, &["wait_hash", "waitHash"])?.unwrap_or(true);
+    let timeout_secs = session_u64_strict(req, &["hash_timeout_secs", "hashTimeoutSecs"])?;
     if wait_hash {
         wait_hash_with_options(service, &sid, timeout_secs, false, true)?;
     }
@@ -1814,12 +1944,13 @@ fn session_export(service: &CoreService, req: &Value) -> Result<Value, ServiceEr
         .ok_or_else(|| ServiceError::InvalidArgument("export requires 'dataset'".to_string()))?;
     let out = session_string(req, &["out", "output_path"])
         .ok_or_else(|| ServiceError::InvalidArgument("export requires 'out'".to_string()))?;
-    let format =
-        parse_format_arg(&session_string(req, &["format"]).unwrap_or_else(|| "csv".to_string()))?;
-    let blob_mode = parse_blob_mode_arg(
-        &session_string(req, &["blob_mode"]).unwrap_or_else(|| "hex".to_string()),
+    let format = parse_format_arg(
+        &session_string_strict(req, &["format"])?.unwrap_or_else(|| "csv".to_string()),
     )?;
-    let filter = parse_session_filter(req);
+    let blob_mode = parse_blob_mode_arg(
+        &session_string_strict(req, &["blob_mode"])?.unwrap_or_else(|| "hex".to_string()),
+    )?;
+    let filter = parse_session_filter(req)?;
     let sort = parse_session_sort(session_lookup(req, &["sort"]))?;
     let tz_offset = session_tz_offset(req)?;
     let query_id = service.query(QueryRequest {
@@ -1842,9 +1973,10 @@ fn session_export(service: &CoreService, req: &Value) -> Result<Value, ServiceEr
         .export(&query_id, format.into_format(), options)
         .map_err(|err| {
             if !wait_hash && is_hash_not_ready_error(&err) {
-                ServiceError::InvalidArgument(format!(
-                    "{err}; call {{\"cmd\":\"wait_hash\"}} first or omit wait_hash:false"
-                ))
+                append_invalid_arg_hint(
+                    err,
+                    "call {\"cmd\":\"wait_hash\"} first or omit wait_hash:false",
+                )
             } else {
                 err
             }
@@ -1862,7 +1994,7 @@ fn session_info(service: &CoreService, req: &Value) -> Result<Value, ServiceErro
     let sid = session_source_id(req);
     // Default to waiting for a clean final hash state; explicit
     // `wait_hash: false` returns the current snapshot without blocking.
-    let hash_status = if session_bool(req, &["wait_hash", "waitHash"]).unwrap_or(true) {
+    let hash_status = if session_bool_strict(req, &["wait_hash", "waitHash"])?.unwrap_or(true) {
         service.wait_hash(&sid)?
     } else {
         service.hash_status(&sid)?
@@ -1899,9 +2031,9 @@ fn session_search_log(service: &CoreService, req: &Value) -> Result<Value, Servi
     let sid = session_source_id(req);
     let query = session_string(req, &["query"])
         .ok_or_else(|| ServiceError::InvalidArgument("search_log requires 'query'".to_string()))?;
-    let is_regex = session_bool(req, &["is_regex", "regex"]).unwrap_or(false);
-    let ignore_case = session_bool(req, &["ignore_case"]).unwrap_or(false);
-    let strip_ansi = session_bool(req, &["strip_ansi"]).unwrap_or(true);
+    let is_regex = session_bool_strict(req, &["is_regex", "regex"])?.unwrap_or(false);
+    let ignore_case = session_bool_strict(req, &["ignore_case"])?.unwrap_or(false);
+    let strip_ansi = session_bool_strict(req, &["strip_ansi"])?.unwrap_or(true);
     let max_matches = session_u32_or(req, &["max_matches", "max_results"], 200)?;
     let result =
         service.search_log(&sid, &query, is_regex, ignore_case, strip_ansi, max_matches)?;
@@ -1915,8 +2047,8 @@ fn session_read_log_window(service: &CoreService, req: &Value) -> Result<Value, 
     })?;
     let before = session_u32_or(req, &["before"], 10)?;
     let after = session_u32_or(req, &["after"], 10)?;
-    let strip_ansi = session_bool(req, &["strip_ansi"]).unwrap_or(true);
-    let line_no = session_u64(req, &["line_no", "line_no_hint"]);
+    let strip_ansi = session_bool_strict(req, &["strip_ansi"])?.unwrap_or(true);
+    let line_no = session_u64_strict(req, &["line_no", "line_no_hint"])?;
     let resolved_line_no = resolve_read_log_line_no(service, &sid, offset, line_no, true)?;
     let lines = read_log_window_with_context(
         service,
@@ -1933,10 +2065,11 @@ fn session_read_log_window(service: &CoreService, req: &Value) -> Result<Value, 
 fn session_extract_strings(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
     let sid = session_source_id(req);
     let target = parse_session_target(req, &sid)?;
-    let encoding = session_string(req, &["encoding"]).unwrap_or_else(|| "utf-8".to_string());
+    let encoding =
+        session_string_strict(req, &["encoding"])?.unwrap_or_else(|| "utf-8".to_string());
     let min_len = session_u32_or(req, &["min_len"], 4)?;
     let max_results = session_u32_or(req, &["max_results"], 500)?;
-    let start_offset = session_u64(req, &["start_offset"]).unwrap_or(0);
+    let start_offset = session_u64_strict(req, &["start_offset"])?.unwrap_or(0);
     let max_scan_bytes = session_u32_or(req, &["max_scan_bytes"], DEFAULT_EXTRACT_SCAN_BYTES)?;
     let strings = service.extract_strings(
         &target,
@@ -2692,7 +2825,7 @@ mod tests {
         let mut opened = Vec::new();
         let mut send = |request: Value| -> Value {
             let line = request.to_string();
-            match process_session_line(&service, &open_options, &mut opened, &line) {
+            match process_session_line(&service, &open_options, false, &mut opened, &line) {
                 Some(SessionLineOutcome::Response(response)) => response,
                 Some(SessionLineOutcome::Quit(_)) => panic!("unexpected quit response"),
                 None => panic!("unexpected empty response"),
@@ -2832,7 +2965,7 @@ mod tests {
         let mut opened = Vec::new();
         let mut send = |request: Value| -> Value {
             let line = request.to_string();
-            match process_session_line(&service, &open_options, &mut opened, &line) {
+            match process_session_line(&service, &open_options, false, &mut opened, &line) {
                 Some(SessionLineOutcome::Response(response)) => response,
                 Some(SessionLineOutcome::Quit(_)) => panic!("unexpected quit response"),
                 None => panic!("unexpected empty response"),
@@ -2940,5 +3073,419 @@ mod tests {
         assert!(!is_hash_not_ready_error(&ServiceError::Io(
             "permission denied".to_string()
         )));
+
+        // N-43: Ensure error hint appending never duplicates `invalid argument:` prefix.
+        let wrapped = append_invalid_arg_hint(
+            ServiceError::InvalidArgument("SHA-256 哈希校验尚未完成".to_string()),
+            "re-run without --no-wait-hash",
+        );
+        let rendered = wrapped.to_string();
+        assert_eq!(
+            rendered.matches("invalid argument:").count(),
+            1,
+            "unexpected duplicate prefix in: {rendered}"
+        );
+    }
+
+    #[test]
+    fn n45_session_fast_close_applies_to_quit_eof_and_default_close() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdbv_cli_n45_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sample.sqlite");
+        write_minimal_sqlite_db(&db_path);
+        let work_dir = dir.join("service");
+        let service = CoreService::new(Some(work_dir.clone())).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+
+        // 1) Explicit quit with fast_close=true closes remaining source via close_fast_on_exit
+        let input_quit = format!(
+            "{}\n{}\n",
+            serde_json::json!({"id": 1, "cmd": "open", "path": db_path.to_string_lossy()}),
+            serde_json::json!({"id": 2, "cmd": "quit"}),
+        );
+        let mut out_quit = Vec::new();
+        run_jsonl_session_stream(
+            &service,
+            &open_options,
+            true,
+            input_quit.as_bytes(),
+            &mut out_quit,
+        )
+        .unwrap();
+        assert!(service.list_sources().unwrap().is_empty());
+        let events = service.session_log(None).unwrap();
+        assert!(
+            events.iter().any(|ev| ev.kind == "close_fast_skip_rehash"),
+            "expected close_fast_skip_rehash event on quit with fast_close=true, got: {events:?}"
+        );
+
+        // 2) EOF without quit with fast_close=true also uses fast close
+        let service_eof = CoreService::new(Some(dir.join("service_eof"))).unwrap();
+        let input_eof = format!(
+            "{}\n",
+            serde_json::json!({"id": 1, "cmd": "open", "path": db_path.to_string_lossy()}),
+        );
+        let mut out_eof = Vec::new();
+        run_jsonl_session_stream(
+            &service_eof,
+            &open_options,
+            true,
+            input_eof.as_bytes(),
+            &mut out_eof,
+        )
+        .unwrap();
+        assert!(service_eof.list_sources().unwrap().is_empty());
+        let events_eof = service_eof.session_log(None).unwrap();
+        assert!(
+            events_eof
+                .iter()
+                .any(|ev| ev.kind == "close_fast_skip_rehash"),
+            "expected close_fast_skip_rehash event on EOF with fast_close=true, got: {events_eof:?}"
+        );
+
+        // 3) Default close inside session inherits global fast_close=true, explicit fast:false overrides
+        let mut opened = Vec::new();
+        let open_res = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({"id": 1, "cmd": "open", "path": db_path.to_string_lossy()})
+                .to_string(),
+        );
+        let sid = match open_res {
+            Some(SessionLineOutcome::Response(v)) => {
+                v["result"]["id"].as_str().unwrap().to_string()
+            }
+            _ => panic!("expected open response"),
+        };
+        let close_default = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({"id": 2, "cmd": "close", "source_id": sid}).to_string(),
+        );
+        match close_default {
+            Some(SessionLineOutcome::Response(v)) => {
+                assert_eq!(v["ok"], true);
+                assert_eq!(v["result"]["fast"], true);
+            }
+            _ => panic!("expected close response"),
+        }
+        let open_res2 = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({"id": 3, "cmd": "open", "path": db_path.to_string_lossy()})
+                .to_string(),
+        );
+        let sid2 = match open_res2 {
+            Some(SessionLineOutcome::Response(v)) => {
+                v["result"]["id"].as_str().unwrap().to_string()
+            }
+            _ => panic!("expected open response"),
+        };
+        let close_override = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({"id": 4, "cmd": "close", "source_id": sid2, "fast": false})
+                .to_string(),
+        );
+        match close_override {
+            Some(SessionLineOutcome::Response(v)) => {
+                assert_eq!(v["ok"], true);
+                assert_eq!(v["result"]["fast"], false);
+            }
+            _ => panic!("expected close response"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n46_session_rejects_invalid_filter_and_cursor_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdbv_cli_n46_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sample.sqlite");
+        write_minimal_sqlite_db(&db_path);
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+        let mut opened = Vec::new();
+        let mut send = |request: Value| -> Value {
+            match process_session_line(
+                &service,
+                &open_options,
+                true,
+                &mut opened,
+                &request.to_string(),
+            ) {
+                Some(SessionLineOutcome::Response(v)) => v,
+                other => panic!(
+                    "expected response, got {:?}",
+                    other.as_ref().map(|_| "non-response")
+                ),
+            }
+        };
+
+        let open_resp = send(serde_json::json!({
+            "id": 1,
+            "cmd": "open",
+            "path": db_path.to_string_lossy(),
+        }));
+        let sid = open_resp["result"]["id"].as_str().unwrap().to_string();
+
+        // filter: 123 must fail
+        let bad_filter_num = send(serde_json::json!({
+            "id": 2,
+            "cmd": "rows",
+            "source_id": sid,
+            "dataset": "notes",
+            "filter": 123,
+        }));
+        assert_eq!(bad_filter_num["ok"], false);
+
+        // filter array with non-string element must fail (no silent drop)
+        let bad_filter_arr = send(serde_json::json!({
+            "id": 3,
+            "cmd": "rows",
+            "source_id": sid,
+            "dataset": "notes",
+            "filter": ["id >= 1", 999],
+        }));
+        assert_eq!(bad_filter_arr["ok"], false);
+
+        // filter: null is allowed (means unfiltered)
+        let null_filter = send(serde_json::json!({
+            "id": 4,
+            "cmd": "rows",
+            "source_id": sid,
+            "dataset": "notes",
+            "filter": Value::Null,
+        }));
+        assert_eq!(null_filter["ok"], true);
+
+        // export with filter: 123 must fail and NOT create the output file
+        let out_path = dir.join("should_not_exist.csv");
+        let bad_export = send(serde_json::json!({
+            "id": 5,
+            "cmd": "export",
+            "source_id": sid,
+            "dataset": "notes",
+            "out": out_path.to_string_lossy(),
+            "filter": 123,
+        }));
+        assert_eq!(bad_export["ok"], false);
+        assert!(
+            !out_path.exists(),
+            "export with invalid filter must not write output file"
+        );
+
+        // cursor: 123 / {} / [] / "" must fail; null is allowed
+        for bad_cursor in [
+            serde_json::json!(123),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!(""),
+        ] {
+            let resp = send(serde_json::json!({
+                "id": 6,
+                "cmd": "rows",
+                "source_id": sid,
+                "dataset": "notes",
+                "cursor": bad_cursor,
+            }));
+            assert_eq!(resp["ok"], false, "expected error for bad cursor");
+        }
+        let null_cursor = send(serde_json::json!({
+            "id": 7,
+            "cmd": "rows",
+            "source_id": sid,
+            "dataset": "notes",
+            "cursor": Value::Null,
+        }));
+        assert_eq!(null_cursor["ok"], true);
+
+        let _ = send(serde_json::json!({
+            "id": 8,
+            "cmd": "close",
+            "source_id": sid,
+            "fast": true,
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n47_session_rejects_invalid_bool_string_u64_and_encodings_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdbv_cli_n47_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("case.txt");
+        std::fs::write(&log_path, "alpha beta\nGamma Delta\nplain line\n").unwrap();
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+        let mut opened = Vec::new();
+        let mut send = |request: Value| -> Value {
+            match process_session_line(
+                &service,
+                &open_options,
+                true,
+                &mut opened,
+                &request.to_string(),
+            ) {
+                Some(SessionLineOutcome::Response(v)) => v,
+                other => panic!(
+                    "expected response, got {:?}",
+                    other.as_ref().map(|_| "non-response")
+                ),
+            }
+        };
+
+        // Invalid boolean on open must fail
+        let bad_open = send(serde_json::json!({
+            "id": 1,
+            "cmd": "open",
+            "path": log_path.to_string_lossy(),
+            "zero_copy": "true",
+        }));
+        assert_eq!(bad_open["ok"], false);
+
+        let open_resp = send(serde_json::json!({
+            "id": 2,
+            "cmd": "open",
+            "path": log_path.to_string_lossy(),
+        }));
+        let sid = open_resp["result"]["id"].as_str().unwrap().to_string();
+
+        // search_log invalid bools must fail instead of silently returning 0 hits
+        for req in [
+            serde_json::json!({"id": 3, "cmd": "search_log", "source_id": sid, "query": "ALPHA", "ignore_case": "true"}),
+            serde_json::json!({"id": 4, "cmd": "search_log", "source_id": sid, "query": "ALPHA", "ignore_case": 1}),
+            serde_json::json!({"id": 5, "cmd": "search_log", "source_id": sid, "query": "^Gamma", "is_regex": "true"}),
+            serde_json::json!({"id": 6, "cmd": "search_log", "source_id": sid, "query": "alpha", "strip_ansi": "false"}),
+        ] {
+            let resp = send(req);
+            assert_eq!(resp["ok"], false, "expected error for invalid bool: {resp}");
+        }
+
+        // Valid boolean still works and matches case-insensitively
+        let ok_search = send(serde_json::json!({
+            "id": 7,
+            "cmd": "search_log",
+            "source_id": sid,
+            "query": "ALPHA",
+            "ignore_case": true,
+            "strip_ansi": Value::Null,
+        }));
+        assert_eq!(ok_search["ok"], true);
+        assert_eq!(ok_search["result"]["total_matches"], 1);
+
+        // read_log_window invalid strip_ansi / line_no
+        assert_eq!(
+            send(
+                serde_json::json!({"id": 8, "cmd": "read_log_window", "source_id": sid, "offset": 0, "strip_ansi": "false"})
+            )["ok"],
+            false
+        );
+        assert_eq!(
+            send(
+                serde_json::json!({"id": 9, "cmd": "read_log_window", "source_id": sid, "offset": 0, "line_no": "1"})
+            )["ok"],
+            false
+        );
+
+        // extract_strings invalid encoding / start_offset
+        assert_eq!(
+            send(
+                serde_json::json!({"id": 10, "cmd": "extract_strings", "source_id": sid, "target": "main", "encoding": 123})
+            )["ok"],
+            false
+        );
+        assert_eq!(
+            send(
+                serde_json::json!({"id": 11, "cmd": "extract_strings", "source_id": sid, "target": "main", "start_offset": "0"})
+            )["ok"],
+            false
+        );
+
+        // info / export invalid wait_hash / hash_timeout_secs
+        assert_eq!(
+            send(
+                serde_json::json!({"id": 12, "cmd": "info", "source_id": sid, "wait_hash": "false"})
+            )["ok"],
+            false
+        );
+        assert_eq!(
+            send(
+                serde_json::json!({"id": 13, "cmd": "export", "source_id": sid, "dataset": "text:lines", "out": dir.join("nope.csv").to_string_lossy(), "wait_hash": "false"})
+            )["ok"],
+            false
+        );
+        assert_eq!(
+            send(
+                serde_json::json!({"id": 14, "cmd": "export", "source_id": sid, "dataset": "text:lines", "out": dir.join("nope2.csv").to_string_lossy(), "hash_timeout_secs": "5"})
+            )["ok"],
+            false
+        );
+
+        // encodings array with non-string element must fail (no silent filter_map drop)
+        assert!(parse_encodings_value(&serde_json::json!(["utf-8", 123])).is_err());
+        assert!(parse_encodings_value(&serde_json::json!(["utf-8", ""])).is_err());
+        assert!(parse_encodings_value(&serde_json::json!([])).is_err());
+        assert!(parse_encodings_value(&serde_json::json!(123)).is_err());
+        assert_eq!(
+            parse_encodings_value(&serde_json::json!(["utf-8", "utf-16le"])).unwrap(),
+            vec!["utf-8", "utf-16le"]
+        );
+
+        // close with invalid fast keeps source open in `opened` and service
+        assert_eq!(
+            send(serde_json::json!({"id": 15, "cmd": "close", "source_id": sid, "fast": "yes"}))
+                ["ok"],
+            false
+        );
+        assert_eq!(service.list_sources().unwrap().len(), 1);
+
+        let _ = send(serde_json::json!({"id": 16, "cmd": "close", "source_id": sid, "fast": true}));
+        assert!(opened.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

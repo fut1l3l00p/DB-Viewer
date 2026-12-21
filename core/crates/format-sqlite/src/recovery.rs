@@ -1227,9 +1227,12 @@ fn parse_overwritten_freeblock_record(
             let value = f64::from_be_bytes(raw);
             if value.is_normal() && value.abs() >= 1e-12 && value.abs() <= 1e15 {
                 let hex: String = data.iter().map(|b| format!("{b:02X}")).collect();
+                // N-38: Without declared column affinity in this carving path, an 8-byte
+                // payload may originate from REAL, INTEGER (e.g. 2^62), or BLOB. Place raw hex
+                // first and explicitly mark the type ambiguity so reports never assert REAL.
                 return Some(vec![RecoveredRecordField {
                     name: col_name,
-                    value: format!("{value} (raw 8B: 0x{hex})"),
+                    value: format!("0x{hex} (possible REAL {value}; header overwritten)"),
                 }]);
             }
         }
@@ -1245,10 +1248,11 @@ fn parse_overwritten_freeblock_record(
 /// decoded with the overwritten-header parser and `rowid = -1`.
 ///
 /// Forensic boundary: for a single-column record whose leading bytes were
-/// overwritten by SQLite's 4-byte freeblock header, the entire record header
-/// and serial type are gone. Such spans cannot be reliably typed and remain
-/// fragment-only (or are skipped when they could only be decoded as binary
-/// REAL payloads), preventing fabricated structured records.
+/// overwritten by SQLite's 4-byte freeblock header, the record header and
+/// serial type are gone. `parse_overwritten_freeblock_record` recovers clean
+/// printable UTF-8 TEXT first, and for exact 8-byte normal IEEE-754 payloads
+/// outputs raw hex plus an explicit `(possible REAL ...; header overwritten)`
+/// ambiguity marker because INTEGER/BLOB payloads share the same byte layout.
 fn carve_freeblock_records(
     fb_slice: &[u8],
     fb_start_offset: u64,
@@ -2762,8 +2766,22 @@ mod tests {
         let real_recs = carve_freeblock_records(&real_body, 8192, &real_cols, None, 4096, None);
         assert_eq!(real_recs.len(), 1);
         assert_eq!(real_recs[0].rowid, -1);
-        assert!(real_recs[0].fields[0].value.contains("123.456"));
-        assert!(real_recs[0].fields[0].value.contains("raw 8B: 0x"));
+        assert!(real_recs[0].fields[0].value.starts_with("0x"));
+        assert!(real_recs[0].fields[0]
+            .value
+            .contains("possible REAL 123.456"));
+        assert!(real_recs[0].fields[0].value.contains("header overwritten"));
+
+        // N-38: 8-byte INTEGER (2^62 = 0x4000000000000000) / BLOB must preserve raw hex first
+        // with an explicit ambiguity marker rather than asserting float `2`.
+        let int_cols = vec!["n".to_string()];
+        let two_pow_62 = 0x4000_0000_0000_0000u64.to_be_bytes();
+        let int_recs = carve_freeblock_records(&two_pow_62, 16_384, &int_cols, None, 4096, None);
+        assert_eq!(int_recs.len(), 1);
+        assert_eq!(
+            int_recs[0].fields[0].value,
+            "0x4000000000000000 (possible REAL 2; header overwritten)"
+        );
 
         // N-35: 8-byte printable ASCII text whose high bytes form a normal float exponent
         // must be recovered as TEXT, never misclassified as REAL.

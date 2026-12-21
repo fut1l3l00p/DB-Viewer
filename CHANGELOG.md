@@ -2,13 +2,37 @@
 
 All notable changes to ForensicDB Viewer are documented in this file.
 
+## [Unreleased]
+
+### 复审追加八修复（2026-12-21：`N-47`）
+
+- **N-47（session 布尔/字符串/数值/编码等可选参数严格类型校验）**：`cli/src/main.rs` 新增 `session_bool_strict`、`session_string_strict`、`session_u64_strict` 与 `value_bool_strict`，并将 `parse_encodings_value` 改为 `Result<Vec<String>, ServiceError>`；接入 `open`、`open_sqlcipher`、`close`（校验失败前不从 `opened` 移除源）、`export`、`info`、`search` 简写、`search_log`、`read_log_window` 与 `extract_strings`，仅缺省或 `null` 视为未提供，避免 `ignore_case: "true"`、`is_regex: "true"`、`encodings: ["utf-8", 123]` 等被静默忽略。新增 `n47_session_rejects_invalid_bool_string_u64_and_encodings_types` 单测。
+
+### 复审追加七修复（2026-12-20：`N-44` ~ `N-46`）
+
+- **N-44（弹窗外框尺寸与名义矩形严格对齐，修复垂直边/角缩放失效）**：`desktop-egui/src/modals.rs` 新增 `show_fixed_modal_shell`：在 egui 0.38.1 `Window` 内部固定容器大小并用 `allocate_space` + 裁剪子 `Ui`（`new_child`）隔离 body（表单类弹窗加受限 `ScrollArea::vertical().auto_shrink([false, false])`），确保无论短内容/高内容/滚动内容，实际 `Window` 矩形均严格等于 `modal_rects` 中的目标矩形；Esc 提前返回同步清理 `modal_resize_drag`。新增 egui 无头回归测试 `n44_fixed_modal_shell_matches_target_rect_for_short_tall_and_scroll_content`。
+- **N-45（CLI `--fast-close` 透传至 session `quit`/EOF 与默认 `close`）**：`cli/src/main.rs` 将 `cli.fast_close` 传入 `run_jsonl_session` / `run_jsonl_session_stream` 与 `process_session_line`，`quit`/EOF 退出清理与未显式指定 `fast`/`verify_on_close` 的 `close` 均遵循该标志（完整校验路径向 `stderr` 输出提示）。新增 `n45_session_fast_close_applies_to_quit_eof_and_default_close` 单测。
+- **N-46（session `filter`/`cursor` 严格类型校验）**：`cli/src/main.rs` 将 `parse_session_filter` 改为 `Result<Option<String>, ServiceError>` 并新增 `parse_session_cursor`，拒绝非字符串/非数组、含非字符串元素的 `filter` 以及非字符串/空字符串 `cursor`（仅缺省或 `null` 视为未提供），防止畸形 `filter` 被静默忽略而导出未过滤全集。新增 `n46_session_rejects_invalid_filter_and_cursor_types` 单测。
+
+### 复审追加六修复（2026-12-20：`N-38` ~ `N-43`）
+
+- **N-38（单列被覆盖 Freeblock 8B 数值类型歧义标注）**：`format-sqlite/src/recovery.rs` 在无列声明类型信息时将非文本 8 字节载荷格式化为 `0x{hex} (possible REAL {value}; header overwritten)`（原始 hex 置前并显式标注歧义，不再把 `INTEGER 2^62` / `BLOB` 断言为浮点 `2`）；补充单测。
+- **N-39（CLI / session 快速关闭选项与退出校验提示）**：`cli/src/main.rs` 新增全局 `--fast-close`（别名 `--no-verify-on-close`），session `close` 支持 `fast: true` / `verify_on_close: false`；非 JSON 模式或 `--progress` 下退出执行完整校验前向 `stderr` 输出提示。
+- **N-40（弹窗四边/四角独立缩放基础逻辑）**：`desktop-egui/src/{state,modals}.rs` 替换 `pivot + current_pos` 方案为 `modal_rects` + `.fixed_pos/.fixed_size/.resizable(false)/.movable(false)` + 自绘 8 向边缘/角落拖拽缩放，对侧边缘严格锚定（实际窗口尺寸对齐问题已在上方 `N-44` 修复）；新增 `n40_modal_resize_anchors_opposite_edge_on_all_four_sides` 单测。
+- **N-41（CI 双平台修复与 Release Windows 门禁）**：
+  - `.github/workflows/ci.yml` 与 `release.yml` 将 `EmbarkStudios/cargo-deny-action` 升级至 `v2.1.5`（`bb119f768ea239e765aeaef5769558d4f21213aa`），修复 Ubuntu `cargo-deny` 无法解析 `CVSS:4.0`（`RUSTSEC-2026-0024`）的问题。
+  - `core-app/src/lib.rs` 将 `v3_05_plugin_host_sqlite_query_slow_sql_is_interrupted_by_deadline` 的 RPC 超时放宽至 `3000ms`（总耗时断言 `< 8s`），避免 Windows CI Python 进程启动耗时抢占内层 `host.sqlite.query` 超时。
+  - `.github/workflows/release.yml` 新增 `verify-windows` job 并纳入 `build-windows` 的 `needs` 门禁。
+- **N-42（文档与注释一致性）**：同步 `AGENTS.md` 当前阶段至 `v0.3.4`；修正 `CHANGELOG.md` 中 `N-01` 已提交/打标签状态、`README.md` 标题描述与 `recovery.rs` 单列恢复边界注释。
+- **N-43（消除 `InvalidArgument` 重复前缀）**：`cli/src/main.rs` 新增 `append_invalid_arg_hint` 直接向内部 message 追加提示，不再产生 `invalid argument: invalid argument:`。
+
 ## [0.3.4] - 2026-12-20
 
-基于 2026-12-19 ~ 2026-12-20 多轮复审审计汇总（`N-01` ~ `N-37`）完成纯 Rust `egui` 桌面端重构加固、恢复引擎增强、流式分页与 CLI 导出可靠性闭环，版本号升级为 `0.3.4`：
+基于 2026-12-19 ~ 2026-12-20 多轮复审审计汇总（`N-01` ~ `N-37`）完成纯 Rust `egui` 桌面端重构加固、恢复引擎增强、流式分页与 CLI 导出可靠性改进，版本号升级为 `0.3.4`（注：`N-35`~`N-37` 的追加残余已于上方 `[Unreleased]` 的 `N-38`~`N-43` 跟进修复）：
 
 ### 修复（Fixed）
 
-- **N-01（交付 / 版本控制准备）**：在 `.gitignore` 中忽略 `spikes/*/Cargo.lock`；保留根 `Cargo.lock` 与 `core/crates/napi-bridge/Cargo.lock`、以及新增源码（`core/crates/desktop-egui/`、`core/crates/format-text/src/recycle_bin.rs`、`desktop/src/components/{AliasDrawer,ErrorBoundary,LogSearchBar}.tsx`、`rust-toolchain.toml`）处于待纳入跟踪状态（未执行 `git add` / `commit` / `push` / `tag`）。
+- **N-01（交付 / 版本控制准备）**：在 `.gitignore` 中忽略 `spikes/*/Cargo.lock`；根 `Cargo.lock`、`core/crates/napi-bridge/Cargo.lock` 及新增源码（`core/crates/desktop-egui/`、`core/crates/format-text/src/recycle_bin.rs`、`desktop/src/components/{AliasDrawer,ErrorBoundary,LogSearchBar}.tsx`、`rust-toolchain.toml`）均已于 `e0a9ca2` 纳入版本控制并打标签 `v0.3.4`。
 - **N-02（零拷贝 WAL-only 表映射）**：
   - `format-sqlite` 新增 `build_page_table_map_with_pk`，在存在 committed WAL overlay 时直接叠加解析页 1 `sqlite_master`（支持 `0x0d` / `0x05` 页及受限溢出链）及 `CREATE TABLE` 列名与单列 `INTEGER PRIMARY KEY` 信息，避免零拷贝 `MainOnly` 模式下 WAL-only 表丢失表名与列名。
   - `core-app` 将 `build_page_table_map_with_pk` 接入恢复扫描。
@@ -129,7 +153,7 @@ All notable changes to ForensicDB Viewer are documented in this file.
 
 - **N-35（单列被覆盖 Freeblock 文本优先，修复 8B ASCII 误判 REAL）**：`format-sqlite/src/recovery.rs` 将单列兜底顺序改为先校验干净可打印 UTF-8 文本、再校验 8 字节正常有限非零 IEEE-754 BE `f64`，消除 `">abcdefg"` 等 8 字节文本被误标为浮点数的取证类型错误；补充单测断言。
 - **N-36（CLI `--no-wait-hash` 中文错误提示与失败路径快速关闭）**：`cli/src/main.rs` 新增 `is_hash_not_ready_error` 同时匹配中文「哈希校验尚未完成」与英文 `hash`；命令返回错误（如 `--hash-timeout 0` / `--no-wait-hash`）时改用 `close_fast_on_exit`，避免退出路径再次阻塞于后台哈希等待与全量重哈希。
-- **N-37（弹窗四边缩放与拖动位置约束一致性）**：`desktop-egui/src/modals.rs` 在 `.movable(false)` 下显式设置 `.pivot(Align2::CENTER_CENTER)` 以保持四边均可缩放；手动位置钳制改为基于实际渲染尺寸并与 `constrain_to(work_area)` 对齐，消除拖至边界反向拖回时的死区。
+- **N-37（弹窗位置钳制与拖动基线）**：`desktop-egui/src/modals.rs` 改用自定义头部拖动与与 `work_area` 对齐的边界钳制（注：`pivot + current_pos` 缩放副作用已于 `N-40` 彻底替换为自绘 8 向独立缩放）。
 
 ### 验证基线
 
@@ -147,4 +171,4 @@ All notable changes to ForensicDB Viewer are documented in this file.
 - egui GUI 实际窗口鼠标/键盘/IME 与退出交互人工测试（待本地同步后实测）。
 - `ExportResult.sha256` 落盘实算回填、CLI `search --regex --ignore-case` 前置 `(?i)` 语义优化（本轮未选入，留待后续评估）。
 - `desktop/src/api.ts` demo `searchLog` 返回对象补齐 `truncated_lines: 0`（当前通过可选类型兼容）。
-- `N-01` 的最终 `git add` / `git commit` 与版本号升级 `0.3.4` 须待用户验收通过并明确授权后执行。
+- `N-01` 已于提交 `e0a9ca2` 与标签 `v0.3.4` 完成本地与远端发布。

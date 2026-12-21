@@ -6031,7 +6031,7 @@ import time; time.sleep(10)
                 "slow-sql-plugin",
                 "run",
                 serde_json::json!({ "db": db_path.to_string_lossy() }),
-                Duration::from_millis(900),
+                Duration::from_millis(3000),
             )
             .unwrap_err();
         let msg = err.to_string();
@@ -6040,7 +6040,7 @@ import time; time.sleep(10)
             "expected timeout specifically during host.sqlite.query, got: {msg}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(4),
+            started.elapsed() < Duration::from_secs(8),
             "plugin slow host.sqlite.query + fast cleanup took too long: {:?}",
             started.elapsed()
         );

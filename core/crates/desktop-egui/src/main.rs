@@ -722,4 +722,63 @@ mod tests {
             (false, None, None)
         );
     }
+
+    #[test]
+    fn n40_modal_resize_anchors_opposite_edge_on_all_four_sides() {
+        use crate::modals::apply_modal_resize;
+        use crate::state::ModalResizeEdge;
+        use eframe::egui::{pos2, vec2, Rect};
+
+        let work = Rect::from_min_max(pos2(10.0, 50.0), pos2(1200.0, 800.0));
+        let start = Rect::from_min_max(pos2(400.0, 200.0), pos2(800.0, 500.0));
+        let min_sz = vec2(300.0, 200.0);
+
+        // Left edge expands left while right stays strictly at 800
+        let r_left =
+            apply_modal_resize(start, ModalResizeEdge::Left, vec2(-80.0, 0.0), work, min_sz);
+        assert_eq!(r_left.left(), 320.0);
+        assert_eq!(r_left.right(), 800.0);
+        assert_eq!(r_left.top(), 200.0);
+        assert_eq!(r_left.bottom(), 500.0);
+
+        // Right edge expands right while left stays strictly at 400 (no symmetric drift)
+        let r_right = apply_modal_resize(
+            start,
+            ModalResizeEdge::Right,
+            vec2(100.0, 0.0),
+            work,
+            min_sz,
+        );
+        assert_eq!(r_right.left(), 400.0);
+        assert_eq!(r_right.right(), 900.0);
+
+        // Top edge expands up while bottom stays strictly at 500
+        let r_top = apply_modal_resize(start, ModalResizeEdge::Top, vec2(0.0, -60.0), work, min_sz);
+        assert_eq!(r_top.top(), 140.0);
+        assert_eq!(r_top.bottom(), 500.0);
+
+        // Bottom edge expands down while top stays strictly at 200
+        let r_bot = apply_modal_resize(
+            start,
+            ModalResizeEdge::Bottom,
+            vec2(0.0, 90.0),
+            work,
+            min_sz,
+        );
+        assert_eq!(r_bot.top(), 200.0);
+        assert_eq!(r_bot.bottom(), 590.0);
+
+        // Corner respects min size
+        let r_min = apply_modal_resize(
+            start,
+            ModalResizeEdge::TopLeft,
+            vec2(500.0, 500.0),
+            work,
+            min_sz,
+        );
+        assert_eq!(r_min.width(), 300.0);
+        assert_eq!(r_min.height(), 200.0);
+        assert_eq!(r_min.right(), 800.0);
+        assert_eq!(r_min.bottom(), 500.0);
+    }
 }

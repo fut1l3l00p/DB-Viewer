@@ -10,7 +10,7 @@ use forensic_db_service::{BlobExportMode, ExportFormat, HashState, RawTarget, Sq
 
 use crate::state::{
     format_cell_short, normalize_sqlcipher_key, recovery_fragment_target, ForensicApp, ModalKind,
-    TIMEZONE_OPTIONS,
+    ModalResizeEdge, TIMEZONE_OPTIONS,
 };
 use crate::theme::{
     apply_visuals, glass_card_frame, glass_modal_shell_frame, ThemeConfig, ThemePreset,
@@ -24,6 +24,7 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut ForensicApp) {
         && !ctx.egui_wants_keyboard_input()
         && ctx.input(|i| i.key_pressed(egui::Key::Escape))
     {
+        app.modal_resize_drag = None;
         if app.active_modal == Some(ModalKind::ByteSearch) {
             app.cancel_and_reset_byte_search();
         }
@@ -60,53 +61,156 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut ForensicApp) {
     );
     let clamped_w = default_size.x.min(work_area.width() - 16.0);
     let clamped_h = default_size.y.min(work_area.height() - 16.0);
-    let modal_id = egui::Id::NULL.with(("fdbv_modal", modal.id_str()));
-    // N-37: Use the actual last-rendered window size (if known) and CENTER_CENTER pivot so
-    // (a) all 4 resize edges remain enabled even with `.movable(false)`, and
-    // (b) manual position clamping matches `constrain_to(work_area)` with zero drag dead zone.
-    let known_size = ctx
-        .memory(|m| m.area_rect(modal_id))
-        .map(|r| r.size())
-        .unwrap_or(Vec2::new(clamped_w, clamped_h));
-    let clamp_center = |c: Pos2, sz: Vec2| -> Pos2 {
-        let half_w = (sz.x * 0.5).min(work_area.width() * 0.5);
-        let half_h = (sz.y * 0.5).min(work_area.height() * 0.5);
-        Pos2::new(
-            c.x.clamp(work_area.left() + half_w, work_area.right() - half_w),
-            c.y.clamp(work_area.top() + half_h, work_area.bottom() - half_h),
-        )
-    };
-    let modal_center = clamp_center(
-        app.modal_positions
-            .get(modal.id_str())
-            .copied()
-            .unwrap_or(work_area.center()),
-        known_size,
+    let min_size = Vec2::new(
+        360.0_f32.min(work_area.width()),
+        220.0_f32.min(work_area.height()),
     );
-    let mut drag_delta = Vec2::ZERO;
+    let default_rect = Rect::from_center_size(work_area.center(), Vec2::new(clamped_w, clamped_h));
+    let modal_id = egui::Id::NULL.with(("fdbv_modal", modal.id_str()));
 
+    let mut rect = app
+        .modal_rects
+        .get(modal.id_str())
+        .copied()
+        .unwrap_or(default_rect);
+    rect = clamp_modal_rect(rect, work_area, min_size);
+
+    // N-40: Custom 8-direction modal resizing along the outer perimeter so ALL 4 edges and
+    // 4 corners resize independently with the opposite edge anchored (zero symmetric drift).
+    let (pointer_pos, primary_pressed, primary_down) = ctx.input(|i| {
+        (
+            i.pointer.interact_pos().or(i.pointer.hover_pos()),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+        )
+    });
+    if let Some((edge, start_pos, start_rect)) = app.modal_resize_drag {
+        if primary_down {
+            if let Some(pos) = pointer_pos {
+                rect = apply_modal_resize(start_rect, edge, pos - start_pos, work_area, min_size);
+                app.modal_rects.insert(modal.id_str(), rect);
+            }
+            ctx.set_cursor_icon(modal_resize_cursor(edge));
+        } else {
+            app.modal_resize_drag = None;
+        }
+    } else if let Some(pos) = pointer_pos {
+        if let Some(edge) = hit_test_modal_resize_edge(rect, pos) {
+            ctx.set_cursor_icon(modal_resize_cursor(edge));
+            if primary_pressed {
+                app.modal_resize_drag = Some((edge, pos, rect));
+            }
+        }
+    }
     let active_source_name = app.active_source().map(|s| s.name.clone());
     let header_fill = app.theme.surface_modal_header();
     let hairline_strong = app.theme.hairline_strong();
     let title_font_sz = app.theme.font_size + 1.0;
 
-    // Use `.title_bar(false)` + `.movable(false)` + `CENTER_CENTER` pivot with header-only
-    // dragging (N-33 / N-37) so:
-    // 1) egui's built-in gray Window header never bleeds through,
-    // 2) `WindowDrag::Anywhere` never hijacks table/content clicks or drags inside the modal, and
-    // 3) all 4 window edges remain resizable.
+    let subtitle = active_source_name.as_deref().filter(|_| {
+        matches!(
+            modal,
+            ModalKind::PageExplorer
+                | ModalKind::ByteSearch
+                | ModalKind::SqlConsole
+                | ModalKind::Export
+        )
+    });
+    // N-44: Form/short/unbounded modals use a vertical ScrollArea bound to the exact
+    // remaining body rect so short content stays centered and tall content scrolls instead
+    // of pushing the egui Window past `rect`. Modals that already host a full-height inner
+    // scroll view / virtualized table fill the exact clipped body rect directly.
+    let scroll_body = matches!(
+        modal,
+        ModalKind::SqlCipher
+            | ModalKind::Export
+            | ModalKind::Plugin
+            | ModalKind::Alias
+            | ModalKind::Appearance
+    );
+
+    let (_win_resp, close_clicked, drag_delta) = show_fixed_modal_shell(
+        ctx,
+        modal_id,
+        title,
+        subtitle,
+        rect,
+        glass_modal_shell_frame(&app.theme),
+        header_fill,
+        hairline_strong,
+        title_font_sz,
+        app.modal_resize_drag.is_some(),
+        scroll_body,
+        |ui| match modal {
+            ModalKind::PageExplorer => render_page_explorer(ctx, ui, app),
+            ModalKind::ByteSearch => render_byte_search(ctx, ui, app),
+            ModalKind::SqlConsole => render_sql_console(ctx, ui, app),
+            ModalKind::SqlCipher => render_sqlcipher_modal(ctx, ui, app),
+            ModalKind::Export => render_export_modal(ctx, ui, app),
+            ModalKind::Plugin => render_plugin_modal(ctx, ui, app),
+            ModalKind::Alias => render_alias_modal(ui, app),
+            ModalKind::SessionLog => render_session_log_modal(ctx, ui, app),
+            ModalKind::Appearance => render_appearance_modal(ctx, ui, app),
+        },
+    );
+    if close_clicked {
+        open = false;
+    }
+
+    if drag_delta != Vec2::ZERO {
+        let moved = clamp_modal_rect(rect.translate(drag_delta), work_area, min_size);
+        app.modal_rects.insert(modal.id_str(), moved);
+    } else if app.modal_rects.contains_key(modal.id_str()) {
+        app.modal_rects.insert(modal.id_str(), rect);
+    }
+
+    if !open {
+        app.modal_resize_drag = None;
+        if modal == ModalKind::ByteSearch {
+            app.cancel_and_reset_byte_search();
+        }
+        app.active_modal = None;
+    }
+}
+
+/// Renders a frameless custom-header modal whose outer window rect is strictly fixed to `rect`.
+///
+/// Workaround for egui 0.38.1 `Window` forcing `Resize::with_stroke(false)` + `resizable(false)`,
+/// which causes `Resize::end` to size the window from `last_content_size` instead of `.fixed_size`
+/// (N-44). Allocating the exact remaining body rect and isolating body layout in a clipped child
+/// UI guarantees that actual `response.rect` always equals `rect` regardless of content height.
+#[allow(clippy::too_many_arguments)]
+fn show_fixed_modal_shell(
+    ctx: &egui::Context,
+    modal_id: egui::Id,
+    title: &str,
+    subtitle: Option<&str>,
+    rect: Rect,
+    shell_frame: egui::Frame,
+    header_fill: Color32,
+    hairline_strong: Color32,
+    title_font_sz: f32,
+    is_resizing: bool,
+    scroll_body: bool,
+    body_fn: impl FnOnce(&mut egui::Ui),
+) -> (Option<egui::InnerResponse<Option<()>>>, bool, Vec2) {
+    let mut close_clicked = false;
+    let mut drag_delta = Vec2::ZERO;
+
     let win_resp = egui::Window::new(title)
         .id(modal_id)
         .title_bar(false)
         .movable(false)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .current_pos(modal_center)
-        .default_size(Vec2::new(clamped_w, clamped_h))
-        .constrain_to(work_area)
-        .frame(glass_modal_shell_frame(&app.theme))
-        .resizable(true)
+        .resizable(false)
         .collapsible(false)
+        .fixed_pos(rect.min)
+        .fixed_size(rect.size())
+        .frame(shell_frame)
         .show(ctx, |ui| {
+            ui.set_min_size(rect.size());
+            ui.set_max_size(rect.size());
+            ui.spacing_mut().item_spacing.y = 0.0;
+
             // Custom bright frosted ice-blue modal header bar
             let header_frame = egui::Frame::new()
                 .fill(header_fill)
@@ -130,16 +234,8 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut ForensicApp) {
                             .size(title_font_sz)
                             .color(TEXT_PRIMARY),
                     );
-                    if let Some(ref src_name) = active_source_name {
-                        if matches!(
-                            modal,
-                            ModalKind::PageExplorer
-                                | ModalKind::ByteSearch
-                                | ModalKind::SqlConsole
-                                | ModalKind::Export
-                        ) {
-                            ui.label(RichText::new(src_name).small().color(TEXT_MUTED));
-                        }
+                    if let Some(src_name) = subtitle {
+                        ui.label(RichText::new(src_name).small().color(TEXT_MUTED));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (close_rect, close_resp) =
@@ -176,14 +272,14 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut ForensicApp) {
                             x_stroke,
                         );
                         if close_resp.on_hover_text("关闭窗口 (Esc)").clicked() {
-                            open = false;
+                            close_clicked = true;
                         }
 
                         // Header-only drag handle occupying remaining space between title and × button
                         let drag_w = ui.available_width().max(24.0);
                         let (_drag_rect, drag_resp) =
                             ui.allocate_exact_size(Vec2::new(drag_w, 24.0), Sense::drag());
-                        if drag_resp.dragged() {
+                        if drag_resp.dragged() && !is_resizing {
                             drag_delta += drag_resp.drag_delta();
                         }
                     });
@@ -195,40 +291,140 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut ForensicApp) {
                 Stroke::new(1.0, hairline_strong),
             );
 
-            // Modal body container with comfortable inner padding
+            // Reserve the exact remaining body area so Window's `Resize::end` sees `rect.size()`,
+            // while isolating body layout in a clipped child UI so tall content never stretches it.
+            let body_h = (rect.height() - hr.height()).max(0.0);
+            let body_size = Vec2::new(rect.width(), body_h);
+            let (_, body_rect) = ui.allocate_space(body_size);
+            let inner_margin = 14.0_f32;
+            let inner_size = Vec2::new(
+                (body_size.x - inner_margin * 2.0).max(0.0),
+                (body_size.y - inner_margin * 2.0).max(0.0),
+            );
+
+            let mut body_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(body_rect)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
             egui::Frame::new()
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| match modal {
-                    ModalKind::PageExplorer => render_page_explorer(ctx, ui, app),
-                    ModalKind::ByteSearch => render_byte_search(ctx, ui, app),
-                    ModalKind::SqlConsole => render_sql_console(ctx, ui, app),
-                    ModalKind::SqlCipher => render_sqlcipher_modal(ctx, ui, app),
-                    ModalKind::Export => render_export_modal(ctx, ui, app),
-                    ModalKind::Plugin => render_plugin_modal(ctx, ui, app),
-                    ModalKind::Alias => render_alias_modal(ui, app),
-                    ModalKind::SessionLog => render_session_log_modal(ctx, ui, app),
-                    ModalKind::Appearance => render_appearance_modal(ctx, ui, app),
+                .inner_margin(egui::Margin::same(inner_margin as i8))
+                .show(&mut body_ui, |ui| {
+                    ui.set_min_size(inner_size);
+                    ui.set_max_size(inner_size);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    if scroll_body {
+                        ScrollArea::vertical()
+                            .id_salt(modal_id.with("body_scroll"))
+                            .auto_shrink([false, false])
+                            .max_width(inner_size.x)
+                            .max_height(inner_size.y)
+                            .show(ui, body_fn);
+                    } else {
+                        body_fn(ui);
+                    }
                 });
         });
 
-    let actual_size = win_resp
-        .as_ref()
-        .map(|r| r.response.rect.size())
-        .unwrap_or(known_size);
-    if drag_delta != Vec2::ZERO {
-        let next = clamp_center(modal_center + drag_delta, actual_size);
-        app.modal_positions.insert(modal.id_str(), next);
-    } else if app.modal_positions.contains_key(modal.id_str()) {
-        app.modal_positions
-            .insert(modal.id_str(), clamp_center(modal_center, actual_size));
-    }
+    (win_resp, close_clicked, drag_delta)
+}
 
-    if !open {
-        if modal == ModalKind::ByteSearch {
-            app.cancel_and_reset_byte_search();
-        }
-        app.active_modal = None;
+fn modal_resize_cursor(edge: ModalResizeEdge) -> egui::CursorIcon {
+    match edge {
+        ModalResizeEdge::Left | ModalResizeEdge::Right => egui::CursorIcon::ResizeHorizontal,
+        ModalResizeEdge::Top | ModalResizeEdge::Bottom => egui::CursorIcon::ResizeVertical,
+        ModalResizeEdge::TopLeft | ModalResizeEdge::BottomRight => egui::CursorIcon::ResizeNwSe,
+        ModalResizeEdge::TopRight | ModalResizeEdge::BottomLeft => egui::CursorIcon::ResizeNeSw,
     }
+}
+
+fn hit_test_modal_resize_edge(rect: Rect, pos: Pos2) -> Option<ModalResizeEdge> {
+    let outer = rect.expand(4.0);
+    if !outer.contains(pos) {
+        return None;
+    }
+    let inner = rect.shrink(6.0);
+    if inner.contains(pos) {
+        return None;
+    }
+    let corner = 12.0;
+    let left = (pos.x - rect.left()).abs() <= 6.0;
+    let right = (rect.right() - pos.x).abs() <= 6.0;
+    let top = (pos.y - rect.top()).abs() <= 6.0;
+    let bottom = (rect.bottom() - pos.y).abs() <= 6.0;
+    let c_left = pos.x - rect.left() <= corner;
+    let c_right = rect.right() - pos.x <= corner;
+    let c_top = pos.y - rect.top() <= corner;
+    let c_bottom = rect.bottom() - pos.y <= corner;
+
+    if c_top && c_left {
+        Some(ModalResizeEdge::TopLeft)
+    } else if c_top && c_right {
+        Some(ModalResizeEdge::TopRight)
+    } else if c_bottom && c_left {
+        Some(ModalResizeEdge::BottomLeft)
+    } else if c_bottom && c_right {
+        Some(ModalResizeEdge::BottomRight)
+    } else if left {
+        Some(ModalResizeEdge::Left)
+    } else if right {
+        Some(ModalResizeEdge::Right)
+    } else if top {
+        Some(ModalResizeEdge::Top)
+    } else if bottom {
+        Some(ModalResizeEdge::Bottom)
+    } else {
+        None
+    }
+}
+
+pub fn clamp_modal_rect(rect: Rect, work_area: Rect, min_size: Vec2) -> Rect {
+    let w = rect.width().clamp(min_size.x, work_area.width());
+    let h = rect.height().clamp(min_size.y, work_area.height());
+    let x = rect.min.x.clamp(
+        work_area.left(),
+        (work_area.right() - w).max(work_area.left()),
+    );
+    let y = rect.min.y.clamp(
+        work_area.top(),
+        (work_area.bottom() - h).max(work_area.top()),
+    );
+    Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
+}
+
+/// Apply an edge/corner resize keeping the opposite edge strictly anchored (N-40).
+pub fn apply_modal_resize(
+    start_rect: Rect,
+    edge: ModalResizeEdge,
+    delta: Vec2,
+    work_area: Rect,
+    min_size: Vec2,
+) -> Rect {
+    let mut left = start_rect.left();
+    let mut right = start_rect.right();
+    let mut top = start_rect.top();
+    let mut bottom = start_rect.bottom();
+
+    match edge {
+        ModalResizeEdge::Left | ModalResizeEdge::TopLeft | ModalResizeEdge::BottomLeft => {
+            left = (left + delta.x).clamp(work_area.left(), right - min_size.x);
+        }
+        ModalResizeEdge::Right | ModalResizeEdge::TopRight | ModalResizeEdge::BottomRight => {
+            right = (right + delta.x).clamp(left + min_size.x, work_area.right());
+        }
+        ModalResizeEdge::Top | ModalResizeEdge::Bottom => {}
+    }
+    match edge {
+        ModalResizeEdge::Top | ModalResizeEdge::TopLeft | ModalResizeEdge::TopRight => {
+            top = (top + delta.y).clamp(work_area.top(), bottom - min_size.y);
+        }
+        ModalResizeEdge::Bottom | ModalResizeEdge::BottomLeft | ModalResizeEdge::BottomRight => {
+            bottom = (bottom + delta.y).clamp(top + min_size.y, work_area.bottom());
+        }
+        ModalResizeEdge::Left | ModalResizeEdge::Right => {}
+    }
+    Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
 }
 
 fn render_page_explorer(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
@@ -1573,5 +1769,154 @@ fn render_appearance_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut For
     }
     if need_wallpaper_sync {
         app.sync_wallpaper_async(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_modal_rect(
+        ctx: &egui::Context,
+        modal_id: egui::Id,
+        target: Rect,
+        scroll_body: bool,
+        mut body_fn: impl FnMut(&mut egui::Ui),
+    ) -> Rect {
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0))),
+            ..Default::default()
+        };
+        let mut actual = Rect::NOTHING;
+        for _ in 0..2 {
+            let mut body_opt = Some(&mut body_fn);
+            let mut out = ctx.run_ui(raw_input.clone(), |ctx| {
+                let (win_resp, _, _) = show_fixed_modal_shell(
+                    ctx,
+                    modal_id,
+                    "测试弹窗",
+                    None,
+                    target,
+                    egui::Frame::new(),
+                    Color32::WHITE,
+                    Color32::GRAY,
+                    14.0,
+                    false,
+                    scroll_body,
+                    |ui| {
+                        if let Some(f) = body_opt.take() {
+                            f(ui);
+                        }
+                    },
+                );
+                if let Some(resp) = win_resp {
+                    actual = resp.response.rect;
+                }
+            });
+            out.textures_delta.clear();
+        }
+        actual
+    }
+
+    #[test]
+    fn n44_fixed_modal_shell_matches_target_rect_for_short_tall_and_scroll_content() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("n44_test_modal");
+
+        // 1) Short 1-line content must keep exact requested height (never shrink to ~92px).
+        let r_short_target = Rect::from_min_size(Pos2::new(340.0, 200.0), Vec2::new(520.0, 420.0));
+        let r_short = run_modal_rect(&ctx, id.with("short"), r_short_target, true, |ui| {
+            ui.label("single line");
+        });
+        assert!(
+            (r_short.size() - r_short_target.size()).length() <= 1.0,
+            "short modal mismatch: expected {:?}, got {:?}",
+            r_short_target,
+            r_short
+        );
+
+        // 2) Export-style content resized dynamically must follow both width and height.
+        let r_exp_a = Rect::from_min_size(Pos2::new(340.0, 239.0), Vec2::new(520.0, 340.0));
+        let got_a = run_modal_rect(&ctx, id.with("export"), r_exp_a, true, |ui| {
+            ui.label("格式: CSV");
+            ui.label("BLOB 模式: Hex");
+            ui.label("输出路径: out.csv");
+            let _ = ui.button("开始导出");
+        });
+        assert!(
+            (got_a.size() - r_exp_a.size()).length() <= 1.0,
+            "export modal A mismatch: expected {:?}, got {:?}",
+            r_exp_a,
+            got_a
+        );
+        let r_exp_b = Rect::from_min_size(Pos2::new(340.0, 239.0), Vec2::new(620.0, 440.0));
+        let got_b = run_modal_rect(&ctx, id.with("export"), r_exp_b, true, |ui| {
+            ui.label("格式: CSV");
+            ui.label("BLOB 模式: Hex");
+            ui.label("输出路径: out.csv");
+            let _ = ui.button("开始导出");
+        });
+        assert!(
+            (got_b.size() - r_exp_b.size()).length() <= 1.0,
+            "export modal B mismatch: expected {:?}, got {:?}",
+            r_exp_b,
+            got_b
+        );
+
+        // 3) Tall content requested inside shorter rect must NOT expand window beyond target rect.
+        let r_tall_target = Rect::from_min_size(Pos2::new(300.0, 180.0), Vec2::new(520.0, 220.0));
+        let r_tall = run_modal_rect(&ctx, id.with("tall"), r_tall_target, true, |ui| {
+            ui.allocate_space(Vec2::new(380.0, 600.0));
+        });
+        assert!(
+            (r_tall.size() - r_tall_target.size()).length() <= 1.0,
+            "tall modal overflowed: expected {:?}, got {:?}",
+            r_tall_target,
+            r_tall
+        );
+
+        // 4) Non-wrapped ScrollArea modal (PageExplorer/ByteSearch/SessionLog style) stays exact.
+        let r_scroll_target = Rect::from_min_size(Pos2::new(200.0, 120.0), Vec2::new(700.0, 360.0));
+        let r_scroll = run_modal_rect(&ctx, id.with("scroll"), r_scroll_target, false, |ui| {
+            ui.label("header controls");
+            ScrollArea::vertical()
+                .id_salt("n44_inner_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for i in 0..40 {
+                        ui.label(format!("row {i}"));
+                    }
+                });
+        });
+        assert!(
+            (r_scroll.size() - r_scroll_target.size()).length() <= 1.0,
+            "scroll modal mismatch: expected {:?}, got {:?}",
+            r_scroll_target,
+            r_scroll
+        );
+
+        // 5) Resizing all 4 edges via apply_modal_resize keeps opposite edge anchored on real Window rect.
+        let work = Rect::from_min_max(Pos2::new(10.0, 50.0), Pos2::new(1300.0, 820.0));
+        let min_sz = Vec2::new(360.0, 220.0);
+        let start = Rect::from_min_max(Pos2::new(400.0, 200.0), Pos2::new(820.0, 520.0));
+        for (edge, delta) in [
+            (ModalResizeEdge::Left, Vec2::new(-80.0, 0.0)),
+            (ModalResizeEdge::Right, Vec2::new(100.0, 0.0)),
+            (ModalResizeEdge::Top, Vec2::new(0.0, -60.0)),
+            (ModalResizeEdge::Bottom, Vec2::new(0.0, 90.0)),
+        ] {
+            let expected = apply_modal_resize(start, edge, delta, work, min_sz);
+            let actual = run_modal_rect(&ctx, id.with("resize"), expected, true, |ui| {
+                ui.label("resize test");
+            });
+            assert!(
+                (actual.min - expected.min).length() <= 1.0
+                    && (actual.max - expected.max).length() <= 1.0,
+                "edge {:?} mismatch: expected {:?}, got {:?}",
+                edge,
+                expected,
+                actual
+            );
+        }
     }
 }

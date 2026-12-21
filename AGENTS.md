@@ -4,7 +4,7 @@
 
 - **Project**: ForensicDB Viewer — a local, read-only, extensible forensic database viewer (open-source, `MIT OR Apache-2.0` for the main repository).
 - **DSL Spec**: See [`docs/dsl-spec.md`](docs/dsl-spec.md) for the display filter DSL specification.
-- **Current Stage**: `v0.3.3` (Security, Evidence Lifecycle, Concurrency, Pure-Rust `egui` Desktop & Release Hardening).
+- **Current Stage**: `v0.3.4` (Security, Evidence Lifecycle, Concurrency, Pure-Rust `egui` Desktop & Release Hardening).
 
 ## 2. Non-Negotiable Red Lines
 

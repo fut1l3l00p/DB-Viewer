@@ -25,6 +25,18 @@ use crate::theme::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CenterTab {
     Table,
     Tree,
@@ -355,8 +367,10 @@ pub struct ForensicApp {
     pub inspector_leave_at: Option<Instant>,
     pub sidebar_hover_rect: Option<egui::Rect>,
     pub inspector_hover_rect: Option<egui::Rect>,
-    /// Per-modal dragged positions (header-only drag avoids WindowDrag::Anywhere, N-33).
-    pub modal_positions: HashMap<&'static str, egui::Pos2>,
+    /// Per-modal dragged/resized rectangles (custom 4-edge resize + header-only drag, N-40).
+    pub modal_rects: HashMap<&'static str, egui::Rect>,
+    /// Active custom modal edge/corner resize drag: `(edge, pointer_start, rect_start)`.
+    pub modal_resize_drag: Option<(ModalResizeEdge, egui::Pos2, egui::Rect)>,
 
     // Open options
     pub zero_copy_mode: bool,
@@ -585,7 +599,8 @@ impl ForensicApp {
             inspector_leave_at: None,
             sidebar_hover_rect: None,
             inspector_hover_rect: None,
-            modal_positions: HashMap::new(),
+            modal_rects: HashMap::new(),
+            modal_resize_drag: None,
             zero_copy_mode: false,
             auto_link_companions: true,
             opening_source: false,
