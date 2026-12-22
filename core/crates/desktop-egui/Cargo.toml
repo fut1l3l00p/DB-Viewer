@@ -16,13 +16,13 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-forensic-db-core = { version = "0.3.4", path = "../core-app" }
-forensic-db-evidence = { version = "0.3.4", path = "../evidence" }
-forensic-db-format-sqlite = { version = "0.3.4", path = "../format-sqlite" }
-forensic-db-model = { version = "0.3.4", path = "../model" }
-forensic-db-plugin-host = { version = "0.3.4", path = "../plugin-host" }
-forensic-db-service = { version = "0.3.4", path = "../service" }
-forensic-db-timestamp = { version = "0.3.4", path = "../timestamp" }
+forensic-db-core = { version = "0.3.5", path = "../core-app" }
+forensic-db-evidence = { version = "0.3.5", path = "../evidence" }
+forensic-db-format-sqlite = { version = "0.3.5", path = "../format-sqlite" }
+forensic-db-model = { version = "0.3.5", path = "../model" }
+forensic-db-plugin-host = { version = "0.3.5", path = "../plugin-host" }
+forensic-db-service = { version = "0.3.5", path = "../service" }
+forensic-db-timestamp = { version = "0.3.5", path = "../timestamp" }
 
 [features]
 default = []

@@ -2,7 +2,9 @@
 
 All notable changes to ForensicDB Viewer are documented in this file.
 
-## [Unreleased]
+## [0.3.5] - 2026-12-21
+
+基于 `v0.3.4` 完成 `N-48` ~ `N-63` 复审加固，并提前落地原 `v0.4.0` / `v0.5.0` 中不依赖外部样本的核心纯 Rust 能力，经追加报告（十七）全面深度审计无阻塞性问题（功能与修复提交 `ba5fea2`）：
 
 ### 复审追加十六修复（2026-12-21：`N-63`）
 
@@ -36,9 +38,9 @@ All notable changes to ForensicDB Viewer are documented in this file.
 - **N-52（MCP `decode_blob` 严格参数校验、行上限与错误类别保留）**：`cli/src/mcp.rs` 将 `descriptor_path`/`message` 改为完整 `match session_string_strict(...)` 拒绝非法类型/空路径/仅传 `message` 的静默回退；新增 `read_line_bounded`（`MAX_MCP_LINE_BYTES = 32 MiB`）防止超长行放大内存；`forward_to_session` 直接保留原始 `ServiceError` 文案类别不再统一误包为 `InvalidArgument`；补充单测。
 - **N-53（Timeline 跳转校验事件 `source` 与当前源）**：`desktop-egui/src/timeline.rs` 新增 `resolve_event_source`（按 `SourceId` / 规范化路径 / 唯一文件名匹配已打开源），仅在 `Active` 匹配时启用 `Hex`/`跳转表`，`OtherOpen` 改为显式 `切至来源` 按钮，`Unmatched`/`Ambiguous` 禁用跳转并提示原因，防止多来源时间线跨源误跳；补充多来源与重名歧义单测。
 
-### 提前落地路线图功能（准备 `0.3.5`，待审计后升版）
+### 提前落地路线图功能（并入 `0.3.5`）
 
-- **BLOB 递归解码链扩展（源自 `v0.4.0`）**：`core/crates/format-protobuf/src/extra_decoders.rs` 新增纯 Rust 有界解码：`zstd`（`ruzstd`）、`lz4` 帧（`lz4_flex`）、`bplist00` 递归展开与 **`NSKeyedArchiver`** `$objects`/`CF$UID` 引用解析（含循环/越界/预算保护）、严格全消费 `CBOR` 与 `MessagePack` 容器解码；`core-app::decode_blob` 优先为 `NSKeyedArchiver` 走引用展开路径。
+- **BLOB 递归解码链扩展（原 `v0.4.0`）**：`core/crates/format-protobuf/src/extra_decoders.rs` 新增纯 Rust 有界解码：`zstd`（`ruzstd`；补充真实 `.zst` 压缩帧端到端单测）、`lz4` 帧（`lz4_flex`）、`bplist00` 递归展开与 **`NSKeyedArchiver`** `$objects`/`CF$UID` 引用解析（含循环/越界/预算保护）、严格全消费 `CBOR` 与 `MessagePack` 容器解码；`core-app::decode_blob` 优先为 `NSKeyedArchiver` 走引用展开路径。
 - **`.binpb` / `FileDescriptorSet` 描述符导入（源自 `v0.4.0`）**：`format-protobuf` 接入纯 Rust `prost-reflect`（无需 `protoc`），提供 `list_descriptor_messages` 与 `decode_protobuf_with_descriptor`；`core-app` 暴露 `list_protobuf_descriptor_messages` / `decode_blob_with_descriptor`；CLI `fdbv decode-blob` 新增 `--descriptor` / `--message`；MCP `decode_blob` 同步支持 `descriptor_path` / `message`。
 - **本地只读 MCP Server（源自 `v0.5.0`）**：`core/crates/cli/src/mcp.rs` 新增 `fdbv mcp`（stdio 换行分隔 JSON-RPC 2.0，`protocolVersion: "2024-11-05"`），复用 `CoreService` 与严格参数校验暴露 15 个只读取证工具（支持全局 `--fast-close`）。
 - **插件清单完整性校验与本机运行时检测（源自 `v0.5.0`）**：`plugin-host` 为 `PluginManifest` 增加可选 `sha256`/`entry`/`files_sha256` 字段，新增 `verify_plugin_integrity`（防目录逃逸、绑定实际执行路径、`spawn` 校验失败拒启）、`probe_plugin_runtime` 与 `inspect_plugins`；`core-app` 暴露 `inspect_plugins`；`fdbv plugin-list` 输出完整性与运行时状态；`desktop-egui` 插件弹窗展示状态徽标。

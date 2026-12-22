@@ -717,6 +717,16 @@ mod tests {
         assert_eq!(lz4_chain[0].kind, "lz4");
         assert_eq!(lz4_chain[0].children[0].kind, "json");
 
+        // 1b. Real Zstd frame wrapping JSON `{"ok":true,"src":"zstd"}`
+        let zstd_bytes = [
+            40u8, 181, 47, 253, 32, 24, 193, 0, 0, 123, 34, 111, 107, 34, 58, 116, 114, 117, 101,
+            44, 34, 115, 114, 99, 34, 58, 34, 122, 115, 116, 100, 34, 125,
+        ];
+        let zstd_chain = decode_blob_chain(&zstd_bytes, 4);
+        assert_eq!(zstd_chain.len(), 1);
+        assert_eq!(zstd_chain[0].kind, "zstd");
+        assert_eq!(zstd_chain[0].children[0].kind, "json");
+
         // 2. CBOR map {"k": 42}
         let cbor_bytes = [0xa1u8, 0x61, b'k', 0x18, 42];
         let cbor_chain = decode_blob_chain(&cbor_bytes, 4);

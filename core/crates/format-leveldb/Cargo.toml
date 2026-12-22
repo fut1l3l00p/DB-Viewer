@@ -5,6 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-forensic-db-model = { path = "../model", version = "0.3.4" }
-forensic-db-service = { path = "../service", version = "0.3.4" }
+forensic-db-model = { path = "../model", version = "0.3.5" }
+forensic-db-service = { path = "../service", version = "0.3.5" }
 snap = "1"

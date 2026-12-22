@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-forensic-db-service = { path = "../service", version = "0.3.4" }
+forensic-db-service = { path = "../service", version = "0.3.5" }
 regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 rusqlite = { version = "0.44", features = ["bundled", "functions"] }

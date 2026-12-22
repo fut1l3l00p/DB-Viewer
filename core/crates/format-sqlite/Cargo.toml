@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-forensic-db-model = { path = "../model", version = "0.3.4" }
-forensic-db-service = { path = "../service", version = "0.3.4" }
-forensic-db-filter = { path = "../filter", version = "0.3.4" }
+forensic-db-model = { path = "../model", version = "0.3.5" }
+forensic-db-service = { path = "../service", version = "0.3.5" }
+forensic-db-filter = { path = "../filter", version = "0.3.5" }
 rusqlite = { version = "0.44", features = ["bundled", "hooks", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
