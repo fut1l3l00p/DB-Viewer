@@ -4,6 +4,8 @@
 //! read-only operation, and always closes the source before exit so the
 //! original evidence is verified.
 
+mod mcp;
+
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -202,6 +204,12 @@ enum Command {
         path: String,
         #[arg(long, default_value_t = 4)]
         max_depth: u32,
+        /// Optional compiled protobuf `FileDescriptorSet` (`.binpb`) path.
+        #[arg(long)]
+        descriptor: Option<PathBuf>,
+        /// Fully-qualified protobuf message name inside `--descriptor`.
+        #[arg(long)]
+        message: Option<String>,
     },
     /// Stream-search a text/log file for matching lines.
     SearchLog {
@@ -280,6 +288,8 @@ enum Command {
     VerifyAudit,
     /// Interactive / scriptable JSONL session mode (one JSON command per stdin line).
     Session,
+    /// Run a local read-only stdio MCP (Model Context Protocol) server.
+    Mcp,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -596,7 +606,8 @@ fn command_path(command: &Command) -> Option<&str> {
         | Command::PluginList { .. }
         | Command::PluginCall { .. }
         | Command::VerifyAudit
-        | Command::Session => None,
+        | Command::Session
+        | Command::Mcp => None,
     }
 }
 
@@ -613,6 +624,9 @@ fn main() -> ExitCode {
 
     if matches!(cli.command, Command::Session) {
         return run_jsonl_session(&service, &open_options, cli.fast_close);
+    }
+    if matches!(cli.command, Command::Mcp) {
+        return mcp::run_mcp_server(&service, &open_options, cli.fast_close);
     }
 
     let Some(path) = command_path(&cli.command) else {
@@ -859,7 +873,7 @@ fn run_command(
                 (None, None, Some(parts)) => {
                     let mut pattern = parts.join(" ");
                     if *ignore_case {
-                        pattern = format!("(?i:{pattern})");
+                        pattern = apply_regex_ignore_case(&pattern);
                     }
                     ByteSearchMode::ByteRegex {
                         pattern,
@@ -978,8 +992,29 @@ fn run_command(
             }
             Ok(Output::Json(val))
         }
-        Command::DecodeBlob { max_depth, .. } => {
-            let nodes = service.decode_blob(&RawTarget::SourceMain(info.id.clone()), *max_depth)?;
+        Command::DecodeBlob {
+            max_depth,
+            descriptor,
+            message,
+            ..
+        } => {
+            let target = RawTarget::SourceMain(info.id.clone());
+            let nodes = match (descriptor, message) {
+                (Some(desc_path), Some(msg_name)) => {
+                    service.decode_blob_with_descriptor(&target, desc_path, msg_name)?
+                }
+                (Some(_), None) => {
+                    return Err(ServiceError::InvalidArgument(
+                        "--message is required when --descriptor is provided".to_string(),
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(ServiceError::InvalidArgument(
+                        "--descriptor is required when --message is provided".to_string(),
+                    ));
+                }
+                (None, None) => service.decode_blob(&target, *max_depth)?,
+            };
             Ok(Output::Json(serde_json::to_value(nodes)?))
         }
         Command::SearchLog {
@@ -1055,7 +1090,8 @@ fn run_command(
         | Command::PluginList { .. }
         | Command::PluginCall { .. }
         | Command::VerifyAudit
-        | Command::Session => unreachable!("handled before source open"),
+        | Command::Session
+        | Command::Mcp => unreachable!("handled before source open"),
     }
 }
 
@@ -1089,7 +1125,7 @@ fn run_standalone_command(
             })))
         }
         Command::PluginList { plugins_dir } => {
-            let list = service.list_plugins(plugins_dir);
+            let list = service.inspect_plugins(plugins_dir);
             Ok(Output::Json(serde_json::to_value(list)?))
         }
         Command::PluginCall {
@@ -1326,7 +1362,15 @@ fn process_session_line(
                 "decode_blob" => session_decode_blob(service, &req),
                 "sql" => {
                     let sid = session_source_id(&req);
-                    let sql = session_string(&req, &["sql"]).unwrap_or_default();
+                    let sql = match session_string_strict(&req, &["sql"]) {
+                        Ok(val) => val.unwrap_or_default(),
+                        Err(err) => {
+                            return Some(SessionLineOutcome::Response(session_response(
+                                id,
+                                Err(err),
+                            )))
+                        }
+                    };
                     let limit = match session_u32_or(&req, &["limit"], 500) {
                         Ok(value) => value,
                         Err(err) => {
@@ -1342,15 +1386,39 @@ fn process_session_line(
                 }
                 "locate_offset" => {
                     let sid = session_source_id(&req);
-                    let offset = session_u64(&req, &["offset"]).unwrap_or(0);
+                    let offset = match session_u64_strict(&req, &["offset"]) {
+                        Ok(val) => val.unwrap_or(0),
+                        Err(err) => {
+                            return Some(SessionLineOutcome::Response(session_response(
+                                id,
+                                Err(err),
+                            )))
+                        }
+                    };
                     service
                         .locate_offset(&sid, offset)
                         .and_then(|v| Ok(serde_json::to_value(v)?))
                 }
                 "locate_row" => {
                     let sid = session_source_id(&req);
-                    let dataset = session_string(&req, &["dataset"]).unwrap_or_default();
-                    let rowid = req.get("rowid").and_then(Value::as_i64).unwrap_or(0);
+                    let dataset = match session_string_strict(&req, &["dataset"]) {
+                        Ok(val) => val.unwrap_or_default(),
+                        Err(err) => {
+                            return Some(SessionLineOutcome::Response(session_response(
+                                id,
+                                Err(err),
+                            )))
+                        }
+                    };
+                    let rowid = match session_i64_strict(&req, &["rowid"]) {
+                        Ok(val) => val.unwrap_or(0),
+                        Err(err) => {
+                            return Some(SessionLineOutcome::Response(session_response(
+                                id,
+                                Err(err),
+                            )))
+                        }
+                    };
                     service
                         .locate_row(&sid, &dataset, rowid)
                         .and_then(|v| Ok(serde_json::to_value(v)?))
@@ -1366,7 +1434,26 @@ fn process_session_line(
                             )))
                         }
                     };
-                    let max_results = session_u64(&req, &["max_results"]).unwrap_or(500) as usize;
+                    let max_results_u64 = match session_u64_strict(&req, &["max_results"]) {
+                        Ok(val) => val.unwrap_or(500),
+                        Err(err) => {
+                            return Some(SessionLineOutcome::Response(session_response(
+                                id,
+                                Err(err),
+                            )))
+                        }
+                    };
+                    let max_results = match usize::try_from(max_results_u64) {
+                        Ok(val) => val,
+                        Err(_) => {
+                            return Some(SessionLineOutcome::Response(session_response(
+                                id,
+                                Err(ServiceError::InvalidArgument(
+                                    "field 'max_results' is out of usize range".to_string(),
+                                )),
+                            )))
+                        }
+                    };
                     service
                         .recover_deleted(&sid, max_pages, max_results)
                         .and_then(|v| Ok(serde_json::to_value(v)?))
@@ -1468,14 +1555,25 @@ fn session_u64_strict(req: &Value, keys: &[&str]) -> Result<Option<u64>, Service
     }
 }
 
+fn session_i64_strict(req: &Value, keys: &[&str]) -> Result<Option<i64>, ServiceError> {
+    match session_lookup(req, keys) {
+        None => Ok(None),
+        Some(value) => value.as_i64().map(Some).ok_or_else(|| {
+            ServiceError::InvalidArgument(format!("field '{}' must be a signed integer", keys[0]))
+        }),
+    }
+}
+
+fn value_u64_strict(value: &Value, field: &str) -> Result<u64, ServiceError> {
+    value.as_u64().ok_or_else(|| {
+        ServiceError::InvalidArgument(format!("field '{field}' must be an unsigned integer"))
+    })
+}
+
 fn value_bool_strict(value: &Value, field: &str) -> Result<bool, ServiceError> {
     value
         .as_bool()
         .ok_or_else(|| ServiceError::InvalidArgument(format!("field '{field}' must be a boolean")))
-}
-
-fn session_u64(req: &Value, keys: &[&str]) -> Option<u64> {
-    session_lookup(req, keys).and_then(Value::as_u64)
 }
 
 fn session_u32_opt(req: &Value, keys: &[&str]) -> Result<Option<u32>, ServiceError> {
@@ -1670,7 +1768,7 @@ fn session_validate_filter(service: &CoreService, req: &Value) -> Result<Value, 
 
 fn session_tree(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
     let sid = session_source_id(req);
-    let dataset = match session_string(req, &["dataset", "dataset_id"]) {
+    let dataset = match session_string_strict(req, &["dataset", "dataset_id"])? {
         Some(dataset) => dataset,
         None => {
             let datasets = service.list_datasets(&sid)?;
@@ -1724,8 +1822,8 @@ fn parse_session_target(req: &Value, source_id: &SourceId) -> Result<RawTarget, 
 fn session_hex(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
     let sid = session_source_id(req);
     let raw_target = parse_session_target(req, &sid)?;
-    let offset = session_u64(req, &["offset"]).unwrap_or(0);
-    let len_u64 = session_u64(req, &["len", "length"]).unwrap_or(256);
+    let offset = session_u64_strict(req, &["offset"])?.unwrap_or(0);
+    let len_u64 = session_u64_strict(req, &["len", "length"])?.unwrap_or(256);
     let len = usize::try_from(len_u64).map_err(|_| {
         ServiceError::InvalidArgument("field 'len' is out of usize range".to_string())
     })?;
@@ -1795,6 +1893,14 @@ fn parse_encodings_value(value: &Value) -> Result<Vec<String>, ServiceError> {
     }
 }
 
+fn apply_regex_ignore_case(pattern: &str) -> String {
+    if pattern.starts_with("(?i)") && !pattern.contains("(?-i") {
+        pattern.to_string()
+    } else {
+        format!("(?i:{pattern})")
+    }
+}
+
 fn build_search_mode_from_shorthand(
     mode_name: &str,
     mode_scope: Option<&Value>,
@@ -1836,14 +1942,16 @@ fn build_search_mode_from_shorthand(
         "regex" | "byteregex" | "byte_regex" => {
             let mut pattern = pattern;
             if ignore_case {
-                pattern = format!("(?i:{pattern})");
+                pattern = apply_regex_ignore_case(&pattern);
             }
-            let max_match_len = mode_scope
-                .and_then(|scope| value_lookup(scope, &["max_match_len"]))
-                .and_then(Value::as_u64)
-                .or_else(|| session_u64(req, &["max_match_len"]))
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(4096);
+            let max_match_len_u64 =
+                match mode_scope.and_then(|scope| value_lookup(scope, &["max_match_len"])) {
+                    Some(value) => value_u64_strict(value, "max_match_len")?,
+                    None => session_u64_strict(req, &["max_match_len"])?.unwrap_or(4096),
+                };
+            let max_match_len = usize::try_from(max_match_len_u64).map_err(|_| {
+                ServiceError::InvalidArgument("field 'max_match_len' is out of usize range".into())
+            })?;
             Ok(ByteSearchMode::ByteRegex {
                 pattern,
                 max_match_len,
@@ -2012,7 +2120,7 @@ fn session_info(service: &CoreService, req: &Value) -> Result<Value, ServiceErro
 
 fn session_decode_blob(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
     let max_depth = session_u32_or(req, &["max_depth", "maxDepth"], 4)?;
-    let target = if let Some(blob_id) = session_string(req, &["blob_id", "blobId"]) {
+    let target = if let Some(blob_id) = session_string_strict(req, &["blob_id", "blobId"])? {
         RawTarget::Blob(BlobRefId::new(blob_id))
     } else {
         let sid = session_source_id(req);
@@ -2042,7 +2150,7 @@ fn session_search_log(service: &CoreService, req: &Value) -> Result<Value, Servi
 
 fn session_read_log_window(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
     let sid = session_source_id(req);
-    let offset = session_u64(req, &["offset", "byte_offset"]).ok_or_else(|| {
+    let offset = session_u64_strict(req, &["offset", "byte_offset"])?.ok_or_else(|| {
         ServiceError::InvalidArgument("read_log_window requires 'offset'".to_string())
     })?;
     let before = session_u32_or(req, &["before"], 10)?;
@@ -2746,7 +2854,7 @@ mod tests {
         page
     }
 
-    fn write_minimal_sqlite_db(path: &std::path::Path) {
+    pub(crate) fn write_minimal_sqlite_db(path: &std::path::Path) {
         let create_sql =
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT)";
         let schema_record = build_record(&[
@@ -3486,6 +3594,124 @@ mod tests {
 
         let _ = send(serde_json::json!({"id": 16, "cmd": "close", "source_id": sid, "fast": true}));
         assert!(opened.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n48_session_rejects_invalid_numeric_and_blob_id_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdbv_cli_n48_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sample.sqlite");
+        write_minimal_sqlite_db(&db_path);
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+        let mut opened = Vec::new();
+        let mut send = |request: Value| -> Value {
+            match process_session_line(
+                &service,
+                &open_options,
+                true,
+                &mut opened,
+                &request.to_string(),
+            ) {
+                Some(SessionLineOutcome::Response(v)) => v,
+                other => panic!(
+                    "expected response, got {:?}",
+                    other.as_ref().map(|_| "non-response")
+                ),
+            }
+        };
+
+        let open_resp = send(serde_json::json!({
+            "id": 1,
+            "cmd": "open",
+            "path": db_path.to_string_lossy(),
+        }));
+        let sid = open_resp["result"]["id"].as_str().unwrap().to_string();
+
+        // Invalid types across hex, locate_offset, locate_row, recover_deleted, decode_blob, sql, read_log_window
+        for req in [
+            serde_json::json!({"id": 2, "cmd": "hex", "source_id": sid, "offset": "5", "len": 4}),
+            serde_json::json!({"id": 3, "cmd": "hex", "source_id": sid, "offset": 0, "len": "3"}),
+            serde_json::json!({"id": 4, "cmd": "hex", "source_id": sid, "offset": -10, "len": 4}),
+            serde_json::json!({"id": 5, "cmd": "locate_offset", "source_id": sid, "offset": "4096"}),
+            serde_json::json!({"id": 6, "cmd": "locate_offset", "source_id": sid, "offset": -1}),
+            serde_json::json!({"id": 7, "cmd": "locate_row", "source_id": sid, "dataset": 123, "rowid": 1}),
+            serde_json::json!({"id": 8, "cmd": "locate_row", "source_id": sid, "dataset": "notes", "rowid": "1"}),
+            serde_json::json!({"id": 9, "cmd": "recover_deleted", "source_id": sid, "max_results": "1"}),
+            serde_json::json!({"id": 10, "cmd": "decode_blob", "source_id": sid, "blob_id": 123}),
+            serde_json::json!({"id": 11, "cmd": "sql", "source_id": sid, "sql": 123}),
+            serde_json::json!({"id": 12, "cmd": "read_log_window", "source_id": sid, "offset": "0"}),
+        ] {
+            let resp = send(req);
+            assert_eq!(resp["ok"], false, "expected error for invalid arg: {resp}");
+            assert!(
+                resp["error"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("invalid argument:")),
+                "expected invalid argument error, got: {resp}"
+            );
+        }
+
+        // search regex max_match_len strict check (top-level and mode scope)
+        assert!(parse_session_search_mode(&serde_json::json!({
+            "mode": "regex",
+            "pattern": "abc",
+            "max_match_len": "2"
+        }))
+        .is_err());
+        assert!(parse_session_search_mode(&serde_json::json!({
+            "mode": { "type": "regex", "pattern": "abc", "max_match_len": "2" }
+        }))
+        .is_err());
+        assert!(parse_session_search_mode(&serde_json::json!({
+            "mode": { "type": "regex", "pattern": "abc", "max_match_len": 16 }
+        }))
+        .is_ok());
+
+        // Valid hex still reads the exact requested slice
+        let hex_ok = send(serde_json::json!({
+            "id": 13,
+            "cmd": "hex",
+            "source_id": sid,
+            "offset": 0,
+            "len": 6,
+        }));
+        assert_eq!(hex_ok["ok"], true);
+        assert_eq!(hex_ok["result"]["len"], 6);
+        assert_eq!(hex_ok["result"]["hex"], "53514c697465"); // "SQLite"
+
+        // N-49: session_tree rejects non-string dataset while allowing missing/null fallback.
+        for bad_tree in [
+            serde_json::json!({"id": 15, "cmd": "tree", "source_id": sid, "dataset": 123}),
+            serde_json::json!({"id": 16, "cmd": "tree", "source_id": sid, "dataset": ["x"]}),
+        ] {
+            let resp = send(bad_tree);
+            assert_eq!(
+                resp["ok"], false,
+                "expected error for invalid tree dataset: {resp}"
+            );
+            assert!(
+                resp["error"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("invalid argument:")),
+                "expected invalid argument error, got: {resp}"
+            );
+        }
+
+        let _ = send(serde_json::json!({"id": 14, "cmd": "close", "source_id": sid, "fast": true}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

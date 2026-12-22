@@ -44,6 +44,7 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut ForensicApp) {
         ModalKind::SqlCipher => ("打开 SQLCipher 加密数据库", Vec2::new(540.0, 420.0)),
         ModalKind::Export => ("导出当前查询结果", Vec2::new(520.0, 340.0)),
         ModalKind::Plugin => ("独立进程插件 (JSON-RPC)", Vec2::new(700.0, 490.0)),
+        ModalKind::Timeline => ("通用取证时间线视图", Vec2::new(860.0, 560.0)),
         ModalKind::Alias => ("字段值别名便签", Vec2::new(520.0, 430.0)),
         ModalKind::SessionLog => ("取证操作审计日志与哈希链", Vec2::new(740.0, 490.0)),
         ModalKind::Appearance => ("外观、时区与 Sky Glass 壁纸设置", Vec2::new(500.0, 460.0)),
@@ -148,6 +149,7 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut ForensicApp) {
             ModalKind::SqlCipher => render_sqlcipher_modal(ctx, ui, app),
             ModalKind::Export => render_export_modal(ctx, ui, app),
             ModalKind::Plugin => render_plugin_modal(ctx, ui, app),
+            ModalKind::Timeline => crate::timeline::render_timeline_modal(ctx, ui, app),
             ModalKind::Alias => render_alias_modal(ui, app),
             ModalKind::SessionLog => render_session_log_modal(ctx, ui, app),
             ModalKind::Appearance => render_appearance_modal(ctx, ui, app),
@@ -1491,6 +1493,97 @@ fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensi
                 }
             });
     });
+    if let Some(report) = app
+        .selected_plugin_idx
+        .and_then(|i| app.plugin_reports.get(i))
+    {
+        ui.horizontal_wrapped(|ui| {
+            let (int_txt, int_color, int_tip) = match &report.integrity {
+                forensic_db_plugin_host::PluginIntegrityStatus::Verified {
+                    scope, file, ..
+                } => {
+                    if scope == "entry_and_helpers" {
+                        (
+                            "✓ 入口与依赖哈希通过",
+                            STATUS_OK,
+                            format!("已校验 {file} 及 manifest.files_sha256 中列出的依赖文件"),
+                        )
+                    } else if scope == "helpers_only" {
+                        (
+                            "✓ 依赖哈希通过（入口未配置）",
+                            STATUS_WARN,
+                            "仅校验 manifest.files_sha256，入口文件未固定 sha256".to_string(),
+                        )
+                    } else {
+                        (
+                            "✓ 入口哈希通过（未含导入模块）",
+                            STATUS_OK,
+                            format!(
+                                "仅校验单文件 {file}；Python/Node 等运行时导入模块不在哈希范围内"
+                            ),
+                        )
+                    }
+                }
+                forensic_db_plugin_host::PluginIntegrityStatus::Unconfigured => (
+                    "○ 未配置 sha256",
+                    TEXT_MUTED,
+                    "可在 manifest.json 配置 sha256/files_sha256 开启启动前校验".to_string(),
+                ),
+                forensic_db_plugin_host::PluginIntegrityStatus::Mismatch {
+                    file,
+                    expected,
+                    actual,
+                } => (
+                    "✕ 哈希/入口不匹配（禁止启动）",
+                    STATUS_DANGER,
+                    format!("{file}: 期望 {expected}，实际 {actual}"),
+                ),
+                forensic_db_plugin_host::PluginIntegrityStatus::MissingEntry { file, reason } => (
+                    "⚠ 入口/依赖校验失败（禁止启动）",
+                    STATUS_WARN,
+                    format!("{file}: {reason}"),
+                ),
+            };
+            ui.label(RichText::new(int_txt).small().color(int_color))
+                .on_hover_text(int_tip);
+            let (rt_txt, rt_color, rt_tip) = if !report.runtime.available {
+                let err_txt = report.runtime.error.clone().unwrap_or_default();
+                if err_txt.starts_with("skipped runtime probe:") {
+                    (
+                        "⊘ 已跳过运行时探测（校验未通过）".to_string(),
+                        STATUS_WARN,
+                        err_txt,
+                    )
+                } else {
+                    (
+                        format!("✕ 缺失运行时: {}", report.runtime.command),
+                        STATUS_DANGER,
+                        err_txt,
+                    )
+                }
+            } else if let Some(ref err) = report.runtime.error {
+                (
+                    format!("⚠ 运行时探测异常: {}", report.runtime.command),
+                    STATUS_WARN,
+                    err.clone(),
+                )
+            } else {
+                let txt = match report.runtime.version.as_deref() {
+                    Some(ver) => format!("✓ 运行时就绪: {ver}"),
+                    None => format!("✓ 运行时就绪: {}", report.runtime.command),
+                };
+                (
+                    txt,
+                    STATUS_OK,
+                    report.runtime.resolved_path.clone().unwrap_or_default(),
+                )
+            };
+            let rt_label = ui.label(RichText::new(rt_txt).small().color(rt_color));
+            if !rt_tip.is_empty() {
+                rt_label.on_hover_text(rt_tip);
+            }
+        });
+    }
     ui.horizontal(|ui| {
         ui.label("方法:");
         ui.add(egui::TextEdit::singleline(&mut app.plugin_method).desired_width(220.0));
@@ -1502,6 +1595,26 @@ fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensi
             .clicked()
         {
             app.call_selected_plugin(ctx);
+        }
+        if ui
+            .add_enabled(
+                app.plugin_output.contains("\"events\""),
+                egui::Button::new("在时间线中打开"),
+            )
+            .clicked()
+        {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&app.plugin_output) {
+                match crate::timeline::parse_timeline_events(&val) {
+                    Ok(ev) => {
+                        app.timeline_events = ev;
+                        app.timeline_day_filter = None;
+                        app.timeline_source_filter.clear();
+                        app.timeline_category_filter.clear();
+                        app.active_modal = Some(ModalKind::Timeline);
+                    }
+                    Err(e) => app.set_toast(true, e),
+                }
+            }
         }
         if app.plugin_running {
             ui.spinner();

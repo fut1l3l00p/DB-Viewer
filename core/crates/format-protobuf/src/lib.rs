@@ -1,5 +1,14 @@
 //! Schema-less Protobuf wire-format parser and multi-layer BLOB decode chain
-//! (`gzip` / `zlib` / `base64` / `json` / `protobuf` / `utf8`).
+//! (`gzip` / `zlib` / `zstd` / `lz4` / `bplist00` / `NSKeyedArchiver` /
+//! `base64` / `json` / `protobuf` / `cbor` / `msgpack` / `utf8`), plus optional
+//! `FileDescriptorSet` (`.binpb`) schema-aware decoding via `prost-reflect`.
+
+mod extra_decoders;
+
+pub use extra_decoders::{
+    decode_bplist_node, decode_cbor_node, decode_lz4_frame_bounded, decode_msgpack_node,
+    decode_protobuf_with_descriptor, decode_zstd_bounded, list_descriptor_messages,
+};
 
 use std::io::Read;
 
@@ -405,8 +414,64 @@ fn decode_blob_chain_budgeted(
         }
     }
 
-    // 3. Binary plist marker
+    // 3. Zstandard frame (bounded against bombs)
+    if let Some((inflated, truncated)) = extra_decoders::decode_zstd_bounded(data) {
+        let children = if truncated {
+            Vec::new()
+        } else {
+            decode_blob_chain_budgeted(&inflated, max_depth - 1, node_budget)
+        };
+        let suffix = if truncated {
+            " [已达解压预算上限，已截断]"
+        } else {
+            ""
+        };
+        out.push(DecodeNode {
+            kind: "zstd".to_string(),
+            label: format!(
+                "Zstd 解压 ({} B → {} B){suffix}",
+                data.len(),
+                inflated.len()
+            ),
+            offset: 0,
+            len: data.len() as u64,
+            preview: Some(format!("{} bytes{suffix}", inflated.len())),
+            value: truncate_utf8_preview(&inflated),
+            children,
+        });
+        return out;
+    }
+
+    // 4. LZ4 frame (bounded against bombs)
+    if let Some((inflated, truncated)) = extra_decoders::decode_lz4_frame_bounded(data) {
+        let children = if truncated {
+            Vec::new()
+        } else {
+            decode_blob_chain_budgeted(&inflated, max_depth - 1, node_budget)
+        };
+        let suffix = if truncated {
+            " [已达解压预算上限，已截断]"
+        } else {
+            ""
+        };
+        out.push(DecodeNode {
+            kind: "lz4".to_string(),
+            label: format!("LZ4 解压 ({} B → {} B){suffix}", data.len(), inflated.len()),
+            offset: 0,
+            len: data.len() as u64,
+            preview: Some(format!("{} bytes{suffix}", inflated.len())),
+            value: truncate_utf8_preview(&inflated),
+            children,
+        });
+        return out;
+    }
+
+    // 5. Binary plist & NSKeyedArchiver expansion
     if data.len() >= 8 && &data[..8] == b"bplist00" {
+        if let Some(node) = extra_decoders::decode_bplist_node(data, max_depth, node_budget) {
+            out.push(node);
+            return out;
+        }
         out.push(DecodeNode {
             kind: "bplist00".to_string(),
             label: format!("内嵌 Apple bplist00 ({} B)", data.len()),
@@ -484,7 +549,7 @@ fn decode_blob_chain_budgeted(
         return out;
     }
 
-    // 6. Plain UTF-8 text
+    // 6. Plain UTF-8 text (checked before CBOR/MessagePack to avoid ASCII false positives)
     if let Ok(text) = std::str::from_utf8(data) {
         if !text
             .bytes()
@@ -499,8 +564,22 @@ fn decode_blob_chain_budgeted(
                 value: Some(text.chars().take(MAX_DECODE_TEXT_CHARS).collect()),
                 children: Vec::new(),
             });
+            return out;
         }
     }
+
+    // 7. Strict exact-consumption CBOR container (map/array)
+    if let Some(node) = extra_decoders::decode_cbor_node(data, max_depth, node_budget) {
+        out.push(node);
+        return out;
+    }
+
+    // 8. Strict exact-consumption MessagePack container (map/array)
+    if let Some(node) = extra_decoders::decode_msgpack_node(data, max_depth, node_budget) {
+        out.push(node);
+        return out;
+    }
+
     out
 }
 
@@ -621,5 +700,140 @@ mod tests {
             tree.display_value
         );
         assert!(tree.children.iter().any(|c| c.value_type == "truncated"));
+    }
+
+    #[test]
+    fn v04_decodes_lz4_frame_cbor_msgpack_bplist_and_nskeyedarchiver() {
+        // 1. LZ4 frame wrapping JSON
+        let payload = br#"{"app":"notes","ok":true}"#;
+        let mut lz4_buf = Vec::new();
+        {
+            let mut enc = lz4_flex::frame::FrameEncoder::new(&mut lz4_buf);
+            enc.write_all(payload).unwrap();
+            enc.finish().unwrap();
+        }
+        let lz4_chain = decode_blob_chain(&lz4_buf, 4);
+        assert_eq!(lz4_chain.len(), 1);
+        assert_eq!(lz4_chain[0].kind, "lz4");
+        assert_eq!(lz4_chain[0].children[0].kind, "json");
+
+        // 2. CBOR map {"k": 42}
+        let cbor_bytes = [0xa1u8, 0x61, b'k', 0x18, 42];
+        let cbor_chain = decode_blob_chain(&cbor_bytes, 4);
+        assert_eq!(cbor_chain.len(), 1);
+        assert_eq!(cbor_chain[0].kind, "cbor");
+        assert_eq!(cbor_chain[0].children[0].value.as_deref(), Some("42"));
+
+        // 3. MessagePack map {"a": "hi"}
+        let msgpack_bytes = [0x81u8, 0xa1, b'a', 0xa2, b'h', b'i'];
+        let mp_chain = decode_blob_chain(&msgpack_bytes, 4);
+        assert_eq!(mp_chain.len(), 1);
+        assert_eq!(mp_chain[0].kind, "msgpack");
+        assert_eq!(mp_chain[0].children[0].value.as_deref(), Some("hi"));
+
+        // 4. Plain bplist00 dictionary
+        let mut root_dict = plist::Dictionary::new();
+        root_dict.insert("title".into(), plist::Value::String("hello".into()));
+        let mut bplist_buf = Vec::new();
+        plist::Value::Dictionary(root_dict)
+            .to_writer_binary(&mut bplist_buf)
+            .unwrap();
+        let bp_chain = decode_blob_chain(&bplist_buf, 4);
+        assert_eq!(bp_chain.len(), 1);
+        assert_eq!(bp_chain[0].kind, "bplist00");
+        assert!(bp_chain[0]
+            .children
+            .iter()
+            .any(|c| c.value.as_deref() == Some("hello")));
+
+        // 5. NSKeyedArchiver bplist00 with CF$UID reference
+        let mut top = plist::Dictionary::new();
+        top.insert("root".into(), plist::Value::Uid(plist::Uid::new(1)));
+        let mut arch = plist::Dictionary::new();
+        arch.insert(
+            "$archiver".into(),
+            plist::Value::String("NSKeyedArchiver".into()),
+        );
+        arch.insert("$version".into(), plist::Value::Integer(100_000.into()));
+        arch.insert("$top".into(), plist::Value::Dictionary(top));
+        arch.insert(
+            "$objects".into(),
+            plist::Value::Array(vec![
+                plist::Value::String("$null".into()),
+                plist::Value::String("archived-note".into()),
+            ]),
+        );
+        let mut arch_buf = Vec::new();
+        plist::Value::Dictionary(arch)
+            .to_writer_binary(&mut arch_buf)
+            .unwrap();
+        let arch_chain = decode_blob_chain(&arch_buf, 4);
+        assert_eq!(arch_chain.len(), 1);
+        assert_eq!(arch_chain[0].kind, "nskeyedarchiver");
+        assert_eq!(
+            arch_chain[0].children[0].value.as_deref(),
+            Some("archived-note")
+        );
+    }
+
+    #[test]
+    fn v04_decodes_protobuf_with_file_descriptor_set() {
+        // Minimal valid FileDescriptorSet bytes for:
+        // syntax = "proto3"; package fdbv; message Note { string title = 1; int64 ts = 2; }
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::prost_types::{
+            field_descriptor_proto::{Label, Type},
+            DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
+        };
+        let fds = FileDescriptorSet {
+            file: vec![FileDescriptorProto {
+                name: Some("note.proto".to_string()),
+                package: Some("fdbv".to_string()),
+                syntax: Some("proto3".to_string()),
+                message_type: vec![DescriptorProto {
+                    name: Some("Note".to_string()),
+                    field: vec![
+                        FieldDescriptorProto {
+                            name: Some("title".to_string()),
+                            number: Some(1),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(Type::String as i32),
+                            json_name: Some("title".to_string()),
+                            ..Default::default()
+                        },
+                        FieldDescriptorProto {
+                            name: Some("ts".to_string()),
+                            number: Some(2),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(Type::Int64 as i32),
+                            json_name: Some("ts".to_string()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let desc_bytes = fds.encode_to_vec();
+        let msgs = list_descriptor_messages(&desc_bytes).unwrap();
+        assert_eq!(msgs, vec!["fdbv.Note".to_string()]);
+
+        // Protobuf: title = "hello", ts = 1700000000
+        let mut pb = vec![0x0a, 0x05];
+        pb.extend_from_slice(b"hello");
+        pb.push(0x10);
+        pb.extend_from_slice(&[0x80, 0xe2, 0xcf, 0xaa, 0x06]);
+
+        let node = decode_protobuf_with_descriptor(&pb, &desc_bytes, "fdbv.Note").unwrap();
+        assert_eq!(node.kind, "protobuf_typed");
+        assert!(node
+            .children
+            .iter()
+            .any(|c| c.label.starts_with("title:") && c.value.as_deref() == Some("hello")));
+        assert!(node
+            .children
+            .iter()
+            .any(|c| c.label.starts_with("ts:") && c.value.as_deref() == Some("1700000000")));
     }
 }

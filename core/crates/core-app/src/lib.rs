@@ -33,7 +33,10 @@ use forensic_db_format_mmkv::{
 use forensic_db_format_plist::{
     decode_bplist_bytes_to_nodes, flatten_plist_rows, parse_plist_file,
 };
-use forensic_db_format_protobuf::decode_blob_chain;
+use forensic_db_format_protobuf::{
+    decode_blob_chain, decode_protobuf_with_descriptor as pb_decode_with_descriptor,
+    list_descriptor_messages as pb_list_descriptor_messages,
+};
 use forensic_db_format_sqlite::{
     build_page_table_map, build_page_table_map_with_pk, recover_deleted_report_targeted,
     sqlcipher_presets, RecoveredFragment, RecoveryReport, SqlCipherPreset, SqlitePageReader,
@@ -49,8 +52,9 @@ use forensic_db_model::{
     FormatDetectionResult, PageAccess, PageData, PageSummary, ParserCapabilities,
 };
 use forensic_db_plugin_host::{
-    builtin_profiles, discover_plugins, match_profiles, translate_offline, AppProfile,
-    JsonRpcPluginClient, PluginManifest, TranslateRequest, TranslateResponse, HOST_CAPABILITIES,
+    builtin_profiles, discover_plugins, inspect_plugins as host_inspect_plugins, match_profiles,
+    translate_offline, AppProfile, JsonRpcPluginClient, PluginInspectReport, PluginManifest,
+    TranslateRequest, TranslateResponse, HOST_CAPABILITIES,
 };
 use forensic_db_service::{
     BlobRefId, ByteSearchHit, ByteSearchMode, Capabilities, CellValue, CountResult, DatasetId,
@@ -1573,6 +1577,73 @@ impl CoreService {
     /// Discover installed out-of-process plugins in `plugins_dir`.
     pub fn list_plugins(&self, plugins_dir: &Path) -> Vec<PluginManifest> {
         discover_plugins(plugins_dir)
+    }
+
+    /// Discover plugins together with optional `sha256` integrity verification and runtime probes.
+    pub fn inspect_plugins(&self, plugins_dir: &Path) -> Vec<PluginInspectReport> {
+        host_inspect_plugins(plugins_dir)
+    }
+
+    /// List fully-qualified message names inside a compiled `.binpb` `FileDescriptorSet`.
+    pub fn list_protobuf_descriptor_messages(
+        &self,
+        descriptor_path: &Path,
+    ) -> Result<Vec<String>, ServiceError> {
+        let bytes = std::fs::read(descriptor_path).map_err(|e| {
+            ServiceError::Io(format!(
+                "failed to read descriptor file {}: {e}",
+                descriptor_path.display()
+            ))
+        })?;
+        pb_list_descriptor_messages(&bytes).map_err(ServiceError::InvalidArgument)
+    }
+
+    /// Decode a BLOB target as Protobuf using a compiled `.binpb` `FileDescriptorSet`.
+    pub fn decode_blob_with_descriptor(
+        &self,
+        target: &RawTarget,
+        descriptor_path: &Path,
+        message_name: &str,
+    ) -> Result<Vec<DecodeNode>, ServiceError> {
+        const MAX_DECODE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_DESCRIPTOR_BYTES: u64 = 16 * 1024 * 1024;
+        let desc_len = std::fs::metadata(descriptor_path)
+            .map_err(|e| {
+                ServiceError::Io(format!(
+                    "failed to stat descriptor file {}: {e}",
+                    descriptor_path.display()
+                ))
+            })?
+            .len();
+        if desc_len > MAX_DESCRIPTOR_BYTES {
+            return Err(ServiceError::InvalidArgument(format!(
+                "descriptor file exceeds {} MiB limit",
+                MAX_DESCRIPTOR_BYTES / (1024 * 1024)
+            )));
+        }
+        let desc_bytes = std::fs::read(descriptor_path).map_err(|e| {
+            ServiceError::Io(format!(
+                "failed to read descriptor file {}: {e}",
+                descriptor_path.display()
+            ))
+        })?;
+        let total_size = self.raw_size(target)?;
+        if total_size > MAX_DECODE_INPUT_BYTES {
+            return Err(ServiceError::InvalidArgument(format!(
+                "BLOB size ({total_size} B) exceeds decode limit"
+            )));
+        }
+        let bytes = match target {
+            RawTarget::Blob(blob_id) => self.read_blob_bytes(blob_id)?,
+            RawTarget::SourceMain(_) | RawTarget::SourceWal(_) => {
+                let sz =
+                    usize::try_from(total_size.min(MAX_DECODE_INPUT_BYTES)).unwrap_or(usize::MAX);
+                self.raw_read(target, 0, sz)?
+            }
+        };
+        pb_decode_with_descriptor(&bytes, &desc_bytes, message_name)
+            .map(|n| vec![n])
+            .map_err(ServiceError::InvalidArgument)
     }
 
     /// Spawn a discovered plugin by `plugin_id`, invoke `method` with `params`
@@ -3873,6 +3944,13 @@ impl Service for CoreService {
             }
         };
         if bytes.len() >= 8 && &bytes[..8] == b"bplist00" {
+            // Prefer NSKeyedArchiver CF$UID dereferencing when archive marker is present.
+            if bytes.windows(15).any(|w| w == b"NSKeyedArchiver") {
+                let nodes = decode_blob_chain(&bytes, max_depth.clamp(1, 8) as usize);
+                if nodes.iter().any(|n| n.kind == "nskeyedarchiver") {
+                    return Ok(nodes);
+                }
+            }
             match decode_bplist_bytes_to_nodes(&bytes) {
                 Ok(nodes) => return Ok(nodes),
                 Err(err) => {

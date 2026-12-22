@@ -11,6 +11,7 @@ use forensic_db_service::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 /// Provenance record accompanying every export.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -421,6 +422,8 @@ where
     atomic_replace_file(&tmp_path, output_path)?;
     tmp_guard.disarm();
 
+    let output_sha256 = compute_file_sha256(output_path)?;
+
     let meta_out = if matches!(format, ExportFormat::Csv) {
         let mut meta_os = output_path.as_os_str().to_os_string();
         meta_os.push(".meta.json");
@@ -440,9 +443,34 @@ where
         format,
         row_count,
         bytes_written,
-        sha256: None,
+        sha256: Some(output_sha256),
         meta_path: meta_out,
     })
+}
+
+fn compute_file_sha256(path: &Path) -> Result<String, ServiceError> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).map_err(|err| {
+        ServiceError::Io(format!(
+            "failed to open exported file for SHA-256 {}: {err}",
+            path.display()
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf).map_err(|err| {
+            ServiceError::Io(format!(
+                "failed to read exported file for SHA-256 {}: {err}",
+                path.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(bytes_to_hex(&hasher.finalize()))
 }
 
 fn temp_export_path(target: &Path) -> PathBuf {
@@ -651,6 +679,10 @@ mod tests {
         assert_eq!(result.format, ExportFormat::Csv);
         assert_eq!(result.row_count, 1);
         let raw = fs::read(&out).unwrap();
+        assert_eq!(
+            result.sha256.as_deref(),
+            Some(bytes_to_hex(&Sha256::digest(&raw)).as_str())
+        );
         assert!(raw.starts_with(&[0xEF, 0xBB, 0xBF]));
         let text = String::from_utf8(raw[3..].to_vec()).unwrap();
         let expected = concat!(

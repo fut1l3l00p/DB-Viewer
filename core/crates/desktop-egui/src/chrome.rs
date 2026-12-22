@@ -221,6 +221,7 @@ fn render_action_and_tool_pills(ctx: &egui::Context, ui: &mut egui::Ui, app: &mu
     if tool_pill(ui, app, "插件", ModalKind::Plugin, true) && app.plugins.is_empty() {
         app.discover_plugins(ctx);
     }
+    tool_pill(ui, app, "时间线", ModalKind::Timeline, true);
     tool_pill(ui, app, "别名", ModalKind::Alias, true);
     if tool_pill(ui, app, "审计链", ModalKind::SessionLog, true) {
         app.load_session_log(ctx);

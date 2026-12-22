@@ -4,6 +4,55 @@ All notable changes to ForensicDB Viewer are documented in this file.
 
 ## [Unreleased]
 
+### 复审追加十六修复（2026-12-21：`N-63`）
+
+- **N-63（P3 · 统一命令规范化并封堵 `helpers_only` 尾随空格/点别名绕过）**：`plugin-host/src/rpc.rs` 的 `is_known_interpreter` 去除首尾空白及尾随点，`resolve_command_path` 新增 `has_noncanonical_command_alias` 拒绝前导/尾随空格与路径段尾随点别名（`bin\node.exe.` / `bin\node.exe ` / `node.exe ` 等）；`helpers_only` 分支统一先解析并校验 canonical 命令路径（缺失命令改为返回 `MissingEntry` 而非 `Verified`），并向 `spawn` 返回绑定的 `VerifiedSpawnTarget`；`spawn` 未 pin 分支亦统一走 `resolve_command_path`。`desktop-egui/src/modals.rs` 将跳过探测判断收紧为 `starts_with("skipped runtime probe:")`。补充 `N-63` 尾随空格/点别名与缺失命令断言。
+
+### 复审追加十五修复（2026-12-21：`N-61` ~ `N-62`）
+
+- **N-61 / N-62（P3 · 彻底移除插件发现阶段自动执行 `--version` 子进程）**：`plugin-host/src/rpc.rs` 的 `probe_plugin_runtime_with_integrity` 改为纯路径解析（不创建任何子进程、读线程或管道，`version` 恒为 `None`），从根源消除读线程/句柄泄漏、孤儿后代进程、宿主输出管道 EOF 阻塞与多插件串行超时叠加；同时在 `helpers_only` 模式下仍强制拒绝裸解释器阴影与未 pin 的目录内解释器。`desktop-egui/src/modals.rs` 对完整性校验未通过跳过探测的场景改显黄色「⊘ 已跳过运行时探测（校验未通过）」。补充纯路径解析与 `helpers_only` 未 pin 拒绝单测。
+
+### 复审追加十四修复（2026-12-21：`N-59` ~ `N-60`）
+
+- **N-59（P2 · 禁止 `plugin-list`/发现阶段自动执行绝对路径解释器）**：`plugin-host/src/rpc.rs` 的 `probe_plugin_runtime_with_integrity` 仅允许对**裸命令名**且经系统 `PATH` 解析、不在插件目录内的解释器自动执行 `--version`；对未 pin 或已 pin 的绝对路径、相对路径及目录内可执行文件一律仅返回解析路径与 `version: None`；补充根外绝对路径 `python.exe` 不执行 `--version` 单测。
+- **N-60（P3 · 探测总超时覆盖 stdout/stderr 读取与 UI 超时告警）**：`run_probe_command_with_timeout` 改为通过独立读线程（按首行/`MAX_PROBE_OUTPUT_BYTES` 终止）与共享 `deadline` 的 `recv_timeout` 等待 stdout/stderr，防止包装器退出后后代进程继续持有管道导致阻塞；`desktop-egui/src/modals.rs` 在 `available: true` 但存在探测 `error` 时改为黄色告警「运行时探测异常」并展示错误 tooltip；补充后代持管包装器超时单测。
+
+### 复审追加十三修复（2026-12-21：`N-57` ~ `N-58`）
+
+- **N-57（P1 · 阻止 `plugin-list`/发现阶段执行哈希不匹配的插件内解释器）**：`plugin-host/src/rpc.rs` 新增 `probe_plugin_runtime_with_integrity`，`inspect_plugins` 与 `probe_plugin_runtime` 均在完整性为 `Mismatch`/`MissingEntry` 时跳过探测并返回 `available: false`；同时插件目录内任何可执行文件（即使已 pin）在列表/发现阶段一律不执行 `--version`，彻底消除检查阶段副作用；补充篡改捆绑解释器跳过探测单测。
+- **N-58（P3 · 系统解释器 `--version` 探测增加 2s 超时与 kill/reap）**：`plugin-host/src/rpc.rs` 新增 `run_probe_command_with_timeout`（`RUNTIME_PROBE_TIMEOUT = 2s`，`MAX_PROBE_OUTPUT_BYTES = 4096`），超时主动终止并回收子进程，防止挂起解释器阻塞 `plugin-list` 与桌面后台插件发现线程；补充挂起探测超时单测。
+- **低优先级边界顺手补齐**：`desktop-egui/src/timeline.rs` 的 `looks_like_event` 补充 `raw_ts` / `rowid` 字段。
+
+### 复审追加十二修复（2026-12-21：`N-54` ~ `N-56`）
+
+- **N-54（P1 · 阻止插件根目录同名假解释器劫持）**：`plugin-host/src/rpc.rs` 新增 `find_interpreter_shadow_in_root` 与 `has_pinned_hash_for_canon_path`，重写 `resolve_command_path`：单段解释器名严禁解析到 `manifest.root_dir`，且发现插件根目录存在同名文件（含 Windows `.exe`/`.cmd`/`.bat`/`.com` 与无扩展名变体）立即拒绝校验、探测与启动（含未配置 `sha256` 的插件）；`find_command_on_path` 跳过空/`.` 项；位于插件目录内的解释器必须显式固定在 `manifest.files_sha256` 中。补充假 `python.exe`/无扩展名 `python` 阴影与未 pin 捆绑解释器单测。
+- **N-55（P3 · 相对路径命令按插件根目录解析与解释器列表扩展）**：`resolve_command_path` 对含分隔符的相对命令（如 `bin/python.exe`）按 `manifest.root_dir` 解析并防目录逃逸，`probe_plugin_runtime` 复用同一解析器（且不对未 pin 的目录内解释器执行 `--version`）；扩展 `is_known_interpreter` 覆盖 `ruby`/`perl`/`sh`/`bash`/`cmd`/`pwsh`/`powershell`/`php`/`lua`/`tclsh` 并拒绝 `/c`/`/k`/`-Command`/`-EncodedCommand`/`-enc`/`-r` 等内联执行参数。补充 `bin/python.exe` 探测与 pin 通过单测。
+- **N-56（P3 · 单行 JSONL 时间线与 UTF-8 BOM 兼容）**：`desktop-egui/src/timeline.rs` `parse_timeline_text` 剥离前置 UTF-8 BOM，并将含时间线字段的单个 JSON 对象按单元素事件数组解析；补充单行/带换行/带 BOM JSONL 与无关 JSON 对象单测。
+
+### 复审追加十一修复（2026-12-21：`N-50` ~ `N-53`）
+
+- **N-50（Timeline 时间戳 UTF-8 切片 panic 与 `.jsonl` 过滤不一致）**：`desktop-egui/src/timeline.rs` 重写 `extract_day_bucket`（先校验前 10 字节均为 ASCII 数字/连字符再 `get(..10)`）并新增 `format_short_day`（避免对 `"未知日期"` 等多字节文本执行 `&day[5..10]`），同时新增 `parse_timeline_text` 真实支持单个 JSON 与逐行 JSONL 文件；补充多字节/缺失时间戳与 JSONL 解析单测。
+- **N-51（插件完整性校验绑定实际执行目标与辅助文件）**：`plugin-host/src/rpc.rs` 新增 `verify_plugin_integrity_with_target`、`is_known_interpreter`、`locate_interpreter_script_arg` 与可选 `manifest.files_sha256`；解释型插件强制校验实际脚本参数与 `manifest.entry` 解析为同一 canonical 路径（并拒绝 `-c`/`-m`/`-e`/`--eval` 等内联执行），编译型插件校验实际解析到的可执行文件；`JsonRpcPluginClient::spawn` 直接执行校验后的 canonical 路径/参数消除 TOCTOU；`PluginIntegrityStatus::Verified` 新增 `scope` 字段（`entry_only` / `entry_and_helpers` / `helpers_only`），插件弹窗明确提示是否包含导入模块；补充 `entry != evil.py`、内联 `-c` 与辅助文件篡改/逃逸单测。
+- **N-52（MCP `decode_blob` 严格参数校验、行上限与错误类别保留）**：`cli/src/mcp.rs` 将 `descriptor_path`/`message` 改为完整 `match session_string_strict(...)` 拒绝非法类型/空路径/仅传 `message` 的静默回退；新增 `read_line_bounded`（`MAX_MCP_LINE_BYTES = 32 MiB`）防止超长行放大内存；`forward_to_session` 直接保留原始 `ServiceError` 文案类别不再统一误包为 `InvalidArgument`；补充单测。
+- **N-53（Timeline 跳转校验事件 `source` 与当前源）**：`desktop-egui/src/timeline.rs` 新增 `resolve_event_source`（按 `SourceId` / 规范化路径 / 唯一文件名匹配已打开源），仅在 `Active` 匹配时启用 `Hex`/`跳转表`，`OtherOpen` 改为显式 `切至来源` 按钮，`Unmatched`/`Ambiguous` 禁用跳转并提示原因，防止多来源时间线跨源误跳；补充多来源与重名歧义单测。
+
+### 提前落地路线图功能（准备 `0.3.5`，待审计后升版）
+
+- **BLOB 递归解码链扩展（源自 `v0.4.0`）**：`core/crates/format-protobuf/src/extra_decoders.rs` 新增纯 Rust 有界解码：`zstd`（`ruzstd`）、`lz4` 帧（`lz4_flex`）、`bplist00` 递归展开与 **`NSKeyedArchiver`** `$objects`/`CF$UID` 引用解析（含循环/越界/预算保护）、严格全消费 `CBOR` 与 `MessagePack` 容器解码；`core-app::decode_blob` 优先为 `NSKeyedArchiver` 走引用展开路径。
+- **`.binpb` / `FileDescriptorSet` 描述符导入（源自 `v0.4.0`）**：`format-protobuf` 接入纯 Rust `prost-reflect`（无需 `protoc`），提供 `list_descriptor_messages` 与 `decode_protobuf_with_descriptor`；`core-app` 暴露 `list_protobuf_descriptor_messages` / `decode_blob_with_descriptor`；CLI `fdbv decode-blob` 新增 `--descriptor` / `--message`；MCP `decode_blob` 同步支持 `descriptor_path` / `message`。
+- **本地只读 MCP Server（源自 `v0.5.0`）**：`core/crates/cli/src/mcp.rs` 新增 `fdbv mcp`（stdio 换行分隔 JSON-RPC 2.0，`protocolVersion: "2024-11-05"`），复用 `CoreService` 与严格参数校验暴露 15 个只读取证工具（支持全局 `--fast-close`）。
+- **插件清单完整性校验与本机运行时检测（源自 `v0.5.0`）**：`plugin-host` 为 `PluginManifest` 增加可选 `sha256`/`entry`/`files_sha256` 字段，新增 `verify_plugin_integrity`（防目录逃逸、绑定实际执行路径、`spawn` 校验失败拒启）、`probe_plugin_runtime` 与 `inspect_plugins`；`core-app` 暴露 `inspect_plugins`；`fdbv plugin-list` 输出完整性与运行时状态；`desktop-egui` 插件弹窗展示状态徽标。
+- **通用取证时间线视图（源自 `v0.4.0`）**：`desktop-egui/src/timeline.rs` 新增 `ModalKind::Timeline`（「时间线」顶栏按钮与插件弹窗「在时间线中打开」入口），支持导入 `app_timeline` 插件输出或 JSON/JSONL 文件、可点击按日柱状分布图、关键词/来源/类别筛选、复制摘要以及按来源安全回跳原表或 Hex 偏移。
+- **历史小债清理**：`core/crates/export` 在文件原子落盘后流式实算并回填 `ExportResult.sha256`（即导出产物自身 SHA-256，与 CSV `# meta` 中的原始证据 SHA-256 语义区分；附单测校验）；`cli/src/main.rs` 新增 `apply_regex_ignore_case` 避免重复嵌套 `(?i:`。
+
+### 复审追加十修复（2026-12-21：`N-49`）
+
+- **N-49（`session_tree` 的 `dataset` 严格类型校验）**：`cli/src/main.rs` 将 `session_tree` 中可选 `dataset`/`dataset_id` 改为 `session_string_strict`（仅缺省或 `null` 回退首数据集），非字符串类型返回 `InvalidArgument`；并入 `n48_session_rejects_invalid_numeric_and_blob_id_types` 断言。
+
+### 复审追加九修复（2026-12-21：`N-48`）
+
+- **N-48（补齐剩余 session 可选参数严格类型校验）**：`cli/src/main.rs` 新增 `session_i64_strict` 与 `value_u64_strict`（移除宽容 `session_u64`），并将 `hex`（`offset`/`len`）、`locate_offset`（`offset`）、`locate_row`（`dataset`/`rowid`）、`recover_deleted`（`max_results` 并校验 `usize::try_from`）、`sql`（`sql`）、`search` 正则模式（`max_match_len`）、`decode_blob`（`blob_id`，避免类型错误回退 main）与 `read_log_window`（`offset`）统一迁移至严格校验助手。新增 `n48_session_rejects_invalid_numeric_and_blob_id_types` 单测。
+
 ### 复审追加八修复（2026-12-21：`N-47`）
 
 - **N-47（session 布尔/字符串/数值/编码等可选参数严格类型校验）**：`cli/src/main.rs` 新增 `session_bool_strict`、`session_string_strict`、`session_u64_strict` 与 `value_bool_strict`，并将 `parse_encodings_value` 改为 `Result<Vec<String>, ServiceError>`；接入 `open`、`open_sqlcipher`、`close`（校验失败前不从 `opened` 移除源）、`export`、`info`、`search` 简写、`search_log`、`read_log_window` 与 `extract_strings`，仅缺省或 `null` 视为未提供，避免 `ignore_case: "true"`、`is_regex: "true"`、`encodings: ["utf-8", 123]` 等被静默忽略。新增 `n47_session_rejects_invalid_bool_string_u64_and_encodings_types` 单测。

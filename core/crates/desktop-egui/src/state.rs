@@ -9,7 +9,7 @@ use forensic_db_core::{CoreService, SearchStatus};
 use forensic_db_evidence::AuditChainReport;
 use forensic_db_format_sqlite::{RecoveredRecord, RecoveryReport, SqlCipherPreset};
 use forensic_db_model::{ByteSpan, PageData, PageSummary, TimestampCandidate};
-use forensic_db_plugin_host::PluginManifest;
+use forensic_db_plugin_host::{PluginInspectReport, PluginManifest};
 use forensic_db_service::{
     BlobExportMode, ByteSearchHit, ByteSearchMode, CellValue, DatasetId, DatasetSchema,
     DatasetSummary, DecodeNode, EpochInfo, ExportFormat, ExportOptions, ExportResult,
@@ -52,6 +52,7 @@ pub enum ModalKind {
     SqlCipher,
     Export,
     Plugin,
+    Timeline,
     Alias,
     SessionLog,
     Appearance,
@@ -66,6 +67,7 @@ impl ModalKind {
             Self::SqlCipher => "sqlcipher",
             Self::Export => "export",
             Self::Plugin => "plugin",
+            Self::Timeline => "timeline",
             Self::Alias => "alias",
             Self::SessionLog => "session_log",
             Self::Appearance => "appearance",
@@ -334,6 +336,7 @@ pub enum BgResult {
     },
     PluginsDiscovered {
         manifests: Vec<PluginManifest>,
+        reports: Vec<PluginInspectReport>,
     },
     PluginCalled {
         result: Result<serde_json::Value, String>,
@@ -536,11 +539,19 @@ pub struct ForensicApp {
     // Plugin modal
     pub plugins_dir: String,
     pub plugins: Vec<PluginManifest>,
+    pub plugin_reports: Vec<PluginInspectReport>,
     pub selected_plugin_idx: Option<usize>,
     pub plugin_method: String,
     pub plugin_params_json: String,
     pub plugin_output: String,
     pub plugin_running: bool,
+
+    // Timeline modal (v0.4.0)
+    pub timeline_events: Vec<crate::timeline::TimelineEvent>,
+    pub timeline_day_filter: Option<String>,
+    pub timeline_source_filter: String,
+    pub timeline_category_filter: String,
+    pub timeline_query: String,
 
     // SessionLog modal
     pub session_events: Vec<SessionEvent>,
@@ -733,11 +744,17 @@ impl ForensicApp {
             last_export: None,
             plugins_dir,
             plugins: Vec::new(),
+            plugin_reports: Vec::new(),
             selected_plugin_idx: None,
             plugin_method: "plugin.info".to_string(),
             plugin_params_json: "{}".to_string(),
             plugin_output: String::new(),
             plugin_running: false,
+            timeline_events: Vec::new(),
+            timeline_day_filter: None,
+            timeline_source_filter: String::new(),
+            timeline_category_filter: String::new(),
+            timeline_query: String::new(),
             session_events: Vec::new(),
             audit_chain: None,
         };
@@ -1964,8 +1981,9 @@ impl ForensicApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let manifests = service.list_plugins(&dir);
-            let _ = tx.send(BgResult::PluginsDiscovered { manifests });
+            let reports = service.inspect_plugins(&dir);
+            let manifests = reports.iter().map(|r| r.manifest.clone()).collect();
+            let _ = tx.send(BgResult::PluginsDiscovered { manifests, reports });
             ctx.request_repaint();
         });
     }
@@ -2559,7 +2577,7 @@ impl ForensicApp {
                         self.audit_chain = Some(ch);
                     }
                 }
-                BgResult::PluginsDiscovered { manifests } => {
+                BgResult::PluginsDiscovered { manifests, reports } => {
                     // N-11 item 4: keep selection only if the same plugin id still exists,
                     // otherwise drop it so call_selected_plugin never runs the wrong plugin.
                     let previous_id = self
@@ -2567,6 +2585,7 @@ impl ForensicApp {
                         .and_then(|i| self.plugins.get(i))
                         .map(|p| p.id.clone());
                     self.plugins = manifests;
+                    self.plugin_reports = reports;
                     self.selected_plugin_idx = match previous_id {
                         Some(id) => self.plugins.iter().position(|p| p.id == id),
                         None => (!self.plugins.is_empty()).then_some(0),

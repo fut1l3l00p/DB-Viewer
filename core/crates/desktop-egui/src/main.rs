@@ -9,6 +9,7 @@ mod sidebar;
 mod state;
 mod table_view;
 mod theme;
+mod timeline;
 
 use eframe::egui::{self, CornerRadius, RichText, ViewportCommand};
 use state::{CenterTab, ForensicApp};
