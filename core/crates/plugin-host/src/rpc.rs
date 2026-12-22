@@ -1446,21 +1446,23 @@ import time; time.sleep(30)
         ));
 
         // N-54: fake interpreter shadowing bare `python` / `python.exe` in root_dir must fail!
-        let fake_py = dir.join("python.exe");
-        fs::write(&fake_py, b"not a real python").unwrap();
         let mut shadow_m = py_base.clone();
         shadow_m.sha256 = Some(real_hash.clone());
-        assert!(matches!(
-            verify_plugin_integrity(&shadow_m),
-            PluginIntegrityStatus::Mismatch { .. }
-        ));
-        assert!(JsonRpcPluginClient::spawn(&shadow_m).is_err());
-        assert!(!probe_plugin_runtime(&shadow_m).available);
-        // Unpinned spawn also rejects bare interpreter shadow in root_dir.
-        assert!(JsonRpcPluginClient::spawn(&py_base).is_err());
-        let _ = fs::remove_file(&fake_py);
+        if cfg!(windows) {
+            let fake_py = dir.join("python.exe");
+            fs::write(&fake_py, b"not a real python").unwrap();
+            assert!(matches!(
+                verify_plugin_integrity(&shadow_m),
+                PluginIntegrityStatus::Mismatch { .. }
+            ));
+            assert!(JsonRpcPluginClient::spawn(&shadow_m).is_err());
+            assert!(!probe_plugin_runtime(&shadow_m).available);
+            // Unpinned spawn also rejects bare interpreter shadow in root_dir.
+            assert!(JsonRpcPluginClient::spawn(&py_base).is_err());
+            let _ = fs::remove_file(&fake_py);
+        }
 
-        // N-54 (no-ext variant): bare `python` file in root_dir must also be rejected.
+        // N-54 (no-ext variant): bare `python` file in root_dir must also be rejected on all OSes.
         let fake_py_noext = dir.join("python");
         fs::write(&fake_py_noext, b"not a real python").unwrap();
         assert!(matches!(
@@ -1468,6 +1470,8 @@ import time; time.sleep(30)
             PluginIntegrityStatus::Mismatch { .. }
         ));
         assert!(JsonRpcPluginClient::spawn(&shadow_m).is_err());
+        assert!(!probe_plugin_runtime(&shadow_m).available);
+        assert!(JsonRpcPluginClient::spawn(&py_base).is_err());
         let _ = fs::remove_file(&fake_py_noext);
 
         // N-55 & N-54: relative interpreter `bin/python.exe` inside root_dir resolves against
