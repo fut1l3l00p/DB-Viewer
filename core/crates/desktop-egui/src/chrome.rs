@@ -2,9 +2,9 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Layout, Pos2, ResizeDirection, RichText, Sense,
     Stroke, Vec2, ViewportCommand,
 };
-use forensic_db_service::HashState;
+use futileviewer_service::HashState;
 
-use crate::state::{format_bytes, ForensicApp, ModalKind};
+use crate::state::{format_bytes, FutileViewerApp, ModalKind};
 use crate::theme::{
     segmented_pair, STATUS_DANGER, STATUS_OK, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -74,7 +74,7 @@ pub fn handle_frameless_resize(ctx: &egui::Context) {
 
 /// Seamless, integrated Sky Glass top titlebar with responsive two-row fallback so pills
 /// never overlap window controls at smaller window widths.
-pub fn render_titlebar(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+pub fn render_titlebar(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let viewport_w = ctx.content_rect().width();
     let wrap_two_rows = should_wrap_titlebar(viewport_w) || app.theme.font_size >= 14.5;
@@ -139,7 +139,7 @@ pub fn render_titlebar(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensi
         });
 }
 
-fn render_brand(ui: &mut egui::Ui, app: &ForensicApp) {
+fn render_brand(ui: &mut egui::Ui, app: &FutileViewerApp) {
     let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
     ui.painter()
         .circle_filled(dot_rect.center(), 4.5, app.theme.accent());
@@ -150,7 +150,7 @@ fn render_brand(ui: &mut egui::Ui, app: &ForensicApp) {
     );
 
     ui.label(
-        RichText::new("ForensicDB Viewer")
+        RichText::new("futileviewer")
             .strong()
             .size(app.theme.font_size + 0.5)
             .color(TEXT_PRIMARY),
@@ -162,7 +162,7 @@ fn render_brand(ui: &mut egui::Ui, app: &ForensicApp) {
     );
 }
 
-fn render_action_and_tool_pills(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_action_and_tool_pills(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     // Primary Open button (borderless Sky Glass accent pill)
     let open_btn = egui::Button::new(
         RichText::new("打开检材")
@@ -232,7 +232,7 @@ fn render_action_and_tool_pills(ctx: &egui::Context, ui: &mut egui::Ui, app: &mu
 fn render_right_controls(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
-    app: &mut ForensicApp,
+    app: &mut FutileViewerApp,
     is_maximized: bool,
 ) {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -322,7 +322,7 @@ fn panel_pin_pill(
 
 fn tool_pill(
     ui: &mut egui::Ui,
-    app: &mut ForensicApp,
+    app: &mut FutileViewerApp,
     label: &str,
     kind: ModalKind,
     enabled: bool,
@@ -438,7 +438,7 @@ fn window_ctrl_btn(ui: &mut egui::Ui, kind: WinBtnKind, tooltip: &str) -> bool {
     resp.on_hover_text(tooltip).clicked()
 }
 
-pub fn render_status_bar(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+pub fn render_status_bar(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     let frame = egui::Frame::new()
         .fill(app.theme.surface_titlebar())
         .inner_margin(egui::Margin::symmetric(12, 4));

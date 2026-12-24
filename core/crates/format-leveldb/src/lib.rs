@@ -7,8 +7,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use forensic_db_model::{FormatParser, ParserCapabilities};
-use forensic_db_service::{
+use futileviewer_model::{FormatParser, ParserCapabilities};
+use futileviewer_service::{
     CellValue, DatasetId, DatasetKind, DatasetSchema, DatasetSummary, FieldSchema, RowData,
     ServiceError, SourceId,
 };

@@ -5,12 +5,12 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, TextureHandle};
-use forensic_db_core::{CoreService, SearchStatus};
-use forensic_db_evidence::AuditChainReport;
-use forensic_db_format_sqlite::{RecoveredRecord, RecoveryReport, SqlCipherPreset};
-use forensic_db_model::{ByteSpan, PageData, PageSummary, TimestampCandidate};
-use forensic_db_plugin_host::{PluginInspectReport, PluginManifest};
-use forensic_db_service::{
+use futileviewer_core::{CoreService, SearchStatus};
+use futileviewer_evidence::AuditChainReport;
+use futileviewer_format_sqlite::{RecoveredRecord, RecoveryReport, SqlCipherPreset};
+use futileviewer_model::{ByteSpan, PageData, PageSummary, TimestampCandidate};
+use futileviewer_plugin_host::{PluginInspectReport, PluginManifest};
+use futileviewer_service::{
     BlobExportMode, ByteSearchHit, ByteSearchMode, CellValue, DatasetId, DatasetSchema,
     DatasetSummary, DecodeNode, EpochInfo, ExportFormat, ExportOptions, ExportResult,
     ExtractedString, FilterValidation, HashState, LocateResult, LogSearchMatch, LogSearchResult,
@@ -343,7 +343,7 @@ pub enum BgResult {
     },
 }
 
-pub struct ForensicApp {
+pub struct FutileViewerApp {
     pub service: Option<Arc<CoreService>>,
     pub init_error: Option<String>,
     pub tx: mpsc::Sender<BgResult>,
@@ -558,7 +558,7 @@ pub struct ForensicApp {
     pub audit_chain: Option<AuditChainReport>,
 }
 
-impl ForensicApp {
+impl FutileViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::theme::setup_fonts(&cc.egui_ctx);
 
@@ -2681,7 +2681,7 @@ impl ForensicApp {
     }
 }
 
-impl Drop for ForensicApp {
+impl Drop for FutileViewerApp {
     fn drop(&mut self) {
         self.close_all_sources_on_exit();
     }

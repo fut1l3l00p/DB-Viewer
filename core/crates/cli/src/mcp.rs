@@ -2,13 +2,13 @@
 //!
 //! Speaks newline-delimited JSON-RPC 2.0 (`protocolVersion: "2024-11-05"`)
 //! over stdin/stdout, delegating all forensic operations directly to
-//! `CoreService` with the same strict argument validation as `fdbv session`.
+//! `CoreService` with the same strict argument validation as `futileviewer-cli session`.
 
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
 
-use forensic_db_core::CoreService;
-use forensic_db_service::{Service, ServiceError, SourceId};
+use futileviewer_core::CoreService;
+use futileviewer_service::{Service, ServiceError, SourceId};
 use serde_json::{json, Value};
 
 use crate::{
@@ -148,7 +148,7 @@ pub fn process_mcp_line(
                     "tools": {}
                 },
                 "serverInfo": {
-                    "name": "forensic-db-viewer",
+                    "name": "futileviewer",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }
@@ -213,7 +213,7 @@ fn call_mcp_tool(
     name: &str,
     args: &Value,
 ) -> (bool, Value) {
-    // Handle tools that don't map 1:1 to a single `fdbv session` command first.
+    // Handle tools that don't map 1:1 to a single `futileviewer-cli session` command first.
     match name {
         "list_sources" => {
             return match service.list_sources() {
@@ -263,8 +263,8 @@ fn call_mcp_tool(
                     Err(e) => return (true, json!({ "error": e.to_string() })),
                 };
                 let target = match session_string_strict(args, &["blob_id", "blobId"]) {
-                    Ok(Some(blob_id)) => forensic_db_service::RawTarget::Blob(
-                        forensic_db_service::BlobRefId::new(blob_id),
+                    Ok(Some(blob_id)) => futileviewer_service::RawTarget::Blob(
+                        futileviewer_service::BlobRefId::new(blob_id),
                     ),
                     Ok(None) => match parse_session_target(args, &sid) {
                         Ok(t) => t,
@@ -564,7 +564,7 @@ mod tests {
     #[test]
     fn v05_mcp_initialize_list_and_call_read_only_tools() {
         let dir = std::env::temp_dir().join(format!(
-            "fdbv_mcp_test_{}_{}",
+            "futileviewer_mcp_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn n52_mcp_rejects_invalid_descriptor_types_message_only_and_oversized_line() {
         let dir = std::env::temp_dir().join(format!(
-            "fdbv_mcp_n52_{}_{}",
+            "futileviewer_mcp_n52_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -644,7 +644,7 @@ mod tests {
             json!({"source_id": sid, "descriptor_path": 123, "message": "x"}),
             json!({"source_id": sid, "descriptor_path": [], "message": "x"}),
             json!({"source_id": sid, "descriptor_path": "", "message": "x"}),
-            json!({"source_id": sid, "message": "fdbv.Note"}),
+            json!({"source_id": sid, "message": "futileviewer.Note"}),
         ] {
             let resp = process_mcp_line(
                 &service,

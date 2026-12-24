@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use forensic_db_model::{FormatParser, ParserCapabilities};
-use forensic_db_service::{
+use futileviewer_model::{FormatParser, ParserCapabilities};
+use futileviewer_service::{
     CellValue, DatasetId, DatasetKind, DatasetSchema, DatasetSummary, FieldSchema, LogSearchMatch,
     LogSearchResult, RowData, ServiceError, SourceId, TreeNode,
 };
@@ -1217,13 +1217,13 @@ mod tests {
 
     fn unique_temp_path(tag: &str) -> std::path::PathBuf {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("fdbv_text_{tag}_{}_{id}.log", std::process::id()))
+        std::env::temp_dir().join(format!("futileviewer_text_{tag}_{}_{id}.log", std::process::id()))
     }
 
     #[test]
     fn parses_json_tree_and_flattens() {
         let dir = std::env::temp_dir();
-        let path = dir.join("fdbv_test_sample.json");
+        let path = dir.join("futileviewer_test_sample.json");
         let mut f = File::create(&path).unwrap();
         writeln!(f, r#"{{"app":"safari","ts":1700000000,"tags":["a","b"]}}"#).unwrap();
         let tree = parse_json_tree(&path).unwrap();

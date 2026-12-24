@@ -1,15 +1,15 @@
 use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, RichText, ScrollArea};
-use forensic_db_model::ByteSpan;
-use forensic_db_service::RawTarget;
+use futileviewer_model::ByteSpan;
+use futileviewer_service::RawTarget;
 
-use crate::state::ForensicApp;
+use crate::state::FutileViewerApp;
 use crate::theme::{
     glass_card_frame, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TYPE_INT,
 };
 
-pub fn render_log_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+pub fn render_log_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     let Some(source_id) = app.active_source_id.clone() else {
         ui.centered_and_justified(|ui| {
             ui.label(RichText::new("请先打开文本/日志文件进行流式搜索").color(TEXT_MUTED));

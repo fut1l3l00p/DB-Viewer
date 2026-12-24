@@ -1,25 +1,25 @@
 [package]
-name = "forensic-db-core"
+name = "futileviewer-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-forensic-db-model = { path = "../model", version = "0.3.5" }
-forensic-db-timestamp = { path = "../timestamp", version = "0.3.5" }
-forensic-db-format-detect = { path = "../format-detect", version = "0.3.5" }
-forensic-db-format-text = { path = "../format-text", version = "0.3.5" }
-forensic-db-service = { path = "../service", version = "0.3.5" }
-forensic-db-filter = { path = "../filter", version = "0.3.5" }
-forensic-db-evidence = { path = "../evidence", version = "0.3.5" }
-forensic-db-format-sqlite = { path = "../format-sqlite", version = "0.3.5" }
-forensic-db-format-plist = { path = "../format-plist", version = "0.3.5" }
-forensic-db-format-leveldb = { path = "../format-leveldb", version = "0.3.5" }
-forensic-db-format-mmkv = { path = "../format-mmkv", version = "0.3.5" }
-forensic-db-format-protobuf = { path = "../format-protobuf", version = "0.3.5" }
-forensic-db-plugin-host = { path = "../plugin-host", version = "0.3.5" }
-forensic-db-byte-search = { path = "../byte-search", version = "0.3.5" }
-forensic-db-export = { path = "../export", version = "0.3.5" }
+futileviewer-model = { path = "../model", version = "0.3.5" }
+futileviewer-timestamp = { path = "../timestamp", version = "0.3.5" }
+futileviewer-format-detect = { path = "../format-detect", version = "0.3.5" }
+futileviewer-format-text = { path = "../format-text", version = "0.3.5" }
+futileviewer-service = { path = "../service", version = "0.3.5" }
+futileviewer-filter = { path = "../filter", version = "0.3.5" }
+futileviewer-evidence = { path = "../evidence", version = "0.3.5" }
+futileviewer-format-sqlite = { path = "../format-sqlite", version = "0.3.5" }
+futileviewer-format-plist = { path = "../format-plist", version = "0.3.5" }
+futileviewer-format-leveldb = { path = "../format-leveldb", version = "0.3.5" }
+futileviewer-format-mmkv = { path = "../format-mmkv", version = "0.3.5" }
+futileviewer-format-protobuf = { path = "../format-protobuf", version = "0.3.5" }
+futileviewer-plugin-host = { path = "../plugin-host", version = "0.3.5" }
+futileviewer-byte-search = { path = "../byte-search", version = "0.3.5" }
+futileviewer-export = { path = "../export", version = "0.3.5" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +27,7 @@ serde_json = "1"
 
 [features]
 default = []
-sqlcipher = ["forensic-db-format-sqlite/sqlcipher"]
+sqlcipher = ["futileviewer-format-sqlite/sqlcipher"]
 
 [dev-dependencies]
 tempfile = "3"

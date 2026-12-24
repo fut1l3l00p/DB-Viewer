@@ -1,12 +1,12 @@
 [package]
-name = "forensic-db-export"
+name = "futileviewer-export"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-forensic-db-service = { path = "../service", version = "0.3.5" }
-forensic-db-filter = { path = "../filter", version = "0.3.5" }
+futileviewer-service = { path = "../service", version = "0.3.5" }
+futileviewer-filter = { path = "../filter", version = "0.3.5" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,4 +1,4 @@
-//! Core service implementation for ForensicDB Viewer (M1).
+//! Core service implementation for futileviewer (M1).
 //!
 //! Combines evidence intake/working-copy isolation, format sniffing (SQLite,
 //! plist and raw fallback), view-mode switching and an LRU-capped query store.
@@ -13,50 +13,50 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLock
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{SecondsFormat, Utc};
-use forensic_db_byte_search::{
+use futileviewer_byte_search::{
     search_bytes_with_progress, search_reader_with_progress, SearchOptions, SearchOutcome,
     SearchProgressCounters,
 };
-use forensic_db_evidence::{AuditChainReport, EvidenceManager};
-use forensic_db_export::{export_rows_streaming, ExportProvenance};
-use forensic_db_filter::ast::Expr;
-use forensic_db_filter::{compile_sqlite_where, eval_row, CompiledWhere, DEFAULT_TZ_OFFSET_SECS};
-use forensic_db_format_detect::detect_file;
-use forensic_db_format_leveldb::{
+use futileviewer_evidence::{AuditChainReport, EvidenceManager};
+use futileviewer_export::{export_rows_streaming, ExportProvenance};
+use futileviewer_filter::ast::Expr;
+use futileviewer_filter::{compile_sqlite_where, eval_row, CompiledWhere, DEFAULT_TZ_OFFSET_SECS};
+use futileviewer_format_detect::detect_file;
+use futileviewer_format_leveldb::{
     entries_to_rows as leveldb_entries_to_rows, leveldb_dataset_schema, leveldb_dataset_summary,
     parse_sstable_file,
 };
-use forensic_db_format_mmkv::{
+use futileviewer_format_mmkv::{
     mmkv_dataset_schema, mmkv_dataset_summary, parse_mmkv_encrypted_file, parse_mmkv_file,
     records_to_rows as mmkv_records_to_rows, MmkvRecord,
 };
-use forensic_db_format_plist::{
+use futileviewer_format_plist::{
     decode_bplist_bytes_to_nodes, flatten_plist_rows, parse_plist_file,
 };
-use forensic_db_format_protobuf::{
+use futileviewer_format_protobuf::{
     decode_blob_chain, decode_protobuf_with_descriptor as pb_decode_with_descriptor,
     list_descriptor_messages as pb_list_descriptor_messages,
 };
-use forensic_db_format_sqlite::{
+use futileviewer_format_sqlite::{
     build_page_table_map, build_page_table_map_with_pk, recover_deleted_report_targeted,
     sqlcipher_presets, RecoveredFragment, RecoveryReport, SqlCipherPreset, SqlitePageReader,
     SqliteSource,
 };
-use forensic_db_format_text::{
+use futileviewer_format_text::{
     build_text_line_index, flatten_json_rows, json_dataset_schema, json_dataset_summary,
     parse_json_tree, parse_recycle_bin_i, read_text_line_page, read_text_window_context,
     read_text_window_with_cancel, scan_text_lines_streaming, search_text_log_with_cancels,
     text_dataset_schema, text_dataset_summary, TextLineIndex,
 };
-use forensic_db_model::{
+use futileviewer_model::{
     FormatDetectionResult, PageAccess, PageData, PageSummary, ParserCapabilities,
 };
-use forensic_db_plugin_host::{
+use futileviewer_plugin_host::{
     builtin_profiles, discover_plugins, inspect_plugins as host_inspect_plugins, match_profiles,
     translate_offline, AppProfile, JsonRpcPluginClient, PluginInspectReport, PluginManifest,
     TranslateRequest, TranslateResponse, HOST_CAPABILITIES,
 };
-use forensic_db_service::{
+use futileviewer_service::{
     BlobRefId, ByteSearchHit, ByteSearchMode, Capabilities, CellValue, CountResult, DatasetId,
     DatasetKind, DatasetSchema, DatasetSummary, DecodeNode, ExportFormat, ExportOptions,
     ExportResult, ExtractedString, FieldSchema, FilterValidation, HashState, LocateResult,
@@ -64,7 +64,7 @@ use forensic_db_service::{
     RegionSpan, RowData, SearchId, Service, ServiceError, SessionEvent, SortDir, SortSpec,
     SourceId, SourceInfo, SqlCipherParams, SqlQueryResult, TreeNode, VerifyReport, ViewMode,
 };
-use forensic_db_timestamp::{
+use futileviewer_timestamp::{
     decode_f64 as ts_decode_f64, decode_i64 as ts_decode_i64, decode_uuid_timestamp,
     interpret_f64 as ts_interpret_f64, interpret_i64 as ts_interpret_i64, TimestampEpoch,
     DEFAULT_TZ_OFFSET_SECS as TS_DEFAULT_TZ_OFFSET_SECS,
@@ -245,7 +245,7 @@ struct SourceEntry {
 struct QueryEntry {
     source_id: SourceId,
     dataset_id: DatasetId,
-    sort: Vec<forensic_db_service::SortSpec>,
+    sort: Vec<futileviewer_service::SortSpec>,
     cancel: Arc<AtomicBool>,
     filter: Option<QueryFilter>,
 }
@@ -615,7 +615,7 @@ impl CoreService {
 
     /// Whether this binary was compiled with the `sqlcipher` feature enabled.
     pub fn supports_sqlcipher(&self) -> bool {
-        forensic_db_format_sqlite::SQLCIPHER_ENABLED
+        futileviewer_format_sqlite::SQLCIPHER_ENABLED
     }
 
     /// Block until the background original-evidence hash finishes.
@@ -870,7 +870,7 @@ impl CoreService {
         let worker_done = done.clone();
 
         let spawn_res = std::thread::Builder::new()
-            .name("fdbv-byte-search".to_string())
+            .name("futileviewer-byte-search".to_string())
             .spawn(move || {
                 let _done_guard = SearchDoneGuard(worker_done);
                 let options = SearchOptions::default();
@@ -1967,7 +1967,7 @@ impl CoreService {
                 read_only: true,
                 can_write: false,
                 supports_wal_views,
-                supports_sqlcipher: forensic_db_format_sqlite::SQLCIPHER_ENABLED,
+                supports_sqlcipher: futileviewer_format_sqlite::SQLCIPHER_ENABLED,
             },
             detection: Some(entry.detection.clone()),
             parser_capabilities: Some(entry.parser_capabilities.clone()),
@@ -2466,7 +2466,7 @@ impl CoreService {
             ));
         }
         let detection = detect_file(&prepared.open_path)
-            .unwrap_or_else(|_| forensic_db_format_detect::detect_bytes(&[], &[], 0, false, false));
+            .unwrap_or_else(|_| futileviewer_format_detect::detect_bytes(&[], &[], 0, false, false));
         let name = original_path
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
@@ -2579,7 +2579,7 @@ impl CoreService {
             ));
         }
         let detection = detect_file(&prepared.open_path)
-            .unwrap_or_else(|_| forensic_db_format_detect::detect_bytes(&[], &[], 0, false, false));
+            .unwrap_or_else(|_| futileviewer_format_detect::detect_bytes(&[], &[], 0, false, false));
         let name = original_path
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
@@ -3014,7 +3014,7 @@ impl Service for CoreService {
         let query_filter = match request.filter.as_deref() {
             Some(raw_filter) if !raw_filter.trim().is_empty() => {
                 let tz_offset_secs = request.tz_offset_secs.unwrap_or(DEFAULT_TZ_OFFSET_SECS);
-                let (expr, validation) = forensic_db_filter::validate_filter(raw_filter, &schema);
+                let (expr, validation) = futileviewer_filter::validate_filter(raw_filter, &schema);
                 let Some(expr) = expr else {
                     let details = validation
                         .diagnostics
@@ -3308,7 +3308,7 @@ impl Service for CoreService {
         dataset_id: &DatasetId,
     ) -> Result<FilterValidation, ServiceError> {
         let schema = self.schema(source_id, dataset_id)?;
-        let (_parsed, validation) = forensic_db_filter::validate_filter(expr, &schema);
+        let (_parsed, validation) = futileviewer_filter::validate_filter(expr, &schema);
         Ok(validation)
     }
 
@@ -5068,7 +5068,7 @@ fn fetch_in_memory_rows(
     fields: &[FieldSchema],
     cursor: Option<&str>,
     limit: usize,
-    sort: &[forensic_db_service::SortSpec],
+    sort: &[futileviewer_service::SortSpec],
 ) -> Result<PageResult<RowData>, ServiceError> {
     if limit == 0 {
         return Err(ServiceError::InvalidArgument(
@@ -5107,7 +5107,7 @@ fn stream_filter_sqlite_page(
     filter: &QueryFilter,
     cursor: Option<&str>,
     limit: usize,
-    sort: &[forensic_db_service::SortSpec],
+    sort: &[futileviewer_service::SortSpec],
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<PageResult<RowData>, ServiceError> {
     let start_match_offset = match cursor {
@@ -5263,7 +5263,7 @@ fn fetch_filtered_in_memory(
     filter: &QueryFilter,
     cursor: Option<&str>,
     limit: usize,
-    sort: &[forensic_db_service::SortSpec],
+    sort: &[futileviewer_service::SortSpec],
     query_cancel: Option<&AtomicBool>,
     source_cancel: Option<&AtomicBool>,
 ) -> Result<PageResult<RowData>, ServiceError> {
@@ -5306,7 +5306,7 @@ fn fetch_filtered_in_memory(
 fn sort_rows(
     rows: &mut [RowData],
     fields: &[FieldSchema],
-    sort: &[forensic_db_service::SortSpec],
+    sort: &[futileviewer_service::SortSpec],
 ) -> Result<(), ServiceError> {
     if sort.is_empty() {
         return Ok(());
@@ -5319,7 +5319,7 @@ fn sort_rows(
             .ok_or_else(|| {
                 ServiceError::InvalidArgument(format!("unknown sort field: {}", spec.field))
             })?;
-        let descending = matches!(spec.dir, forensic_db_service::SortDir::Desc);
+        let descending = matches!(spec.dir, futileviewer_service::SortDir::Desc);
         keys.push((index, descending));
     }
     rows.sort_by(|left, right| {
@@ -5573,7 +5573,7 @@ mod tests {
         let info = service
             .open(
                 &db_path.to_string_lossy(),
-                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+                futileviewer_service::OpenMode::WorkingCopy { copy_dir: None },
             )
             .expect("open source");
 
@@ -5591,7 +5591,7 @@ mod tests {
         // Verify the located offset actually points to the cell containing ROW_MARKER_0085.
         let slice = service
             .raw_read(
-                &forensic_db_service::RawTarget::SourceMain(info.id.clone()),
+                &futileviewer_service::RawTarget::SourceMain(info.id.clone()),
                 located.offset,
                 256,
             )
@@ -5619,7 +5619,7 @@ mod tests {
         let info = service
             .open(
                 &db_path.to_string_lossy(),
-                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+                futileviewer_service::OpenMode::WorkingCopy { copy_dir: None },
             )
             .expect("open");
         let copy_dir = PathBuf::from(info.working_copy_dir.expect("copy dir"));
@@ -5634,7 +5634,7 @@ mod tests {
             .expect("write corrupt plist");
         let err = service.open(
             &bad_plist.to_string_lossy(),
-            forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+            futileviewer_service::OpenMode::WorkingCopy { copy_dir: None },
         );
         assert!(err.is_err(), "corrupt bplist must fail to open");
         assert!(
@@ -5661,14 +5661,14 @@ mod tests {
         let info = service
             .open(
                 &db_path.to_string_lossy(),
-                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+                futileviewer_service::OpenMode::WorkingCopy { copy_dir: None },
             )
             .expect("open");
         let _ = service.wait_hash(&info.id).expect("wait hash");
         let qid = service
-            .query(forensic_db_service::QueryRequest {
+            .query(futileviewer_service::QueryRequest {
                 source_id: info.id.clone(),
-                dataset_id: forensic_db_service::DatasetId::new("items"),
+                dataset_id: futileviewer_service::DatasetId::new("items"),
                 filter: None,
                 sort: Vec::new(),
                 page_size: None,
@@ -5676,27 +5676,27 @@ mod tests {
             })
             .expect("query");
 
-        let opts_orig = forensic_db_service::ExportOptions {
+        let opts_orig = futileviewer_service::ExportOptions {
             output_path: Some(db_path.to_string_lossy().into_owned()),
             include_metadata_header: false,
             include_decoded_timestamps: false,
             timezone: "UTC+08:00".to_string(),
-            blob_mode: forensic_db_service::BlobExportMode::Skip,
+            blob_mode: futileviewer_service::BlobExportMode::Skip,
             limit: None,
         };
-        let err1 = service.export(&qid, forensic_db_service::ExportFormat::Csv, opts_orig);
+        let err1 = service.export(&qid, futileviewer_service::ExportFormat::Csv, opts_orig);
         assert!(err1.is_err(), "exporting onto original DB must be rejected");
 
         let wal_target = work.path().join("guard.sqlite-wal");
-        let opts_wal = forensic_db_service::ExportOptions {
+        let opts_wal = futileviewer_service::ExportOptions {
             output_path: Some(wal_target.to_string_lossy().into_owned()),
             include_metadata_header: false,
             include_decoded_timestamps: false,
             timezone: "UTC+08:00".to_string(),
-            blob_mode: forensic_db_service::BlobExportMode::Skip,
+            blob_mode: futileviewer_service::BlobExportMode::Skip,
             limit: None,
         };
-        let err2 = service.export(&qid, forensic_db_service::ExportFormat::JsonLines, opts_wal);
+        let err2 = service.export(&qid, futileviewer_service::ExportFormat::JsonLines, opts_wal);
         assert!(
             err2.is_err(),
             "exporting onto -wal companion must be rejected"
@@ -5705,15 +5705,15 @@ mod tests {
         // R-07: Hardlink pointing to original DB must also be rejected.
         let hardlink_path = work.path().join("guard_hardlink.sqlite");
         if std::fs::hard_link(&db_path, &hardlink_path).is_ok() {
-            let opts_hl = forensic_db_service::ExportOptions {
+            let opts_hl = futileviewer_service::ExportOptions {
                 output_path: Some(hardlink_path.to_string_lossy().into_owned()),
                 include_metadata_header: false,
                 include_decoded_timestamps: false,
                 timezone: "UTC+08:00".to_string(),
-                blob_mode: forensic_db_service::BlobExportMode::Skip,
+                blob_mode: futileviewer_service::BlobExportMode::Skip,
                 limit: None,
             };
-            let err3 = service.export(&qid, forensic_db_service::ExportFormat::Csv, opts_hl);
+            let err3 = service.export(&qid, futileviewer_service::ExportFormat::Csv, opts_hl);
             assert!(
                 err3.is_err(),
                 "exporting onto hardlink of original DB must be rejected"
@@ -5741,14 +5741,14 @@ mod tests {
         let info = service
             .open(
                 &bin_path.to_string_lossy(),
-                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+                futileviewer_service::OpenMode::WorkingCopy { copy_dir: None },
             )
             .expect("open");
 
         let sid = service
             .start_byte_search(
-                &forensic_db_service::RawTarget::SourceMain(info.id.clone()),
-                forensic_db_service::ByteSearchMode::Text {
+                &futileviewer_service::RawTarget::SourceMain(info.id.clone()),
+                futileviewer_service::ByteSearchMode::Text {
                     pattern: "FINDME_123".to_string(),
                     encodings: vec!["utf-8".to_string()],
                     ascii_case_insensitive: false,
@@ -5857,7 +5857,7 @@ mod tests {
         let info = service
             .open(
                 &db_path.to_string_lossy(),
-                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+                futileviewer_service::OpenMode::WorkingCopy { copy_dir: None },
             )
             .expect("open");
         let copy_path = service.get_source(&info.id).expect("src").open_path.clone();
@@ -5877,8 +5877,8 @@ mod tests {
         let query_cancel_flag = service.get_query(&qid).expect("qentry").cancel.clone();
         let sid = service
             .start_byte_search(
-                &forensic_db_service::RawTarget::SourceMain(info.id.clone()),
-                forensic_db_service::ByteSearchMode::Text {
+                &futileviewer_service::RawTarget::SourceMain(info.id.clone()),
+                futileviewer_service::ByteSearchMode::Text {
                     pattern: "NOT_PRESENT_XYZ".to_string(),
                     encodings: vec!["utf-8".to_string()],
                     ascii_case_insensitive: false,
@@ -5925,7 +5925,7 @@ mod tests {
         let info = service
             .open(
                 &db_path.to_string_lossy(),
-                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+                futileviewer_service::OpenMode::WorkingCopy { copy_dir: None },
             )
             .expect("open");
 
@@ -5983,7 +5983,7 @@ mod tests {
         let info = service
             .open(
                 &db_path.to_string_lossy(),
-                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+                futileviewer_service::OpenMode::WorkingCopy { copy_dir: None },
             )
             .expect("open");
         service.wait_hash(&info.id).expect("wait hash");
@@ -6003,13 +6003,13 @@ mod tests {
         let out_over = work.path().join("over.jsonl");
         let err = service.export(
             &qid,
-            forensic_db_service::ExportFormat::JsonLines,
-            forensic_db_service::ExportOptions {
+            futileviewer_service::ExportFormat::JsonLines,
+            futileviewer_service::ExportOptions {
                 output_path: Some(out_over.to_string_lossy().into_owned()),
                 include_metadata_header: true,
                 include_decoded_timestamps: false,
                 timezone: "UTC+08:00".to_string(),
-                blob_mode: forensic_db_service::BlobExportMode::Skip,
+                blob_mode: futileviewer_service::BlobExportMode::Skip,
                 limit: Some((MAX_EXPORT_ROWS + 1) as u64),
             },
         );
@@ -6020,13 +6020,13 @@ mod tests {
         let res = service
             .export(
                 &qid,
-                forensic_db_service::ExportFormat::JsonLines,
-                forensic_db_service::ExportOptions {
+                futileviewer_service::ExportFormat::JsonLines,
+                futileviewer_service::ExportOptions {
                     output_path: Some(out_ok.to_string_lossy().into_owned()),
                     include_metadata_header: true,
                     include_decoded_timestamps: false,
                     timezone: "UTC+08:00".to_string(),
-                    blob_mode: forensic_db_service::BlobExportMode::Skip,
+                    blob_mode: futileviewer_service::BlobExportMode::Skip,
                     limit: Some(2),
                 },
             )
@@ -6195,7 +6195,7 @@ import time; time.sleep(10)
         let info = service
             .open(
                 &db_path.to_string_lossy(),
-                forensic_db_service::OpenMode::WorkingCopy { copy_dir: None },
+                futileviewer_service::OpenMode::WorkingCopy { copy_dir: None },
             )
             .expect("open");
         let copy_path = service.get_source(&info.id).expect("src").open_path.clone();

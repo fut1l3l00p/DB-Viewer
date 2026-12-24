@@ -1,6 +1,6 @@
 //! Shared schema lookups used by validation, evaluation and pushdown.
 
-use forensic_db_service::{DatasetSchema, FieldSchema};
+use futileviewer_service::{DatasetSchema, FieldSchema};
 
 use crate::timestamp::TimestampEpoch;
 

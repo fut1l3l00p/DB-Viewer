@@ -7,7 +7,7 @@ use std::io::Cursor;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 
-use forensic_db_service::{CellValue, DecodeNode, RowData, ServiceError, TreeNode};
+use futileviewer_service::{CellValue, DecodeNode, RowData, ServiceError, TreeNode};
 use plist::Value;
 
 const MAX_HEADER_INSPECT_BYTES: usize = 2048;

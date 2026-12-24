@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use chrono::{FixedOffset, SecondsFormat, TimeZone, Utc};
-use forensic_db_service::{
+use futileviewer_service::{
     BlobExportMode, BlobRefId, CellValue, DatasetSchema, ExportFormat, ExportOptions, ExportResult,
     FieldSchema, RowData, ServiceError, SortSpec, ViewMode,
 };
@@ -488,7 +488,7 @@ fn temp_export_path(target: &Path) -> PathBuf {
         .unwrap_or(0);
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     parent.join(format!(
-        ".{file_name}.fdbv-tmp-{}-{nanos}-{seq}",
+        ".{file_name}.futileviewer-tmp-{}-{nanos}-{seq}",
         std::process::id()
     ))
 }
@@ -567,7 +567,7 @@ fn atomic_replace_file(tmp_path: &Path, target: &Path) -> Result<(), ServiceErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forensic_db_service::{
+    use futileviewer_service::{
         BlobExportMode, CellValue, DatasetId, ExportFormat, ExportOptions, FieldSchema,
         FieldSemantic, RowData, SortDir, SortSpec, SourceId, ViewMode,
     };
@@ -891,7 +891,7 @@ mod tests {
         let out_jsonl = dir.path().join("failed.jsonl");
         let base = sample_rows();
 
-        // 1. Page iterator error mid-stream must leave zero `.fdbv-tmp-*` files.
+        // 1. Page iterator error mid-stream must leave zero `.futileviewer-tmp-*` files.
         let pages = vec![
             Ok(base.clone()),
             Err(ServiceError::Io("injected page read failure".to_string())),
@@ -911,14 +911,14 @@ mod tests {
         let leftovers: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains("fdbv-tmp"))
+            .filter(|e| e.file_name().to_string_lossy().contains("futileviewer-tmp"))
             .collect();
         assert!(
             leftovers.is_empty(),
             "temp files leaked on page error: {leftovers:?}"
         );
 
-        // 2. Oversized BLOB callback error must also leave zero `.fdbv-tmp-*` files.
+        // 2. Oversized BLOB callback error must also leave zero `.futileviewer-tmp-*` files.
         let err2 = export_rows_streaming(
             &out_jsonl,
             ExportFormat::JsonLines,
@@ -937,7 +937,7 @@ mod tests {
         let leftovers2: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains("fdbv-tmp"))
+            .filter(|e| e.file_name().to_string_lossy().contains("futileviewer-tmp"))
             .collect();
         assert!(
             leftovers2.is_empty(),

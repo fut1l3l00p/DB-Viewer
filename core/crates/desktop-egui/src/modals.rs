@@ -5,11 +5,11 @@ use eframe::egui::{
     self, Color32, CornerRadius, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Vec2,
 };
 use egui_extras::{Column, TableBuilder};
-use forensic_db_model::ByteSpan;
-use forensic_db_service::{BlobExportMode, ExportFormat, HashState, RawTarget, SqlCipherParams};
+use futileviewer_model::ByteSpan;
+use futileviewer_service::{BlobExportMode, ExportFormat, HashState, RawTarget, SqlCipherParams};
 
 use crate::state::{
-    format_cell_short, normalize_sqlcipher_key, recovery_fragment_target, ForensicApp, ModalKind,
+    format_cell_short, normalize_sqlcipher_key, recovery_fragment_target, FutileViewerApp, ModalKind,
     ModalResizeEdge, TIMEZONE_OPTIONS,
 };
 use crate::theme::{
@@ -18,7 +18,7 @@ use crate::theme::{
     TEXT_SECONDARY, TYPE_INT,
 };
 
-pub fn render_active_modal(ctx: &egui::Context, app: &mut ForensicApp) {
+pub fn render_active_modal(ctx: &egui::Context, app: &mut FutileViewerApp) {
     // E-12: Only close modal on Escape when no TextEdit/IME has keyboard focus
     if app.active_modal.is_some()
         && !ctx.egui_wants_keyboard_input()
@@ -67,7 +67,7 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut ForensicApp) {
         220.0_f32.min(work_area.height()),
     );
     let default_rect = Rect::from_center_size(work_area.center(), Vec2::new(clamped_w, clamped_h));
-    let modal_id = egui::Id::NULL.with(("fdbv_modal", modal.id_str()));
+    let modal_id = egui::Id::NULL.with(("futileviewer_modal", modal.id_str()));
 
     let mut rect = app
         .modal_rects
@@ -429,7 +429,7 @@ pub fn apply_modal_resize(
     Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
 }
 
-fn render_page_explorer(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_page_explorer(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("关键字:").small().color(TEXT_SECONDARY));
         let resp = ui.add(
@@ -775,7 +775,7 @@ fn render_page_explorer(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forens
 fn render_pages_list_body(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
-    app: &mut ForensicApp,
+    app: &mut FutileViewerApp,
     jump_offset: &mut Option<(RawTarget, u64)>,
 ) {
     let mut clicked_page: Option<u32> = None;
@@ -1087,7 +1087,7 @@ fn render_pages_list_body(
     }
 }
 
-fn render_byte_search(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_byte_search(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     // E-02: Single-flight throttled poll (never spawns threads on every frame)
     app.poll_byte_search_if_due(ctx);
 
@@ -1193,7 +1193,7 @@ fn render_byte_search(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensic
     }
 }
 
-fn render_sql_console(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_sql_console(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     ui.label(
         RichText::new(
             "仅允许只读 SELECT / PRAGMA（受 SQLite query_only=ON、Authorizer 与 30 秒超时保护）",
@@ -1285,7 +1285,7 @@ fn render_sql_console(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensic
     }
 }
 
-fn render_sqlcipher_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_sqlcipher_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     if !app.service.as_ref().is_some_and(|s| s.supports_sqlcipher()) {
         ui.label(
             RichText::new("当前构建未启用 `sqlcipher` feature，打开加密库将返回不支持提示。")
@@ -1382,7 +1382,7 @@ fn render_sqlcipher_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Fore
     }
 }
 
-fn render_export_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_export_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     if let Some(ref bq) = app.bound_query {
         ui.label(
             RichText::new(format!("绑定数据集: {}", bq.dataset_id.0))
@@ -1465,7 +1465,7 @@ fn render_export_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensi
     }
 }
 
-fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     ui.horizontal(|ui| {
         ui.label("插件目录:");
         ui.add(egui::TextEdit::singleline(&mut app.plugins_dir).desired_width(340.0));
@@ -1499,7 +1499,7 @@ fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensi
     {
         ui.horizontal_wrapped(|ui| {
             let (int_txt, int_color, int_tip) = match &report.integrity {
-                forensic_db_plugin_host::PluginIntegrityStatus::Verified {
+                futileviewer_plugin_host::PluginIntegrityStatus::Verified {
                     scope, file, ..
                 } => {
                     if scope == "entry_and_helpers" {
@@ -1524,12 +1524,12 @@ fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensi
                         )
                     }
                 }
-                forensic_db_plugin_host::PluginIntegrityStatus::Unconfigured => (
+                futileviewer_plugin_host::PluginIntegrityStatus::Unconfigured => (
                     "○ 未配置 sha256",
                     TEXT_MUTED,
                     "可在 manifest.json 配置 sha256/files_sha256 开启启动前校验".to_string(),
                 ),
-                forensic_db_plugin_host::PluginIntegrityStatus::Mismatch {
+                futileviewer_plugin_host::PluginIntegrityStatus::Mismatch {
                     file,
                     expected,
                     actual,
@@ -1538,7 +1538,7 @@ fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensi
                     STATUS_DANGER,
                     format!("{file}: 期望 {expected}，实际 {actual}"),
                 ),
-                forensic_db_plugin_host::PluginIntegrityStatus::MissingEntry { file, reason } => (
+                futileviewer_plugin_host::PluginIntegrityStatus::MissingEntry { file, reason } => (
                     "⚠ 入口/依赖校验失败（禁止启动）",
                     STATUS_WARN,
                     format!("{file}: {reason}"),
@@ -1638,7 +1638,7 @@ fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensi
     });
 }
 
-fn render_alias_modal(ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_alias_modal(ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut app.alias_new_key)
@@ -1681,7 +1681,7 @@ fn render_alias_modal(ui: &mut egui::Ui, app: &mut ForensicApp) {
     }
 }
 
-fn render_session_log_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_session_log_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     ui.horizontal(|ui| {
         if ui.button("刷新与校验哈希链").clicked() {
             app.load_session_log(ctx);
@@ -1723,7 +1723,7 @@ fn render_session_log_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Fo
         });
 }
 
-fn render_appearance_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_appearance_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     let mut changed = false;
 
     ui.horizontal(|ui| {

@@ -39,13 +39,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace --exclude forensic-db-desktop-egui
+        run: cargo test --workspace --exclude futileviewer-desktop-egui
 
       - name: Run Clippy (-D warnings)
-        run: cargo clippy --workspace --exclude forensic-db-desktop-egui --all-targets -- -D warnings
-
-      - name: Clippy napi-bridge crate (-D warnings)
-        run: cargo clippy --manifest-path core/crates/napi-bridge/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude futileviewer-desktop-egui --all-targets -- -D warnings
 
       - name: Install cargo-deny and audit dependencies
         if: matrix.os == 'ubuntu-latest'
@@ -79,14 +76,14 @@ jobs:
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@5cb072d7354962be830356aa6b146f7612846014 # v2.7.5
 
-      - name: Check forensic-db-desktop-egui
-        run: cargo check -p forensic-db-desktop-egui
+      - name: Check futileviewer-desktop-egui
+        run: cargo check -p futileviewer-desktop-egui
 
-      - name: Clippy forensic-db-desktop-egui (-D warnings)
-        run: cargo clippy -p forensic-db-desktop-egui --all-targets -- -D warnings
+      - name: Clippy futileviewer-desktop-egui (-D warnings)
+        run: cargo clippy -p futileviewer-desktop-egui --all-targets -- -D warnings
 
-      - name: Test forensic-db-desktop-egui
-        run: cargo test -p forensic-db-desktop-egui
+      - name: Test futileviewer-desktop-egui
+        run: cargo test -p futileviewer-desktop-egui
 
   rust-sqlcipher:
     name: SQLCipher Feature Build & Tests
@@ -104,35 +101,7 @@ jobs:
         uses: Swatinem/rust-cache@5cb072d7354962be830356aa6b146f7612846014 # v2.7.5
 
       - name: Test format-sqlite with sqlcipher feature
-        run: cargo test -p forensic-db-format-sqlite --features sqlcipher
+        run: cargo test -p futileviewer-format-sqlite --features sqlcipher
 
-      - name: Check core-app & napi-bridge with sqlcipher feature
-        run: |
-          cargo check -p forensic-db-core --features sqlcipher
-          cargo check --manifest-path core/crates/napi-bridge/Cargo.toml --features sqlcipher
-
-  desktop-renderer:
-    name: Desktop TypeScript & Vite Build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Set up Node.js
-        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: desktop/package-lock.json
-
-      - name: Install desktop dependencies
-        working-directory: desktop
-        run: npm ci
-
-      - name: Run Electron security unit tests
-        working-directory: desktop
-        run: node --test electron/security.test.cjs
-
-      - name: Type-check and build renderer
-        working-directory: desktop
-        run: npm run build:renderer
+      - name: Check core-app with sqlcipher feature
+        run: cargo check -p futileviewer-core --features sqlcipher

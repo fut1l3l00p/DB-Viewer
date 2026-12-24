@@ -3,10 +3,10 @@ use std::sync::Arc;
 use eframe::egui::{
     self, Color32, CornerRadius, Order, Pos2, Rect, RichText, ScrollArea, Stroke, Vec2,
 };
-use forensic_db_service::{CellValue, DecodeNode, RawTarget};
+use futileviewer_service::{CellValue, DecodeNode, RawTarget};
 
 use crate::state::{
-    cell_contains_truncated_line_marker, extract_tombstone_context, format_cell_short, ForensicApp,
+    cell_contains_truncated_line_marker, extract_tombstone_context, format_cell_short, FutileViewerApp,
     TombstoneContext,
 };
 use crate::theme::{
@@ -18,7 +18,7 @@ const MAX_INSPECTOR_TEXT_CHARS: usize = 4096;
 /// N-11 item 10: hard cap for inline 展开全文 rendering.
 const MAX_INSPECTOR_EXPANDED_CHARS: usize = 65_536;
 
-pub fn render_inspector_docked(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+pub fn render_inspector_docked(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     if !app.theme.inspector_pinned {
         return;
     }
@@ -43,7 +43,7 @@ pub fn render_inspector_docked(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut
         });
 }
 
-pub fn render_inspector_peek_overlay(ctx: &egui::Context, app: &mut ForensicApp, full_rect: Rect) {
+pub fn render_inspector_peek_overlay(ctx: &egui::Context, app: &mut FutileViewerApp, full_rect: Rect) {
     if app.theme.inspector_pinned {
         app.inspector_hover_rect = None;
         return;
@@ -89,7 +89,7 @@ pub fn render_inspector_peek_overlay(ctx: &egui::Context, app: &mut ForensicApp,
     app.inspector_hover_rect = Some(area_resp.response.rect);
 }
 
-fn render_inspector_contents(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_inspector_contents(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("属性与取证检视").strong().color(TEXT_PRIMARY));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -634,7 +634,7 @@ fn render_inspector_contents(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut F
     }
 }
 
-fn render_recovered_rec_line(ui: &mut egui::Ui, rec: &forensic_db_format_sqlite::RecoveredRecord) {
+fn render_recovered_rec_line(ui: &mut egui::Ui, rec: &futileviewer_format_sqlite::RecoveredRecord) {
     let is_wal = rec.wal_frame_index.is_some();
     let card_fill = if is_wal {
         Color32::from_rgba_unmultiplied(255, 249, 236, 242)

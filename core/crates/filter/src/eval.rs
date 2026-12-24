@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use forensic_db_service::{CellValue, DatasetSchema, RowData};
+use futileviewer_service::{CellValue, DatasetSchema, RowData};
 use regex::{Regex, RegexBuilder};
 
 use crate::ast::{CompOp, Expr, Literal};
@@ -43,7 +43,7 @@ pub fn eval_row(
 }
 
 /// Shared Unicode case-insensitive substring check (used by streaming eval and
-/// the `fdbv_icontains` SQLite UDF).
+/// the `futileviewer_icontains` SQLite UDF).
 pub(crate) fn icontains_impl(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }

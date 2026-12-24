@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::io::Cursor;
 
-use forensic_db_service::DecodeNode;
+use futileviewer_service::DecodeNode;
 use lz4_flex::frame::FrameDecoder;
 use prost_reflect::prost::Message as _;
 use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value as PbValue};

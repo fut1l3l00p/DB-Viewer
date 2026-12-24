@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate synthetic M0 SQLite fixtures for ForensicDB Viewer.
+"""Generate synthetic M0 SQLite fixtures for futileviewer.
 
 Pure Python 3 standard library. Produces only fictional data:
   - wal_test.db (+ wal_test.db-wal, wal_test.db-shm) with uncheckpointed WAL rows

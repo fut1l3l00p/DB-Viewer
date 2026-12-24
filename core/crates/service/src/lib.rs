@@ -1,4 +1,4 @@
-//! Core contract crate for ForensicDB Viewer (M0).
+//! Core contract crate for futileviewer (M0).
 //!
 //! Exposes the stable [`Service`] trait, DTOs, and error types shared by the
 //! Tauri IPC adapter, the optional HTTP adapter, and the CLI. No format
@@ -10,12 +10,12 @@ pub mod service;
 
 pub use dto::*;
 pub use error::ServiceError;
-pub use forensic_db_model::{
+pub use futileviewer_model::{
     ByteSpan, Confidence, DeletedStatus, EncryptionHint, FormatDetectionResult, FormatMetadata,
     FormatParser, PageAccess, PageData, PageSummary, ParserCapabilities, Record, RecordValue,
     TimestampCandidate,
 };
-pub use forensic_db_timestamp::EpochInfo;
+pub use futileviewer_timestamp::EpochInfo;
 pub use service::Service;
 
 #[cfg(test)]

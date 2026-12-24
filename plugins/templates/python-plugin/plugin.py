@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Minimal ForensicDB Viewer out-of-process JSON-RPC 2.0 plugin template.
+"""Minimal futileviewer out-of-process JSON-RPC 2.0 plugin template.
 
 Framing: `Content-Length: <bytes>\r\n\r\n<utf-8 json>` over stdin/stdout.
-Supports bidirectional host services via `plugins/_sdk/fdbv_host.py`:
+Supports bidirectional host services via `plugins/_sdk/futileviewer_host.py`:
 - `host.sqlite.query` (hardened read-only SQLite + automatic WAL working copy + optional SQLCipher)
 - `host.blob.decode`  (recursive BLOB decode chain)
 - `host.timestamp.decode` (11-epoch + UUIDv1/v7 timestamp engine)
@@ -19,7 +19,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "_sdk"))
-from fdbv_host import HostClient, read_message, write_message
+from futileviewer_host import HostClient, read_message, write_message
 
 
 def handle_request(req: dict):

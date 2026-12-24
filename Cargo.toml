@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["spikes/spike2-sqlcipher", "spikes/spike3-tauri-ipc", "spikes/spike5-ts-gen", "core/crates/napi-bridge"]
+exclude = ["spikes/spike2-sqlcipher", "spikes/spike3-tauri-ipc", "spikes/spike5-ts-gen"]
 members = [
     "core/crates/model",
     "core/crates/timestamp",

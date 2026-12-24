@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 
-use forensic_db_model::{PageAccess, PageData, PageSummary};
+use futileviewer_model::{PageAccess, PageData, PageSummary};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 

@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use forensic_db_service::{ServiceError, ViewMode};
+use futileviewer_service::{ServiceError, ViewMode};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OpenFlags};
@@ -82,7 +82,7 @@ pub(crate) fn open_readonly_raw(
     }
     .map_err(|error| map_sqlite_error("open sqlite database", error))?;
 
-    forensic_db_filter::pushdown::register_filter_udfs(&connection)
+    futileviewer_filter::pushdown::register_filter_udfs(&connection)
         .map_err(|error| map_sqlite_error("register filter functions", error))?;
     Ok(connection)
 }

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use forensic_db_service::{HashState, OpenMode, ServiceError, SourceId};
+use futileviewer_service::{HashState, OpenMode, ServiceError, SourceId};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
@@ -265,7 +265,7 @@ fn session_logger_appends_and_filters_events() {
     let raw = fs::read_to_string(logger.path()).expect("read jsonl");
     assert_eq!(raw.lines().count(), 3);
     for line in raw.lines() {
-        let _: forensic_db_service::SessionEvent = serde_json::from_str(line).expect("valid jsonl");
+        let _: futileviewer_service::SessionEvent = serde_json::from_str(line).expect("valid jsonl");
     }
 }
 

@@ -1,15 +1,15 @@
 [package]
-name = "forensic-db-cli"
+name = "futileviewer-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "fdbv"
+name = "futileviewer-cli"
 path = "src/main.rs"
 
 [dependencies]
-forensic-db-service = { path = "../service", version = "0.3.5" }
-forensic-db-core = { path = "../core-app", version = "0.3.5" }
+futileviewer-service = { path = "../service", version = "0.3.5" }
+futileviewer-core = { path = "../core-app", version = "0.3.5" }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"

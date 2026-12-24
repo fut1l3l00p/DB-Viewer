@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use forensic_db_model::{Confidence, EncryptionHint, FormatDetectionResult, FormatMetadata};
+use futileviewer_model::{Confidence, EncryptionHint, FormatDetectionResult, FormatMetadata};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const BPLIST_MAGIC: &[u8; 8] = b"bplist00";

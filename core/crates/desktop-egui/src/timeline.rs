@@ -8,10 +8,10 @@ use std::collections::BTreeMap;
 use eframe::egui::{
     self, Color32, CornerRadius, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Vec2,
 };
-use forensic_db_service::{DatasetId, RawTarget, SourceId, SourceInfo};
+use futileviewer_service::{DatasetId, RawTarget, SourceId, SourceInfo};
 use serde_json::Value;
 
-use crate::state::{CenterTab, ForensicApp};
+use crate::state::{CenterTab, FutileViewerApp};
 use crate::theme::{STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TYPE_INT};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -289,7 +289,7 @@ pub fn event_matches_filter(
     true
 }
 
-pub fn render_timeline_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+pub fn render_timeline_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     // Top actions bar
     ui.horizontal_wrapped(|ui| {
         if ui.button("从插件结果导入").clicked() {
@@ -669,7 +669,7 @@ pub fn render_timeline_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut F
             ctx,
             RawTarget::SourceMain(sid),
             off,
-            Some(vec![forensic_db_model::ByteSpan {
+            Some(vec![futileviewer_model::ByteSpan {
                 offset: off,
                 len: 16,
             }]),
@@ -789,7 +789,7 @@ mod tests {
 
     #[test]
     fn n53_resolve_event_source_prevents_cross_source_jump() {
-        use forensic_db_service::{Capabilities, HashState, ViewMode};
+        use futileviewer_service::{Capabilities, HashState, ViewMode};
         let mk = |id: &str, path: &str, name: &str| SourceInfo {
             id: SourceId::new(id),
             path: path.to_string(),

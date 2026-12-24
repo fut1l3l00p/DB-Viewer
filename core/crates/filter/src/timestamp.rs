@@ -8,7 +8,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
-use forensic_db_service::CellValue;
+use futileviewer_service::CellValue;
 use serde::{Deserialize, Serialize};
 
 /// Default display timezone offset (UTC+8 in seconds).
@@ -406,7 +406,7 @@ pub fn guess_candidate_epochs(val: &CellValue, tz_offset_secs: i32) -> Vec<Times
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forensic_db_service::BlobRefId;
+    use futileviewer_service::BlobRefId;
 
     const REF_UNIX_SEC: i64 = 1_735_689_600; // 2025-01-01T00:00:00Z
 

@@ -19,8 +19,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use forensic_db_model::{DeletedStatus, PageAccess};
-use forensic_db_service::{ServiceError, ViewMode};
+use futileviewer_model::{DeletedStatus, PageAccess};
+use futileviewer_service::{ServiceError, ViewMode};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -2379,9 +2379,9 @@ mod tests {
 
         let table_map = {
             let source = crate::SqliteSource::open(
-                forensic_db_service::SourceId::new("test-src"),
+                futileviewer_service::SourceId::new("test-src"),
                 db_path.clone(),
-                forensic_db_service::ViewMode::MainWithWal,
+                futileviewer_service::ViewMode::MainWithWal,
             )
             .unwrap();
             crate::build_page_table_map(&db_path, &source, None)
@@ -2507,9 +2507,9 @@ mod tests {
 
         let table_map = {
             let source = crate::SqliteSource::open(
-                forensic_db_service::SourceId::new("walonly-src"),
+                futileviewer_service::SourceId::new("walonly-src"),
                 db_path.clone(),
-                forensic_db_service::ViewMode::MainWithWal,
+                futileviewer_service::ViewMode::MainWithWal,
             )
             .unwrap();
             crate::build_page_table_map(&db_path, &source, None)

@@ -1,6 +1,6 @@
 //! Static validation of filter ASTs against a [`DatasetSchema`].
 
-use forensic_db_service::{DatasetSchema, FilterDiagnostic, FilterValidation};
+use futileviewer_service::{DatasetSchema, FilterDiagnostic, FilterValidation};
 
 use crate::ast::{CompOp, Expr, Literal, Span};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
@@ -96,7 +96,7 @@ impl StaticInfo {
     }
 }
 
-fn field_static_type(field: &forensic_db_service::FieldSchema) -> StaticType {
+fn field_static_type(field: &futileviewer_service::FieldSchema) -> StaticType {
     let source = if field.storage_affinity.trim().is_empty() {
         field.declared_type.to_ascii_uppercase()
     } else {

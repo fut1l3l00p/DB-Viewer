@@ -8,7 +8,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_sdk"))
-from fdbv_host import HostClient, quote_ident, read_message, write_message
+from futileviewer_host import HostClient, quote_ident, read_message, write_message
 
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
 

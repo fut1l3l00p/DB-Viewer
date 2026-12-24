@@ -1,13 +1,13 @@
 use eframe::egui::{self, Color32, RichText, ScrollArea};
-use forensic_db_model::ByteSpan;
-use forensic_db_service::RawTarget;
+use futileviewer_model::ByteSpan;
+use futileviewer_service::RawTarget;
 
-use crate::state::{format_bytes, ForensicApp, STRING_SCAN_MAX_BYTES};
+use crate::state::{format_bytes, FutileViewerApp, STRING_SCAN_MAX_BYTES};
 use crate::theme::{
     glass_card_frame, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TYPE_INT,
 };
 
-pub fn render_hex_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+pub fn render_hex_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     let Some(target) = app.effective_hex_target() else {
         ui.centered_and_justified(|ui| {
             ui.label(RichText::new("请先打开检材以查看原始字节").color(TEXT_MUTED));
@@ -122,7 +122,7 @@ pub fn render_hex_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Forensi
     }
 }
 
-fn render_hex_dump(ui: &mut egui::Ui, app: &ForensicApp, target: &RawTarget) {
+fn render_hex_dump(ui: &mut egui::Ui, app: &FutileViewerApp, target: &RawTarget) {
     // A-16: strictly verify highlight target matches current effective target
     let active_spans: &[ByteSpan] = match &app.hex_highlights {
         Some((hl_target, spans)) if hl_target == target => spans.as_slice(),
@@ -188,7 +188,7 @@ fn render_hex_dump(ui: &mut egui::Ui, app: &ForensicApp, target: &RawTarget) {
 fn render_string_extractor(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
-    app: &mut ForensicApp,
+    app: &mut FutileViewerApp,
     target: &RawTarget,
 ) {
     let mut jump_req: Option<(u64, u64)> = None;

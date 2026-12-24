@@ -3,19 +3,11 @@ target/
 **/*.rs.bk
 spikes/*/Cargo.lock
 
-# Node / Vite / Electron / Native
-node_modules/
-dist/
-dist-ssr/
-*.tsbuildinfo
-desktop/release/
-desktop/native/*.node
-# Local custom wallpaper assets (personal only, never push to public repo)
-desktop/public/local-bg.*
-
-# Keep only docs/dsl-spec.md in Git; keep planning/audit docs local-only
+# Keep only public docs in Git; keep planning/audit docs local-only
 docs/*
 !docs/dsl-spec.md
+!docs/mcp-guide.md
+!docs/plugin-security.md
 **/__pycache__/
 *.pyc
 *.pyo

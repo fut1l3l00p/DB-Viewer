@@ -1,4 +1,4 @@
-//! Read-only, hardened SQLite reader for ForensicDB Viewer (M1).
+//! Read-only, hardened SQLite reader for futileviewer (M1).
 //!
 //! Provides SQLite header sniffing, hardened connection opening for the
 //! working-copy view modes, and a [`SqliteSource`] adapter that exposes
@@ -25,8 +25,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use forensic_db_model::PageAccess;
-use forensic_db_service::CellValue;
+use futileviewer_model::PageAccess;
+use futileviewer_service::CellValue;
 
 use crate::page::read_sqlite_varint;
 
@@ -1212,7 +1212,7 @@ pub fn sqlcipher_presets() -> Vec<SqlCipherPreset> {
     ]
 }
 
-use forensic_db_service::ServiceError;
+use futileviewer_service::ServiceError;
 use rusqlite::ErrorCode;
 
 /// Map a `rusqlite` error into the service error contract without leaking

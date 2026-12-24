@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{SecondsFormat, Utc};
-use forensic_db_service::{ServiceError, SessionEvent, SourceId};
+use futileviewer_service::{ServiceError, SessionEvent, SourceId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

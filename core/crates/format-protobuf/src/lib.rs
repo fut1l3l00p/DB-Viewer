@@ -14,9 +14,9 @@ use std::io::Read;
 
 use base64::Engine as _;
 use flate2::read::{GzDecoder, ZlibDecoder};
-use forensic_db_model::{FormatParser, ParserCapabilities};
-use forensic_db_service::{DecodeNode, TreeNode};
-use forensic_db_timestamp::{interpret_i64, DEFAULT_TZ_OFFSET_SECS};
+use futileviewer_model::{FormatParser, ParserCapabilities};
+use futileviewer_service::{DecodeNode, TreeNode};
+use futileviewer_timestamp::{interpret_i64, DEFAULT_TZ_OFFSET_SECS};
 
 pub struct ProtobufParser;
 
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn v04_decodes_protobuf_with_file_descriptor_set() {
         // Minimal valid FileDescriptorSet bytes for:
-        // syntax = "proto3"; package fdbv; message Note { string title = 1; int64 ts = 2; }
+        // syntax = "proto3"; package futileviewer; message Note { string title = 1; int64 ts = 2; }
         use prost_reflect::prost::Message as _;
         use prost_reflect::prost_types::{
             field_descriptor_proto::{Label, Type},
@@ -798,7 +798,7 @@ mod tests {
         let fds = FileDescriptorSet {
             file: vec![FileDescriptorProto {
                 name: Some("note.proto".to_string()),
-                package: Some("fdbv".to_string()),
+                package: Some("futileviewer".to_string()),
                 syntax: Some("proto3".to_string()),
                 message_type: vec![DescriptorProto {
                     name: Some("Note".to_string()),
@@ -827,7 +827,7 @@ mod tests {
         };
         let desc_bytes = fds.encode_to_vec();
         let msgs = list_descriptor_messages(&desc_bytes).unwrap();
-        assert_eq!(msgs, vec!["fdbv.Note".to_string()]);
+        assert_eq!(msgs, vec!["futileviewer.Note".to_string()]);
 
         // Protobuf: title = "hello", ts = 1700000000
         let mut pb = vec![0x0a, 0x05];
@@ -835,7 +835,7 @@ mod tests {
         pb.push(0x10);
         pb.extend_from_slice(&[0x80, 0xe2, 0xcf, 0xaa, 0x06]);
 
-        let node = decode_protobuf_with_descriptor(&pb, &desc_bytes, "fdbv.Note").unwrap();
+        let node = decode_protobuf_with_descriptor(&pb, &desc_bytes, "futileviewer.Note").unwrap();
         assert_eq!(node.kind, "protobuf_typed");
         assert!(node
             .children

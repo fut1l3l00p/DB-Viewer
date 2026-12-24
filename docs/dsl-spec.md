@@ -1,4 +1,4 @@
-# ForensicDB Viewer 显示过滤器 DSL 规范
+# futileviewer 显示过滤器 DSL 规范
 
 > 版本：v1.0（对应 `docs/plan-v2.1.md` §5.4）
 > 适用范围：v0.1 显示过滤器的解析、校验、下推与流式求值契约。
@@ -126,9 +126,9 @@ literal       = string | integer | float | boolean | timestamp ;
 |---|---|---|
 | 字段与同类型字面量 `== != < <= > >=` | `typeof("f") = 'integer' \| 'real' \| 'text'` 类型守卫 + 参数化 SQL 比较（`CASE` 表达式同时输出不匹配标志列） | 类型守卫必须阻止 SQLite 隐式类型转换；`NULL` 结果在 `WHERE` 中为假 |
 | `contains` | `typeof("f") = 'text' AND instr("f", ?) > 0` | **不得使用 `LIKE`**，避免 SQLite `LIKE` 仅对 ASCII 忽略大小写和通配符转义差异 |
-| `icontains` | 注册的 Rust UDF `fdbv_icontains(field, pattern) = 1` | 与流式求值共用同一 Rust Unicode 小写包含实现 |
-| `starts_with` / `ends_with` | 注册的 Rust UDF `fdbv_starts_with` / `fdbv_ends_with` = 1 | 与流式求值共用同一 Rust 实现（空串前缀/后缀语义一致） |
-| `matches` | 注册的 Rust UDF `fdbv_regex(pattern, field) = 1`，使用 `regex` crate 并在 Rust 侧编译/缓存模式 | 语法为 Rust `regex`；非法模式在 `validate` 阶段报 `invalid_regex`；UDF 执行需有模式长度/匹配资源上限 |
+| `icontains` | 注册的 Rust UDF `futileviewer_icontains(field, pattern) = 1` | 与流式求值共用同一 Rust Unicode 小写包含实现 |
+| `starts_with` / `ends_with` | 注册的 Rust UDF `futileviewer_starts_with` / `futileviewer_ends_with` = 1 | 与流式求值共用同一 Rust 实现（空串前缀/后缀语义一致） |
+| `matches` | 注册的 Rust UDF `futileviewer_regex(pattern, field) = 1`，使用 `regex` crate 并在 Rust 侧编译/缓存模式 | 语法为 Rust `regex`；非法模式在 `validate` 阶段报 `invalid_regex`；UDF 执行需有模式长度/匹配资源上限 |
 | `in {..}` | 集合内所有字面量同类型且与字段类型兼容时：类型守卫 + `"f" IN (?, ...)` | 集合含混合类型、布尔或时间戳字面量时退回流式求值 |
 | `is null` / `is not null` | `"f" IS NULL` / `"f" IS NOT NULL` | 任意存储类型均等价，不产生不匹配计数 |
 | `ts(field)` 与时间戳字面量比较 | 按字段声明的纪元把字面量换算为该字段原生数值，再套用数值类型守卫与比较 | 仅当纪元换算可精确表达且字段 `pushdown: true` 时下推；否则流式 |

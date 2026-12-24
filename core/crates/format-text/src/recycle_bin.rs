@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use forensic_db_service::{
+use futileviewer_service::{
     CellValue, DatasetId, DatasetKind, DatasetSchema, DatasetSummary, FieldSchema, RowData,
     ServiceError, SourceId,
 };
@@ -252,7 +252,7 @@ mod tests {
     fn temp_path(tag: &str) -> std::path::PathBuf {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "fdbv_recycle_{tag}_{}_{id}.bin",
+            "futileviewer_recycle_{tag}_{}_{id}.bin",
             std::process::id()
         ))
     }

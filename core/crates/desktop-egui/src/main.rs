@@ -12,7 +12,7 @@ mod theme;
 mod timeline;
 
 use eframe::egui::{self, CornerRadius, RichText, ViewportCommand};
-use state::{CenterTab, ForensicApp};
+use state::{CenterTab, FutileViewerApp};
 use theme::{
     glass_panel_frame, paint_backdrop, STATUS_DANGER, TEXT_PRIMARY, TEXT_SECONDARY,
     THEME_STORAGE_KEY,
@@ -24,7 +24,7 @@ fn main() -> eframe::Result {
         // restoring saved `maximized: true` / `scale_factor` caused tiny startup slivers.
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
-            .with_title("ForensicDB Viewer")
+            .with_title("futileviewer")
             .with_decorations(false)
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([960.0, 620.0]),
@@ -32,10 +32,10 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "ForensicDB Viewer",
+        "futileviewer",
         options,
         Box::new(|cc| {
-            let mut app = ForensicApp::new(cc);
+            let mut app = FutileViewerApp::new(cc);
             // E-12: Open all existing argv paths and report missing ones clearly
             for arg_path in std::env::args().skip(1) {
                 if std::path::Path::new(&arg_path).exists() {
@@ -49,7 +49,7 @@ fn main() -> eframe::Result {
     )
 }
 
-impl eframe::App for ForensicApp {
+impl eframe::App for FutileViewerApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if let Ok(json) = serde_json::to_string(&self.theme) {
             storage.set_string(THEME_STORAGE_KEY, json);
@@ -214,8 +214,8 @@ impl eframe::App for ForensicApp {
 mod tests {
     use std::collections::HashMap;
 
-    use forensic_db_format_sqlite::{RecoveredRecord, RecoveredRecordField, RecoveryReport};
-    use forensic_db_service::{
+    use futileviewer_format_sqlite::{RecoveredRecord, RecoveredRecordField, RecoveryReport};
+    use futileviewer_service::{
         CellValue, DatasetId, DatasetSchema, FieldSchema, PageResult, RawTarget, RowData, SourceId,
     };
 

@@ -9,7 +9,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
-use forensic_db_model::TimestampCandidate as ModelTimestampCandidate;
+use futileviewer_model::TimestampCandidate as ModelTimestampCandidate;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 

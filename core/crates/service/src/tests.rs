@@ -395,7 +395,7 @@ fn temp_export_dir(label: &str) -> std::path::PathBuf {
         .expect("clock")
         .as_nanos();
     std::env::temp_dir().join(format!(
-        "forensic-db-service-{label}-{}-{nanos}",
+        "futileviewer-service-{label}-{}-{nanos}",
         std::process::id()
     ))
 }

@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   verify:
-    name: Pre-Release Test, Clippy & Renderer Gate
+    name: Pre-Release Test, Clippy & License Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -39,29 +39,14 @@ jobs:
         run: |
           cargo test --workspace
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --manifest-path core/crates/napi-bridge/Cargo.toml --all-targets -- -D warnings
 
       - name: Verify SQLCipher feature tests
-        run: cargo test -p forensic-db-format-sqlite --features sqlcipher
+        run: cargo test -p futileviewer-format-sqlite --features sqlcipher
 
       - name: Audit licenses
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check licenses
-
-      - name: Set up Node.js & verify renderer build
-        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: desktop/package-lock.json
-
-      - name: Run Electron security unit tests & build renderer
-        working-directory: desktop
-        run: |
-          npm ci
-          node --test electron/security.test.cjs
-          npm run build:renderer
 
   verify-windows:
     name: Pre-Release Windows Test Gate
@@ -84,7 +69,7 @@ jobs:
           python-version: '3.12'
 
       - name: Run Windows workspace tests
-        run: cargo test --workspace --exclude forensic-db-desktop-egui
+        run: cargo test --workspace --exclude futileviewer-desktop-egui
 
   build-windows:
     name: Build Windows Portable & CLI
@@ -102,13 +87,6 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@5cb072d7354962be830356aa6b146f7612846014 # v2.7.5
 
-      - name: Set up Node.js
-        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: desktop/package-lock.json
-
       - name: Install Perl & NASM for Windows SQLCipher build
         shell: pwsh
         run: |
@@ -120,40 +98,29 @@ jobs:
           & "C:\Program Files\NASM\nasm.exe" -v
 
       - name: Verify Windows SQLCipher feature tests
-        run: cargo test -p forensic-db-format-sqlite --features sqlcipher
+        run: cargo test -p futileviewer-format-sqlite --features sqlcipher
 
-      - name: Build fdbv CLI (release, with sqlcipher)
+      - name: Build futileviewer-cli (release, with sqlcipher)
         run: |
-          cargo build --release -p forensic-db-cli --features forensic-db-core/sqlcipher
-          .\target\release\fdbv.exe sqlcipher-presets
+          cargo build --release -p futileviewer-cli --features futileviewer-core/sqlcipher
+          .\target\release\futileviewer-cli.exe sqlcipher-presets
 
-      - name: Build forensic-db-viewer egui desktop (release, with sqlcipher)
-        run: cargo build --release -p forensic-db-desktop-egui --features sqlcipher
+      - name: Build futileviewer egui desktop (release, with sqlcipher)
+        run: cargo build --release -p futileviewer-desktop-egui --features sqlcipher
 
-      - name: Build napi-rs native addon (release, with sqlcipher)
-        run: cargo build --release --manifest-path core/crates/napi-bridge/Cargo.toml --features sqlcipher
-
-      - name: Stage native addon and package Windows portable app
+      - name: Stage Windows artifacts
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path desktop\native | Out-Null
-          Copy-Item -Force core\crates\napi-bridge\target\release\forensic_db_napi.dll desktop\native\forensic-db-napi.node
-          Push-Location desktop
-          npm ci
-          npm run pack:dir
-          Pop-Location
-          Compress-Archive -Path desktop\release\win-unpacked\* -DestinationPath "ForensicDB-Viewer-${{ github.ref_name }}-windows-x64-portable.zip" -Force
-          Copy-Item -Force target\release\fdbv.exe "fdbv-${{ github.ref_name }}-windows-x64.exe"
-          Copy-Item -Force target\release\forensic-db-viewer.exe "forensic-db-viewer-${{ github.ref_name }}-windows-x64.exe"
+          Copy-Item -Force target\release\futileviewer-cli.exe "futileviewer-cli-${{ github.ref_name }}-windows-x64.exe"
+          Copy-Item -Force target\release\futileviewer.exe "futileviewer-${{ github.ref_name }}-windows-x64.exe"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: windows-artifacts
           path: |
-            ForensicDB-Viewer-*-windows-x64-portable.zip
-            fdbv-*-windows-x64.exe
-            forensic-db-viewer-*-windows-x64.exe
+            futileviewer-cli-*-windows-x64.exe
+            futileviewer-*-windows-x64.exe
 
   build-linux:
     name: Build Linux CLI (with SQLCipher)
@@ -171,18 +138,18 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@5cb072d7354962be830356aa6b146f7612846014 # v2.7.5
 
-      - name: Build fdbv CLI (release, with sqlcipher feature)
-        run: cargo build --release -p forensic-db-cli --features forensic-db-core/sqlcipher
+      - name: Build futileviewer-cli (release, with sqlcipher feature)
+        run: cargo build --release -p futileviewer-cli --features futileviewer-core/sqlcipher
 
       - name: Package Linux CLI
         run: |
-          tar -czf "fdbv-${{ github.ref_name }}-linux-x64-sqlcipher.tar.gz" -C target/release fdbv
+          tar -czf "futileviewer-cli-${{ github.ref_name }}-linux-x64-sqlcipher.tar.gz" -C target/release futileviewer-cli
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: linux-artifacts
-          path: fdbv-*-linux-x64-sqlcipher.tar.gz
+          path: futileviewer-cli-*-linux-x64-sqlcipher.tar.gz
 
   publish-release:
     name: Publish GitHub Release

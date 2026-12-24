@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use forensic_db_service::{
+use futileviewer_service::{
     BlobRefId, CellValue, DatasetId, DatasetKind, DatasetSummary, ServiceError, SortDir, SortSpec,
     SourceId, ViewMode,
 };
@@ -37,7 +37,7 @@ fn dataset_kind(datasets: &[DatasetSummary], name: &str) -> DatasetKind {
         .clone()
 }
 
-fn first_int(row: &forensic_db_service::RowData) -> i64 {
+fn first_int(row: &futileviewer_service::RowData) -> i64 {
     match row.values.first() {
         Some(CellValue::Int(value)) => *value,
         other => panic!("expected integer cell, got {other:?}"),
@@ -597,7 +597,7 @@ fn cancelled_flag_interrupts_fetch_and_count() {
 #[cfg(feature = "sqlcipher")]
 #[test]
 fn sqlcipher_open_decrypts_read_only_and_rejects_wrong_key() {
-    use forensic_db_service::SqlCipherParams;
+    use futileviewer_service::SqlCipherParams;
 
     let temp = tempdir().expect("tempdir");
     let db_path = temp.path().join("encrypted_v4.db");

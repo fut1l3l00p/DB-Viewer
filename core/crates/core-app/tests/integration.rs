@@ -3,8 +3,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use forensic_db_core::CoreService;
-use forensic_db_service::{
+use futileviewer_core::CoreService;
+use futileviewer_service::{
     BlobExportMode, CellValue, DatasetId, DatasetKind, ExportFormat, ExportOptions, HashState,
     OpenMode, QueryRequest, RawTarget, Service, SortDir, SortSpec, ViewMode,
 };
@@ -107,7 +107,7 @@ fn open_working_copy(
     service: &CoreService,
     path: &Path,
     work_dir: &Path,
-) -> forensic_db_service::SourceInfo {
+) -> futileviewer_service::SourceInfo {
     service
         .open(
             &path.to_string_lossy(),
@@ -504,7 +504,7 @@ fn filter_query_on_wal_sqlite_pushdown_and_validation() {
     });
     assert!(matches!(
         invalid_query,
-        Err(forensic_db_service::ServiceError::InvalidArgument(_))
+        Err(futileviewer_service::ServiceError::InvalidArgument(_))
     ));
 
     service
@@ -618,8 +618,8 @@ mod m3_wiring_tests {
     use std::path::Path;
     use std::time::SystemTime;
 
-    use forensic_db_core::CoreService;
-    use forensic_db_service::{
+    use futileviewer_core::CoreService;
+    use futileviewer_service::{
         BlobExportMode, ByteSearchMode, DatasetId, ExportFormat, ExportOptions, OpenMode,
         QueryRequest, RawTarget, Service, SortDir, SortSpec,
     };
@@ -1406,7 +1406,7 @@ fn n26_over_budget_filtered_text_stream_resume_cursor_scans_forward_once() {
     assert!(second.next_cursor.is_some());
 
     let mut actual_lines: Vec<i64> = Vec::new();
-    let mut collect = |rows: &[forensic_db_service::RowData]| {
+    let mut collect = |rows: &[futileviewer_service::RowData]| {
         for row in rows {
             match row.values.first() {
                 Some(CellValue::Int(line_no)) => actual_lines.push(*line_no),
@@ -1539,7 +1539,7 @@ fn n27_over_budget_text_stream_filter_desc_uses_reverse_resume_cursor() {
         .expect("query desc");
 
     let p1 = service.fetch(&qid, None, 2).expect("page 1");
-    let line_nos = |page: &forensic_db_service::PageResult<forensic_db_service::RowData>| {
+    let line_nos = |page: &futileviewer_service::PageResult<futileviewer_service::RowData>| {
         page.rows
             .iter()
             .map(|r| match r.values.first() {

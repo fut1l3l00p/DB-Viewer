@@ -12,8 +12,8 @@ use std::path::Path;
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes128;
-use forensic_db_model::{FormatParser, ParserCapabilities};
-use forensic_db_service::{
+use futileviewer_model::{FormatParser, ParserCapabilities};
+use futileviewer_service::{
     CellValue, DatasetId, DatasetKind, DatasetSchema, DatasetSummary, FieldSchema, RowData,
     ServiceError, SourceId,
 };

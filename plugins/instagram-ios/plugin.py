@@ -7,7 +7,7 @@ import plistlib
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_sdk"))
-from fdbv_host import HostClient, read_message, write_message
+from futileviewer_host import HostClient, read_message, write_message
 
 COCOA_EPOCH = 978307200
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))

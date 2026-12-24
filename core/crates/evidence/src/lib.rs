@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use forensic_db_service::{
+use futileviewer_service::{
     HashState, OpenMode, ServiceError, SessionEvent, SourceId, VerifyReport,
 };
 use serde::{Deserialize, Serialize};
@@ -464,7 +464,7 @@ impl EvidenceManager {
         let root = sidecar_root.unwrap_or_else(|| {
             dirs::data_local_dir()
                 .unwrap_or_else(std::env::temp_dir)
-                .join("ForensicDBViewer")
+                .join("futileviewer")
         });
         let logger = SessionLogger::new(&root);
         let instance_id = register_instance_id();

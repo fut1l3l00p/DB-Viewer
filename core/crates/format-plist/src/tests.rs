@@ -1,6 +1,6 @@
 use std::fs;
 
-use forensic_db_service::{CellValue, ServiceError, TreeNode};
+use futileviewer_service::{CellValue, ServiceError, TreeNode};
 use plist::{Date, Dictionary, Uid, Value};
 use tempfile::tempdir;
 
@@ -52,7 +52,7 @@ fn sample_dictionary(include_uid: bool) -> Dictionary {
     dict
 }
 
-fn row_texts(row: &forensic_db_service::RowData) -> Vec<String> {
+fn row_texts(row: &futileviewer_service::RowData) -> Vec<String> {
     row.values
         .iter()
         .map(|value| match value {

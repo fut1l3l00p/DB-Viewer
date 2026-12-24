@@ -1,6 +1,6 @@
 //! SQLite scalar UDFs shared with pushdown compilation.
 
-use forensic_db_service::CellValue;
+use futileviewer_service::CellValue;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
@@ -12,7 +12,7 @@ const FLAGS: FunctionFlags = FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQL
 
 /// Register all filter helper UDFs on a SQLite connection.
 pub fn register_filter_udfs(conn: &Connection) -> rusqlite::Result<()> {
-    conn.create_scalar_function("fdbv_regex", 2, FLAGS, |ctx| {
+    conn.create_scalar_function("futileviewer_regex", 2, FLAGS, |ctx| {
         let Some(pattern) = text_arg(ctx, 0) else {
             return Ok(0i64);
         };
@@ -22,7 +22,7 @@ pub fn register_filter_udfs(conn: &Connection) -> rusqlite::Result<()> {
         Ok(i64::from(regex_matches_impl(&pattern, &text)))
     })?;
 
-    conn.create_scalar_function("fdbv_icontains", 2, FLAGS, |ctx| {
+    conn.create_scalar_function("futileviewer_icontains", 2, FLAGS, |ctx| {
         let Some(haystack) = text_arg(ctx, 0) else {
             return Ok(0i64);
         };
@@ -32,7 +32,7 @@ pub fn register_filter_udfs(conn: &Connection) -> rusqlite::Result<()> {
         Ok(i64::from(icontains_impl(&haystack, &needle)))
     })?;
 
-    conn.create_scalar_function("fdbv_starts_with", 2, FLAGS, |ctx| {
+    conn.create_scalar_function("futileviewer_starts_with", 2, FLAGS, |ctx| {
         let Some(text) = text_arg(ctx, 0) else {
             return Ok(0i64);
         };
@@ -42,7 +42,7 @@ pub fn register_filter_udfs(conn: &Connection) -> rusqlite::Result<()> {
         Ok(i64::from(text.starts_with(&prefix)))
     })?;
 
-    conn.create_scalar_function("fdbv_ends_with", 2, FLAGS, |ctx| {
+    conn.create_scalar_function("futileviewer_ends_with", 2, FLAGS, |ctx| {
         let Some(text) = text_arg(ctx, 0) else {
             return Ok(0i64);
         };
@@ -52,7 +52,7 @@ pub fn register_filter_udfs(conn: &Connection) -> rusqlite::Result<()> {
         Ok(i64::from(text.ends_with(&suffix)))
     })?;
 
-    conn.create_scalar_function("fdbv_ts_ms", 2, FLAGS, |ctx| {
+    conn.create_scalar_function("futileviewer_ts_ms", 2, FLAGS, |ctx| {
         let Some(cell) = cell_arg(ctx, 0) else {
             return Ok(None);
         };
@@ -65,7 +65,7 @@ pub fn register_filter_udfs(conn: &Connection) -> rusqlite::Result<()> {
         Ok(decode_timestamp(&cell, epoch, 0).map(|decoded| decoded.utc_ms))
     })?;
 
-    conn.create_scalar_function("fdbv_ts_ms", 3, FLAGS, |ctx| {
+    conn.create_scalar_function("futileviewer_ts_ms", 3, FLAGS, |ctx| {
         let Some(cell) = cell_arg(ctx, 0) else {
             return Ok(None);
         };
@@ -82,15 +82,15 @@ pub fn register_filter_udfs(conn: &Connection) -> rusqlite::Result<()> {
         Ok(decode_timestamp(&cell, epoch, tz_offset).map(|decoded| decoded.utc_ms))
     })?;
 
-    conn.create_scalar_function("fdbv_lower", 1, FLAGS, |ctx| {
+    conn.create_scalar_function("futileviewer_lower", 1, FLAGS, |ctx| {
         Ok(text_arg(ctx, 0).map(|text| text.to_lowercase()))
     })?;
 
-    conn.create_scalar_function("fdbv_upper", 1, FLAGS, |ctx| {
+    conn.create_scalar_function("futileviewer_upper", 1, FLAGS, |ctx| {
         Ok(text_arg(ctx, 0).map(|text| text.to_uppercase()))
     })?;
 
-    conn.create_scalar_function("fdbv_int", 1, FLAGS, |ctx| {
+    conn.create_scalar_function("futileviewer_int", 1, FLAGS, |ctx| {
         Ok(match ctx.get_raw(0) {
             ValueRef::Null => None,
             ValueRef::Integer(v) => Some(v),
@@ -103,7 +103,7 @@ pub fn register_filter_udfs(conn: &Connection) -> rusqlite::Result<()> {
         })
     })?;
 
-    conn.create_scalar_function("fdbv_text", 1, FLAGS, |ctx| {
+    conn.create_scalar_function("futileviewer_text", 1, FLAGS, |ctx| {
         Ok(match ctx.get_raw(0) {
             ValueRef::Null => None,
             ValueRef::Integer(v) => Some(v.to_string()),

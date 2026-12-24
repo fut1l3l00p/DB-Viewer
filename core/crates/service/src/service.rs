@@ -8,8 +8,8 @@ use crate::dto::{
     SqlQueryResult, TreeNode, VerifyReport, ViewMode,
 };
 use crate::error::ServiceError;
-use forensic_db_model::{PageData, PageSummary, TimestampCandidate};
-use forensic_db_timestamp::EpochInfo;
+use futileviewer_model::{PageData, PageSummary, TimestampCandidate};
+use futileviewer_timestamp::EpochInfo;
 
 /// Core service contract shared by Tauri IPC, the optional HTTP adapter and CLI.
 ///
@@ -166,7 +166,7 @@ pub trait Service {
 
     // ---- Shared Timestamp Interpreter (v0.2) ----
     fn timestamp_epochs(&self) -> Vec<EpochInfo> {
-        forensic_db_timestamp::TimestampEpoch::catalog()
+        futileviewer_timestamp::TimestampEpoch::catalog()
     }
 
     fn interpret_timestamp(
@@ -178,22 +178,22 @@ pub trait Service {
         tz_offset_secs: i32,
     ) -> Vec<TimestampCandidate> {
         if let Some(epoch_name) = manual_epoch {
-            if let Some(epoch) = forensic_db_timestamp::TimestampEpoch::from_name(epoch_name) {
+            if let Some(epoch) = futileviewer_timestamp::TimestampEpoch::from_name(epoch_name) {
                 let decoded = match raw {
                     CellValue::Int(v) => {
-                        forensic_db_timestamp::decode_i64(*v, epoch, tz_offset_secs)
+                        futileviewer_timestamp::decode_i64(*v, epoch, tz_offset_secs)
                     }
                     CellValue::Float(v) => {
-                        forensic_db_timestamp::decode_f64(*v, epoch, tz_offset_secs)
+                        futileviewer_timestamp::decode_f64(*v, epoch, tz_offset_secs)
                     }
                     CellValue::Text(s) => s
                         .trim()
                         .parse::<i64>()
                         .ok()
-                        .and_then(|v| forensic_db_timestamp::decode_i64(v, epoch, tz_offset_secs))
+                        .and_then(|v| futileviewer_timestamp::decode_i64(v, epoch, tz_offset_secs))
                         .or_else(|| {
                             s.trim().parse::<f64>().ok().and_then(|v| {
-                                forensic_db_timestamp::decode_f64(v, epoch, tz_offset_secs)
+                                futileviewer_timestamp::decode_f64(v, epoch, tz_offset_secs)
                             })
                         }),
                     _ => None,
@@ -214,18 +214,18 @@ pub trait Service {
         }
         match raw {
             CellValue::Int(v) => {
-                forensic_db_timestamp::interpret_i64(*v, field_hint, format_hint, tz_offset_secs)
+                futileviewer_timestamp::interpret_i64(*v, field_hint, format_hint, tz_offset_secs)
             }
             CellValue::Float(v) => {
-                forensic_db_timestamp::interpret_f64(*v, field_hint, format_hint, tz_offset_secs)
+                futileviewer_timestamp::interpret_f64(*v, field_hint, format_hint, tz_offset_secs)
             }
             CellValue::Text(s) => {
-                if let Some(cand) = forensic_db_timestamp::decode_uuid_timestamp(s, tz_offset_secs)
+                if let Some(cand) = futileviewer_timestamp::decode_uuid_timestamp(s, tz_offset_secs)
                 {
                     return vec![cand];
                 }
                 if let Ok(v) = s.trim().parse::<i64>() {
-                    return forensic_db_timestamp::interpret_i64(
+                    return futileviewer_timestamp::interpret_i64(
                         v,
                         field_hint,
                         format_hint,
@@ -233,7 +233,7 @@ pub trait Service {
                     );
                 }
                 if let Ok(v) = s.trim().parse::<f64>() {
-                    return forensic_db_timestamp::interpret_f64(
+                    return futileviewer_timestamp::interpret_f64(
                         v,
                         field_hint,
                         format_hint,

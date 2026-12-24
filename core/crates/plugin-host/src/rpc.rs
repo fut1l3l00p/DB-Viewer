@@ -1310,7 +1310,7 @@ import time; time.sleep(30)
     #[test]
     fn v05_plugin_integrity_and_runtime_probe() {
         let dir = std::env::temp_dir().join(format!(
-            "fdbv_plugin_integrity_{}_{}",
+            "futileviewer_plugin_integrity_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1328,7 +1328,7 @@ import time; time.sleep(30)
             version: "0.1.0".to_string(),
             kind: "decoder".to_string(),
             license: "MIT".to_string(),
-            command: "definitely-nonexistent-fdbv-runtime-xyz".to_string(),
+            command: "definitely-nonexistent-futileviewer-runtime-xyz".to_string(),
             args: vec!["entry.py".to_string()],
             formats: vec![],
             description_zh: String::new(),
@@ -1579,7 +1579,7 @@ import time; time.sleep(30)
             );
         }
         let mut helpers_only_missing = helpers_only_unpinned.clone();
-        helpers_only_missing.command = "definitely-missing-fdbv-runtime-n63".to_string();
+        helpers_only_missing.command = "definitely-missing-futileviewer-runtime-n63".to_string();
         assert!(
             matches!(
                 verify_plugin_integrity(&helpers_only_missing),
@@ -1590,7 +1590,7 @@ import time; time.sleep(30)
 
         // N-59: unpinned manifest specifying an absolute path outside root_dir must NOT execute.
         let outside_dir = std::env::temp_dir().join(format!(
-            "fdbv_plugin_abs_n59_{}_{}",
+            "futileviewer_plugin_abs_n59_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

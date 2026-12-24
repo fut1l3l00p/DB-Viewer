@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use forensic_db_filter::{CompiledWhere, SqlParam};
-use forensic_db_service::{
+use futileviewer_filter::{CompiledWhere, SqlParam};
+use futileviewer_service::{
     BlobRefId, CellValue, CountResult, DatasetId, DatasetKind, DatasetSchema, DatasetSummary,
     FieldSchema, FieldSemantic, PageResult, RowData, ServiceError, SortDir, SortSpec, SourceId,
     SqlCipherParams, SqlQueryResult, ViewMode,
@@ -26,7 +26,7 @@ const BLOB_PREVIEW_BYTES: usize = 32;
 
 /// A SQLite working-copy database exposed as a read-only [`Service`] source.
 ///
-/// [`Service`]: forensic_db_service::Service
+/// [`Service`]: futileviewer_service::Service
 pub struct SqliteSource {
     source_id: SourceId,
     path: PathBuf,

@@ -1,4 +1,4 @@
-//! Minimal M1 debug CLI (`fdbv`) for ForensicDB Viewer.
+//! Minimal M1 debug CLI (`futileviewer-cli`) for futileviewer.
 //!
 //! Every command opens an evidence source through the core service, runs one
 //! read-only operation, and always closes the source before exit so the
@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use forensic_db_core::CoreService;
-use forensic_db_service::{
+use futileviewer_core::CoreService;
+use futileviewer_service::{
     BlobExportMode, BlobRefId, ByteSearchHit, ByteSearchMode, DatasetId, DatasetSchema,
     DatasetSummary, ExportFormat, ExportOptions, ExportResult, FilterValidation, LogSearchMatch,
     OpenMode, PageResult, QueryRequest, RawTarget, RowData, SearchId, Service, ServiceError,
@@ -26,7 +26,7 @@ const DEFAULT_EXTRACT_SCAN_BYTES: u32 = 4 * 1024 * 1024;
 const READ_LOG_AUTO_LINE_NO_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Parser, Debug)]
-#[command(name = "fdbv", version, about = "ForensicDB Viewer debug CLI")]
+#[command(name = "futileviewer-cli", version, about = "futileviewer debug CLI")]
 struct Cli {
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -50,7 +50,7 @@ struct Cli {
     #[arg(long, global = true)]
     sqlcipher_key: Option<String>,
     /// Read the SQLCipher key/passphrase from a file (whitespace-trimmed).
-    /// The FDBV_SQLCIPHER_KEY environment variable is also honored when no
+    /// The FUTILEVIEWER_SQLCIPHER_KEY environment variable is also honored when no
     /// explicit key or key file is provided.
     #[arg(long, global = true, value_name = "PATH")]
     sqlcipher_key_file: Option<PathBuf>,
@@ -427,7 +427,7 @@ fn resolve_sqlcipher_key(cli: &Cli) -> Result<Option<String>, ServiceError> {
         }
         return Ok(Some(trimmed.to_string()));
     }
-    if let Ok(value) = std::env::var("FDBV_SQLCIPHER_KEY") {
+    if let Ok(value) = std::env::var("FUTILEVIEWER_SQLCIPHER_KEY") {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
             return Ok(Some(trimmed.to_string()));
@@ -653,7 +653,7 @@ fn main() -> ExitCode {
         let show_close_notice =
             !cli.json || matches!(cli.command, Command::Export { progress: true, .. });
         if show_close_notice {
-            eprintln!("[fdbv] Verifying original evidence SHA-256 on close…");
+            eprintln!("[futileviewer-cli] Verifying original evidence SHA-256 on close…");
         }
         service.close(&info.id)
     };
@@ -711,7 +711,7 @@ fn wait_hash_with_options(
     timeout_secs: Option<u64>,
     show_progress: bool,
     json_mode: bool,
-) -> Result<forensic_db_service::HashState, ServiceError> {
+) -> Result<futileviewer_service::HashState, ServiceError> {
     let start = std::time::Instant::now();
     let deadline = timeout_secs.map(|s| start + std::time::Duration::from_secs(s));
     let mut emitted_notice = false;
@@ -720,22 +720,22 @@ fn wait_hash_with_options(
     loop {
         let state = service.hash_status(source_id)?;
         match state {
-            forensic_db_service::HashState::Ready { .. } => {
+            futileviewer_service::HashState::Ready { .. } => {
                 if emitted_notice {
                     eprintln!(
-                        "[fdbv] SHA-256 verification ready ({:.2}s)",
+                        "[futileviewer-cli] SHA-256 verification ready ({:.2}s)",
                         start.elapsed().as_secs_f64()
                     );
                 }
                 return Ok(state);
             }
-            forensic_db_service::HashState::Failed { ref error } => {
+            futileviewer_service::HashState::Failed { ref error } => {
                 return Err(ServiceError::Internal(format!(
                     "SHA-256 verification failed: {error}"
                 )));
             }
-            forensic_db_service::HashState::Pending
-            | forensic_db_service::HashState::Computing { .. } => {
+            futileviewer_service::HashState::Pending
+            | futileviewer_service::HashState::Computing { .. } => {
                 let elapsed = start.elapsed();
                 if let Some(dl) = deadline {
                     if std::time::Instant::now() >= dl {
@@ -749,14 +749,14 @@ fn wait_hash_with_options(
                     || (!json_mode && elapsed >= std::time::Duration::from_millis(300));
                 if should_emit {
                     let pct = match state {
-                        forensic_db_service::HashState::Computing { progress } => {
+                        futileviewer_service::HashState::Computing { progress } => {
                             ((progress * 100.0).round() as u32).min(100)
                         }
                         _ => 0,
                     };
                     if !emitted_notice || last_pct != Some(pct) {
                         eprintln!(
-                            "[fdbv] Waiting for SHA-256 verification: {pct}% ({:.1}s)",
+                            "[futileviewer-cli] Waiting for SHA-256 verification: {pct}% ({:.1}s)",
                             elapsed.as_secs_f64()
                         );
                         emitted_notice = true;
@@ -1286,7 +1286,7 @@ fn run_jsonl_session_stream<R: BufRead, W: Write>(
         }
     }
     if !opened.is_empty() && !fast_close {
-        eprintln!("[fdbv] Verifying original evidence SHA-256 on close…");
+        eprintln!("[futileviewer-cli] Verifying original evidence SHA-256 on close…");
     }
     for sid in opened {
         if fast_close {
@@ -2470,7 +2470,7 @@ mod tests {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let root =
-            std::env::temp_dir().join(format!("fdbv_cli_n16_{}_{}", std::process::id(), nanos));
+            std::env::temp_dir().join(format!("futileviewer_cli_n16_{}_{}", std::process::id(), nanos));
         std::fs::create_dir_all(&root).expect("create temp root");
         let path = root.join("sample.log");
         std::fs::write(&path, b"line1\nline2\nline3\nline4\n").expect("write log fixture");
@@ -2497,7 +2497,7 @@ mod tests {
     #[test]
     fn cli_parses_rows_sort_specs() {
         let cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "rows",
             "sample.sqlite",
             "notes",
@@ -2518,7 +2518,7 @@ mod tests {
     #[test]
     fn cli_parses_recover_deleted_query_and_records() {
         let cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "recover-deleted",
             "sample.sqlite",
             "--query",
@@ -2550,7 +2550,7 @@ mod tests {
     #[test]
     fn cli_parses_search_log_read_log_window_and_extract_strings() {
         let search_cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "search-log",
             "app.log",
             "--query",
@@ -2583,7 +2583,7 @@ mod tests {
         }
 
         let window_cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "read-log-window",
             "app.log",
             "--offset",
@@ -2616,7 +2616,7 @@ mod tests {
         }
 
         let window_with_line_cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "read-log-window",
             "app.log",
             "--offset",
@@ -2633,7 +2633,7 @@ mod tests {
         }
 
         let strings_cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "extract-strings",
             "dump.bin",
             "--target",
@@ -2671,7 +2671,7 @@ mod tests {
     #[test]
     fn cli_parses_export_sort_key_file_and_extract_strings_bounds() {
         let export_cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "export",
             "sample.db",
             "notes",
@@ -2691,7 +2691,7 @@ mod tests {
         }
 
         let key_cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "--sqlcipher-key-file",
             "key.txt",
             "info",
@@ -2706,7 +2706,7 @@ mod tests {
         );
 
         let strings_cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "extract-strings",
             "dump.bin",
             "--start-offset",
@@ -2731,7 +2731,7 @@ mod tests {
     #[test]
     fn cli_parses_global_open_and_sqlcipher_options() {
         let cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "--no-auto-link-companions",
             "--sqlcipher-key",
             "secret",
@@ -2912,7 +2912,7 @@ mod tests {
     #[test]
     fn session_jsonl_executes_core_commands_on_temp_sqlite_db() {
         let dir = std::env::temp_dir().join(format!(
-            "fdbv_cli_session_test_{}_{}",
+            "futileviewer_cli_session_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3019,7 +3019,7 @@ mod tests {
     #[test]
     fn n20_export_waits_hash_and_session_exposes_info_and_wait_hash() {
         let dir = std::env::temp_dir().join(format!(
-            "fdbv_cli_n20_test_{}_{}",
+            "futileviewer_cli_n20_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3146,7 +3146,7 @@ mod tests {
     #[test]
     fn n30_export_cli_parses_hash_wait_flags() {
         let cli = Cli::try_parse_from([
-            "fdbv",
+            "futileviewer-cli",
             "--json",
             "export",
             "sample.db",
@@ -3198,7 +3198,7 @@ mod tests {
     #[test]
     fn n45_session_fast_close_applies_to_quit_eof_and_default_close() {
         let dir = std::env::temp_dir().join(format!(
-            "fdbv_cli_n45_{}_{}",
+            "futileviewer_cli_n45_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3329,7 +3329,7 @@ mod tests {
     #[test]
     fn n46_session_rejects_invalid_filter_and_cursor_types() {
         let dir = std::env::temp_dir().join(format!(
-            "fdbv_cli_n46_{}_{}",
+            "futileviewer_cli_n46_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3453,7 +3453,7 @@ mod tests {
     #[test]
     fn n47_session_rejects_invalid_bool_string_u64_and_encodings_types() {
         let dir = std::env::temp_dir().join(format!(
-            "fdbv_cli_n47_{}_{}",
+            "futileviewer_cli_n47_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3600,7 +3600,7 @@ mod tests {
     #[test]
     fn n48_session_rejects_invalid_numeric_and_blob_id_types() {
         let dir = std::env::temp_dir().join(format!(
-            "fdbv_cli_n48_{}_{}",
+            "futileviewer_cli_n48_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

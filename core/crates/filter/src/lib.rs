@@ -1,5 +1,5 @@
 //! Display filter DSL: lexer, parser, validator, streaming evaluator and
-//! SQLite pushdown for ForensicDB Viewer (M2).
+//! SQLite pushdown for futileviewer (M2).
 //!
 //! The public contract follows `docs/dsl-spec.md`: syntax errors carry UTF-8
 //! byte spans, strict runtime storage typing produces per-row mismatch counts,

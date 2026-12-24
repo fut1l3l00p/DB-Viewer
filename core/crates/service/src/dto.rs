@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use forensic_db_model::{FormatDetectionResult, ParserCapabilities};
+use futileviewer_model::{FormatDetectionResult, ParserCapabilities};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 

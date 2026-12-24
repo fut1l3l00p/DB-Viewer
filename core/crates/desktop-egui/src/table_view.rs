@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use eframe::egui::{self, RichText, ScrollArea};
 use egui_extras::{Column, TableBuilder};
-use forensic_db_service::{CellValue, RawTarget, SortDir, TreeNode};
+use futileviewer_service::{CellValue, RawTarget, SortDir, TreeNode};
 
 use crate::state::{
     cell_contains_truncated_line_marker, count_truncated_line_cells, format_cell_copy,
-    format_cell_short, page_has_next_page, CenterTab, ForensicApp, ModalKind,
+    format_cell_short, page_has_next_page, CenterTab, FutileViewerApp, ModalKind,
 };
 use crate::theme::{
     glass_card_frame, STATUS_DANGER, STATUS_OK, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY,
@@ -36,7 +36,7 @@ pub fn build_filter_eq_expr(field_name: &str, cell: &CellValue) -> Option<String
     }
 }
 
-pub fn render_table_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+pub fn render_table_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     if app.active_source_id.is_none() {
         ui.centered_and_justified(|ui| {
             ui.label(
@@ -82,12 +82,12 @@ pub fn render_table_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Foren
             // E-04 / N-20 / N-28: Export is strictly disabled while loading, stale, or SHA-256 not ready
             let hash_state = app.active_source_hash_state();
             let (export_label, disabled_tip) = match hash_state {
-                Some(forensic_db_service::HashState::Ready { .. }) => ("导出".to_string(), None),
-                Some(forensic_db_service::HashState::Failed { error }) => (
+                Some(futileviewer_service::HashState::Ready { .. }) => ("导出".to_string(), None),
+                Some(futileviewer_service::HashState::Failed { error }) => (
                     "导出 (校验失败)".to_string(),
                     Some(format!("原件 SHA-256 校验失败，已禁止导出：{error}")),
                 ),
-                Some(forensic_db_service::HashState::Computing { progress }) => (
+                Some(futileviewer_service::HashState::Computing { progress }) => (
                     format!("导出 ({:.0}%)", progress * 100.0),
                     Some("正在计算原件 SHA-256，校验完成后才允许导出".to_string()),
                 ),
@@ -664,7 +664,7 @@ pub fn render_table_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Foren
     }
 }
 
-pub fn render_tree_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+pub fn render_tree_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     ui.horizontal(|ui| {
         if ui.button("刷新树结构").clicked() {
             app.load_tree(ctx);

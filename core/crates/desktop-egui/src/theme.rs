@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const THEME_STORAGE_KEY: &str = "fdbv.egui.theme.v2";
+pub const THEME_STORAGE_KEY: &str = "futileviewer.egui.theme.v2";
 const MAX_WALLPAPER_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB cap (E-11)
 const MAX_WALLPAPER_DIM: u32 = 3840;
 
@@ -552,7 +552,7 @@ pub fn decode_wallpaper_image(path: &Path, blur_sigma: f32) -> Result<egui::Colo
 }
 
 pub fn upload_wallpaper_texture(ctx: &egui::Context, image: egui::ColorImage) -> TextureHandle {
-    ctx.load_texture("fdbv_wallpaper", image, TextureOptions::LINEAR)
+    ctx.load_texture("futileviewer_wallpaper", image, TextureOptions::LINEAR)
 }
 
 /// Paint seamless full-bleed Sky Glass backdrop (gradient + optional cover-cropped wallpaper + sky veil)

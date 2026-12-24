@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use forensic_db_service::{ByteSearchHit, ByteSearchMode, ServiceError};
+use futileviewer_service::{ByteSearchHit, ByteSearchMode, ServiceError};
 use memchr::memmem::Finder;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};

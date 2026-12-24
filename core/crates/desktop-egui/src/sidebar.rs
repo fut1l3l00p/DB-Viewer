@@ -3,15 +3,15 @@ use std::path::Path;
 use eframe::egui::{
     self, Color32, CornerRadius, Order, Pos2, Rect, RichText, ScrollArea, Stroke, Vec2,
 };
-use forensic_db_service::{DatasetId, SourceId, ViewMode};
+use futileviewer_service::{DatasetId, SourceId, ViewMode};
 
-use crate::state::{format_bytes, ForensicApp};
+use crate::state::{format_bytes, FutileViewerApp};
 use crate::theme::{
     glass_panel_frame, glass_panel_overlay_frame, segmented_pair, STATUS_OK, STATUS_WARN,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
-pub fn render_sidebar_docked(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+pub fn render_sidebar_docked(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     if !app.theme.sidebar_pinned {
         return;
     }
@@ -36,7 +36,7 @@ pub fn render_sidebar_docked(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut F
         });
 }
 
-pub fn render_sidebar_peek_overlay(ctx: &egui::Context, app: &mut ForensicApp, full_rect: Rect) {
+pub fn render_sidebar_peek_overlay(ctx: &egui::Context, app: &mut FutileViewerApp, full_rect: Rect) {
     if app.theme.sidebar_pinned {
         app.sidebar_hover_rect = None;
         return;
@@ -80,7 +80,7 @@ pub fn render_sidebar_peek_overlay(ctx: &egui::Context, app: &mut ForensicApp, f
     app.sidebar_hover_rect = Some(area_resp.response.rect);
 }
 
-fn render_sidebar_contents(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut ForensicApp) {
+fn render_sidebar_contents(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     let mut select_src: Option<SourceId> = None;
     let mut close_src: Option<SourceId> = None;
     let mut switch_view: Option<(SourceId, ViewMode)> = None;

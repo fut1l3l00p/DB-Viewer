@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Shared JSON-RPC 2.0 bidirectional stdio helper for ForensicDB Viewer plugins.
+"""Shared JSON-RPC 2.0 bidirectional stdio helper for futileviewer plugins.
 
-When invoked by ForensicDB Viewer v0.2.1+, plugins receive `_host_capabilities`
+When invoked by futileviewer v0.2.1+, plugins receive `_host_capabilities`
 in request params and can invoke reverse `host.*` read-only services:
 - `host.sqlite.query` (hardened read-only SQLite with automatic WAL working copy + optional SQLCipher)
 - `host.blob.decode`  (recursive gzip/zlib/bplist/json/base64/protobuf decode chain)
@@ -79,7 +79,7 @@ def _open_local_ro(db_path: str) -> sqlite3.Connection:
 
 
 class HostClient:
-    """Optional reverse-RPC client to ForensicDB Viewer's Rust Core host services."""
+    """Optional reverse-RPC client to futileviewer's Rust Core host services."""
 
     def __init__(self, params: Optional[Dict[str, Any]] = None) -> None:
         caps = (params or {}).get("_host_capabilities") or []

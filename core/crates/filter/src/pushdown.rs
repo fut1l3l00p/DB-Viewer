@@ -1,6 +1,6 @@
 //! Parameterized SQLite `WHERE` compilation with strict `typeof()` guards.
 
-use forensic_db_service::DatasetSchema;
+use futileviewer_service::DatasetSchema;
 use rusqlite::types::{Assign, ToSql};
 
 use crate::ast::{CompOp, Expr, Literal};
@@ -198,10 +198,10 @@ impl<'a> Compiler<'a> {
             .push(format!("typeof({ident}) NOT IN ('null','text')"));
         let condition = match op {
             CompOp::Contains => format!("instr({ident}, ?) > 0"),
-            CompOp::IContains => format!("fdbv_icontains({ident}, ?) = 1"),
-            CompOp::StartsWith => format!("fdbv_starts_with({ident}, ?) = 1"),
-            CompOp::EndsWith => format!("fdbv_ends_with({ident}, ?) = 1"),
-            CompOp::Matches => format!("fdbv_regex(?, {ident}) = 1"),
+            CompOp::IContains => format!("futileviewer_icontains({ident}, ?) = 1"),
+            CompOp::StartsWith => format!("futileviewer_starts_with({ident}, ?) = 1"),
+            CompOp::EndsWith => format!("futileviewer_ends_with({ident}, ?) = 1"),
+            CompOp::Matches => format!("futileviewer_regex(?, {ident}) = 1"),
             _ => return None,
         };
         Some(format!("((typeof({ident}) = 'text') AND ({condition}))"))
