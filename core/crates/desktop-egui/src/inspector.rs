@@ -6,8 +6,8 @@ use eframe::egui::{
 use futileviewer_service::{CellValue, DecodeNode, RawTarget};
 
 use crate::state::{
-    cell_contains_truncated_line_marker, extract_tombstone_context, format_cell_short, FutileViewerApp,
-    TombstoneContext,
+    cell_contains_truncated_line_marker, extract_tombstone_context, format_cell_short,
+    FutileViewerApp, TombstoneContext,
 };
 use crate::theme::{
     glass_card_frame, glass_panel_frame, glass_panel_overlay_frame, STATUS_DANGER, STATUS_OK,
@@ -43,7 +43,11 @@ pub fn render_inspector_docked(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut
         });
 }
 
-pub fn render_inspector_peek_overlay(ctx: &egui::Context, app: &mut FutileViewerApp, full_rect: Rect) {
+pub fn render_inspector_peek_overlay(
+    ctx: &egui::Context,
+    app: &mut FutileViewerApp,
+    full_rect: Rect,
+) {
     if app.theme.inspector_pinned {
         app.inspector_hover_rect = None;
         return;
@@ -599,9 +603,15 @@ fn render_inspector_contents(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut F
                             ui.add_space(4.0);
                         }
 
-                        // BLOB decode chain tree
-                        if app.blob_decode_loading || !app.blob_decode_nodes.is_empty() {
+                        // BLOB decode chain tree + .binpb FileDescriptorSet GUI import (v0.4.0)
+                        if app.blob_decode_loading
+                            || !app.blob_decode_nodes.is_empty()
+                            || !app.pb_descriptor_messages.is_empty()
+                        {
                             ui.add_space(6.0);
+                            let mut pick_desc = false;
+                            let mut clear_desc = false;
+                            let mut run_desc_decode = false;
                             glass_card_frame(&app.theme).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -613,10 +623,76 @@ fn render_inspector_contents(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut F
                                         ui.spinner();
                                     }
                                 });
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !app.pb_descriptor_loading,
+                                            egui::Button::new("导入 .binpb…").small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        pick_desc = true;
+                                    }
+                                    if app.pb_descriptor_loading {
+                                        ui.spinner();
+                                    }
+                                    if !app.pb_descriptor_messages.is_empty() {
+                                        let mut selected_msg = app.pb_descriptor_selected_msg.clone();
+                                        {
+                                            let msgs = &app.pb_descriptor_messages;
+                                            egui::ComboBox::from_id_salt("pb_desc_msg_combo")
+                                                .selected_text(&selected_msg)
+                                                .width(140.0)
+                                                .show_ui(ui, |ui| {
+                                                    for m in msgs {
+                                                        ui.selectable_value(
+                                                            &mut selected_msg,
+                                                            m.clone(),
+                                                            m,
+                                                        );
+                                                    }
+                                                });
+                                        }
+                                        if selected_msg != app.pb_descriptor_selected_msg {
+                                            // DS-07: switching message type clears old typed nodes
+                                            // and invalidates in-flight decodes for the old type.
+                                            app.set_pb_descriptor_message(selected_msg);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                app.blob_decode_target.is_some()
+                                                    && !app.blob_decode_loading,
+                                                egui::Button::new("按描述符解码").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            run_desc_decode = true;
+                                        }
+                                        if ui.small_button("清除").clicked() {
+                                            clear_desc = true;
+                                        }
+                                    }
+                                });
                                 for (i, node) in app.blob_decode_nodes.iter().enumerate() {
                                     render_decode_node(ui, node, i, 0);
                                 }
                             });
+                            if pick_desc {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Protobuf FileDescriptorSet", &["binpb", "desc", "pb"])
+                                    .pick_file()
+                                {
+                                    app.load_pb_descriptor(ctx, path.to_string_lossy().into_owned());
+                                }
+                            }
+                            if clear_desc {
+                                app.clear_pb_descriptor();
+                            }
+                            if run_desc_decode {
+                                if let Some(target) = app.blob_decode_target.clone() {
+                                    app.decode_blob_target_with_descriptor(ctx, target);
+                                }
+                            }
                         }
                     });
 

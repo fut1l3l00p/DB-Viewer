@@ -5,13 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-futileviewer-model = { path = "../model", version = "0.3.5" }
-futileviewer-service = { path = "../service", version = "0.3.5" }
-futileviewer-filter = { path = "../filter", version = "0.3.5" }
+futileviewer-model = { path = "../model", version = "0.4.0" }
+futileviewer-service = { path = "../service", version = "0.4.0" }
+futileviewer-filter = { path = "../filter", version = "0.4.0" }
 rusqlite = { version = "0.44", features = ["bundled", "hooks", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ts-rs = "10"
 
 [features]
 default = []

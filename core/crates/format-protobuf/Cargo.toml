@@ -6,10 +6,11 @@ license.workspace = true
 
 [dependencies]
 base64 = "0.22"
+brotli-decompressor = "6.4.2"
 flate2 = "1"
-futileviewer-model = { path = "../model", version = "0.3.5" }
-futileviewer-service = { path = "../service", version = "0.3.5" }
-futileviewer-timestamp = { path = "../timestamp", version = "0.3.5" }
+futileviewer-model = { path = "../model", version = "0.4.0" }
+futileviewer-service = { path = "../service", version = "0.4.0" }
+futileviewer-timestamp = { path = "../timestamp", version = "0.4.0" }
 lz4_flex = { version = "0.11", default-features = false, features = ["frame", "std"] }
 plist = "1"
 prost-reflect = { version = "0.14", default-features = false }

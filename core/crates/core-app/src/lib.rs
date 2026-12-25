@@ -88,6 +88,7 @@ const MAX_EXTRACT_SCAN_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_EXTRACT_TEXT_CHARS: usize = 300;
 const MAX_RECOVERY_PAGES: u32 = 1_000_000;
 const MAX_RECOVERY_RESULTS: usize = 100_000;
+const MAX_QUERY_LIMIT: u32 = 50_000;
 const DEFAULT_SQL_CONSOLE_TIMEOUT: Duration = Duration::from_secs(30);
 const KNOWN_SIBLING_DBS: &[&str] = &[
     "ContactsV2.sqlite",
@@ -106,6 +107,46 @@ const KNOWN_SIBLING_DBS: &[&str] = &[
 ];
 
 static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn validate_query_limit(value: u32, label: &str) -> Result<(), ServiceError> {
+    if value > MAX_QUERY_LIMIT {
+        return Err(ServiceError::InvalidArgument(format!(
+            "{label} ({value}) exceeds maximum allowed limit {MAX_QUERY_LIMIT}"
+        )));
+    }
+    Ok(())
+}
+
+fn format_cell_short(cell: &CellValue) -> String {
+    match cell {
+        CellValue::Null => "NULL".to_string(),
+        CellValue::Int(i) => i.to_string(),
+        CellValue::Float(f) => format!("{f}"),
+        CellValue::Text(s) => {
+            if s.len() <= 140 {
+                return s.clone();
+            }
+            if let Some((byte_idx, _)) = s.char_indices().nth(140) {
+                let mut out = String::with_capacity(byte_idx + 3);
+                out.push_str(&s[..byte_idx]);
+                out.push('…');
+                out
+            } else {
+                s.clone()
+            }
+        }
+        CellValue::BlobRef {
+            len, preview_hex, ..
+        } => {
+            if !preview_hex.is_empty() {
+                let short = &preview_hex[..16.min(preview_hex.len())];
+                format!("[BLOB {len} B · {short}]")
+            } else {
+                format!("[BLOB {len} B]")
+            }
+        }
+    }
+}
 
 fn resolve_sqlite_companion_target(
     requested: &Path,
@@ -1589,12 +1630,7 @@ impl CoreService {
         &self,
         descriptor_path: &Path,
     ) -> Result<Vec<String>, ServiceError> {
-        let bytes = std::fs::read(descriptor_path).map_err(|e| {
-            ServiceError::Io(format!(
-                "failed to read descriptor file {}: {e}",
-                descriptor_path.display()
-            ))
-        })?;
+        let bytes = read_descriptor_bytes_bounded(descriptor_path)?;
         pb_list_descriptor_messages(&bytes).map_err(ServiceError::InvalidArgument)
     }
 
@@ -1606,27 +1642,7 @@ impl CoreService {
         message_name: &str,
     ) -> Result<Vec<DecodeNode>, ServiceError> {
         const MAX_DECODE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
-        const MAX_DESCRIPTOR_BYTES: u64 = 16 * 1024 * 1024;
-        let desc_len = std::fs::metadata(descriptor_path)
-            .map_err(|e| {
-                ServiceError::Io(format!(
-                    "failed to stat descriptor file {}: {e}",
-                    descriptor_path.display()
-                ))
-            })?
-            .len();
-        if desc_len > MAX_DESCRIPTOR_BYTES {
-            return Err(ServiceError::InvalidArgument(format!(
-                "descriptor file exceeds {} MiB limit",
-                MAX_DESCRIPTOR_BYTES / (1024 * 1024)
-            )));
-        }
-        let desc_bytes = std::fs::read(descriptor_path).map_err(|e| {
-            ServiceError::Io(format!(
-                "failed to read descriptor file {}: {e}",
-                descriptor_path.display()
-            ))
-        })?;
+        let desc_bytes = read_descriptor_bytes_bounded(descriptor_path)?;
         let total_size = self.raw_size(target)?;
         if total_size > MAX_DECODE_INPUT_BYTES {
             return Err(ServiceError::InvalidArgument(format!(
@@ -1644,6 +1660,69 @@ impl CoreService {
         pb_decode_with_descriptor(&bytes, &desc_bytes, message_name)
             .map(|n| vec![n])
             .map_err(ServiceError::InvalidArgument)
+    }
+
+    /// Validate an export target against every currently open evidence source,
+    /// the append-only `sessions.jsonl` audit log, and the controlled sidecar/work
+    /// directory tree (DS-01 / DS-02 / GLM-22).
+    fn validate_export_target_all_sources(&self, output: &Path) -> Result<(), ServiceError> {
+        validate_export_target_basic(output)?;
+        let active_sources: Vec<Arc<SourceEntry>> = read_lock(&self.sources, "sources")?
+            .values()
+            .cloned()
+            .collect();
+        for source in &active_sources {
+            validate_export_target(output, source)?;
+        }
+        validate_export_not_equal(
+            output,
+            self.evidence.logger().path(),
+            "会话审计日志 (sessions.jsonl)",
+        )?;
+        validate_export_not_within_dir(output, self.evidence.sidecar_root(), "受控工作目录")?;
+        Ok(())
+    }
+
+    /// Atomically export pre-serialized text bytes (e.g. timeline CSV/JSONL) after
+    /// verifying `out_path` does not target any open evidence file, companion file,
+    /// hardlink, symlink, or controlled working-copy directory (K-01).
+    /// Returns the SHA-256 hex digest of the written export artifact.
+    pub fn export_guarded_text(
+        &self,
+        out_path: &Path,
+        content: &[u8],
+        kind: &str,
+    ) -> Result<String, ServiceError> {
+        const MAX_GUARDED_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+        if content.len() > MAX_GUARDED_EXPORT_BYTES {
+            return Err(ServiceError::InvalidArgument(format!(
+                "export content exceeds {} MiB limit",
+                MAX_GUARDED_EXPORT_BYTES / (1024 * 1024)
+            )));
+        }
+        self.validate_export_target_all_sources(out_path)?;
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ServiceError::Io(format!(
+                        "failed to create export directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        // Re-validate after creating the parent directory, immediately before
+        // the atomic write/rename.
+        self.validate_export_target_all_sources(out_path)?;
+        futileviewer_export::atomic_write_bytes(out_path, content)?;
+        let sha256_hex = futileviewer_export::compute_file_sha256(out_path)?;
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("kind".to_string(), kind.to_string());
+        meta.insert("out_path".to_string(), out_path.display().to_string());
+        meta.insert("bytes".to_string(), content.len().to_string());
+        meta.insert("sha256".to_string(), sha256_hex.clone());
+        let _ = self.evidence.logger().log(None, "guarded_export", meta);
+        Ok(sha256_hex)
     }
 
     /// Spawn a discovered plugin by `plugin_id`, invoke `method` with `params`
@@ -1865,7 +1944,7 @@ impl CoreService {
         if Instant::now() >= deadline {
             return Err("host.blob.decode deadline exceeded".to_string());
         }
-        let nodes = decode_blob_chain(&bytes, max_depth);
+        let nodes = decode_blob_chain_guarded(&bytes, max_depth).map_err(|e| e.to_string())?;
         serde_json::to_value(&nodes).map_err(|e| format!("serialize decode nodes: {e}"))
     }
 
@@ -2178,21 +2257,33 @@ impl CoreService {
                     )
                 })
             }
-            "bplist00" | "xml_plist" => parse_plist_file(&prepared.open_path).map(|tree| {
-                let rows = flatten_plist_rows(&tree);
-                let caps = ParserCapabilities {
-                    supports_tables: true,
-                    supports_tree: true,
-                    supports_timestamp_hints: true,
-                    ..ParserCapabilities::default()
-                };
-                (
-                    Backend::Plist { tree, rows },
-                    ViewMode::MainWithWal,
-                    "plist".to_string(),
-                    caps,
-                )
-            }),
+            "bplist00" | "xml_plist" => {
+                let path_for_parse = prepared.open_path.clone();
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    parse_plist_file(&path_for_parse)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(ServiceError::Corrupt(format!(
+                        "plist parser panicked while reading {}",
+                        path_for_parse.display()
+                    )))
+                })
+                .map(|tree| {
+                    let rows = flatten_plist_rows(&tree);
+                    let caps = ParserCapabilities {
+                        supports_tables: true,
+                        supports_tree: true,
+                        supports_timestamp_hints: true,
+                        ..ParserCapabilities::default()
+                    };
+                    (
+                        Backend::Plist { tree, rows },
+                        ViewMode::MainWithWal,
+                        "plist".to_string(),
+                        caps,
+                    )
+                })
+            }
             "json" => match parse_json_tree(&prepared.open_path) {
                 Ok(tree) => {
                     let rows = flatten_json_rows(&tree);
@@ -2465,8 +2556,9 @@ impl CoreService {
                 "ephemeral sqlite open timed out after connection".to_string(),
             ));
         }
-        let detection = detect_file(&prepared.open_path)
-            .unwrap_or_else(|_| futileviewer_format_detect::detect_bytes(&[], &[], 0, false, false));
+        let detection = detect_file(&prepared.open_path).unwrap_or_else(|_| {
+            futileviewer_format_detect::detect_bytes(&[], &[], 0, false, false)
+        });
         let name = original_path
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
@@ -2578,8 +2670,9 @@ impl CoreService {
                 "sqlcipher open timed out after decryption".to_string(),
             ));
         }
-        let detection = detect_file(&prepared.open_path)
-            .unwrap_or_else(|_| futileviewer_format_detect::detect_bytes(&[], &[], 0, false, false));
+        let detection = detect_file(&prepared.open_path).unwrap_or_else(|_| {
+            futileviewer_format_detect::detect_bytes(&[], &[], 0, false, false)
+        });
         let name = original_path
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
@@ -2769,6 +2862,7 @@ impl CoreService {
         cancel: Option<Arc<AtomicBool>>,
         deadline: Option<Instant>,
     ) -> Result<SqlQueryResult, ServiceError> {
+        validate_query_limit(limit, "SQL limit")?;
         let source = self.get_source(source_id)?;
         let mut result = {
             let backend = read_lock(&source.backend, "backend")?;
@@ -3009,6 +3103,9 @@ impl Service for CoreService {
     }
 
     fn query(&self, request: QueryRequest) -> Result<QueryId, ServiceError> {
+        if let Some(page_size) = request.page_size {
+            validate_query_limit(page_size, "page_size")?;
+        }
         let source = self.get_source(&request.source_id)?;
         let schema = self.schema(&request.source_id, &request.dataset_id)?;
         let query_filter = match request.filter.as_deref() {
@@ -3077,6 +3174,7 @@ impl Service for CoreService {
         cursor: Option<String>,
         n: u32,
     ) -> Result<PageResult<RowData>, ServiceError> {
+        validate_query_limit(n, "limit")?;
         if n == 0 {
             return Err(ServiceError::InvalidArgument(
                 "limit must be greater than zero".to_string(),
@@ -3603,13 +3701,15 @@ impl Service for CoreService {
             })?
             .to_string();
         let source = self.get_source(&query.source_id)?;
-        // F-02: Enforce SHA-256 gate BEFORE scanning rows, and forbid overwriting original/companion/working-copy paths.
+        // F-02 / DS-01: Enforce SHA-256 gate BEFORE scanning rows, and forbid
+        // overwriting any open source's original/companion/working-copy paths,
+        // audit log, or controlled sidecar/work directory.
         let sha256 = Some(self.evidence.ensure_hash_ready(&query.source_id)?);
-        validate_export_target(Path::new(&output_path), &source)?;
+        self.validate_export_target_all_sources(Path::new(&output_path))?;
         if matches!(format, ExportFormat::Csv) {
             let mut meta_os = std::ffi::OsString::from(&output_path);
             meta_os.push(".meta.json");
-            validate_export_target(Path::new(&meta_os), &source)?;
+            self.validate_export_target_all_sources(Path::new(&meta_os))?;
         }
 
         let schema = self.schema(&query.source_id, &query.dataset_id)?;
@@ -3722,6 +3822,12 @@ impl Service for CoreService {
                         let _ = tx.send(Err(err));
                     }
                 });
+                self.validate_export_target_all_sources(Path::new(&output_path))?;
+                if matches!(format, ExportFormat::Csv) {
+                    let mut meta_os = std::ffi::OsString::from(&output_path);
+                    meta_os.push(".meta.json");
+                    self.validate_export_target_all_sources(Path::new(&meta_os))?;
+                }
                 export_rows_streaming(
                     Path::new(&output_path),
                     format,
@@ -3775,6 +3881,12 @@ impl Service for CoreService {
                     }
                 }
             });
+            self.validate_export_target_all_sources(Path::new(&output_path))?;
+            if matches!(format, ExportFormat::Csv) {
+                let mut meta_os = std::ffi::OsString::from(&output_path);
+                meta_os.push(".meta.json");
+                self.validate_export_target_all_sources(Path::new(&meta_os))?;
+            }
             export_rows_streaming(
                 Path::new(&output_path),
                 format,
@@ -3852,6 +3964,75 @@ impl Service for CoreService {
     ) -> Result<SqlQueryResult, ServiceError> {
         let deadline = Instant::now() + DEFAULT_SQL_CONSOLE_TIMEOUT;
         self.execute_sql_internal(source_id, sql, limit, None, Some(deadline))
+    }
+
+    fn lookup_tombstone_live_row(
+        &self,
+        source_id: &SourceId,
+        entity_id: Option<i64>,
+        entity_pk: i64,
+        resolved_table: Option<&str>,
+    ) -> Result<futileviewer_service::TombstoneLiveRow, ServiceError> {
+        let source = self.get_source(source_id)?;
+        if source.format != "sqlite" {
+            return Err(ServiceError::Unsupported(
+                "tombstone live row lookup is only supported for SQLite sources".to_string(),
+            ));
+        }
+        let deadline = Instant::now() + DEFAULT_SQL_CONSOLE_TIMEOUT;
+        let mut table = resolved_table.map(str::to_string);
+        if table.is_none() {
+            if let Some(entity_id) = entity_id {
+                // `entity_id` is a strict i64, so formatting it cannot inject SQL.
+                let sql =
+                    format!("SELECT Z_NAME FROM Z_PRIMARYKEY WHERE Z_ENT = {entity_id} LIMIT 1");
+                if let Ok(result) =
+                    self.execute_sql_internal(source_id, &sql, 1, None, Some(deadline))
+                {
+                    if let Some(first_row) = result.rows.first() {
+                        if let Some(CellValue::Text(name)) = first_row.values.first() {
+                            table = Some(format!("Z{}", name.to_uppercase()));
+                        }
+                    }
+                }
+            }
+        }
+        let Some(table_name) = table.clone() else {
+            return Ok((None, None));
+        };
+        if table_name.is_empty()
+            || !table_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Ok((table, None));
+        }
+        let sql = format!("SELECT * FROM \"{table_name}\" WHERE Z_PK = {entity_pk} LIMIT 1");
+        let Ok(result) = self.execute_sql_internal(source_id, &sql, 1, None, Some(deadline)) else {
+            return Ok((table, None));
+        };
+        let Some(row) = result.rows.first() else {
+            return Ok((table, None));
+        };
+        let pairs: Vec<(String, String)> = result
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, column)| {
+                let value = row.values.get(i)?;
+                if matches!(value, CellValue::Null) {
+                    None
+                } else {
+                    Some((column.clone(), format_cell_short(value)))
+                }
+            })
+            .take(24)
+            .collect();
+        if pairs.is_empty() {
+            Ok((table, None))
+        } else {
+            Ok((table, Some(pairs)))
+        }
     }
 
     fn locate_offset(
@@ -3943,19 +4124,23 @@ impl Service for CoreService {
                 self.raw_read(target, 0, sz)?
             }
         };
+        let bounded_depth = max_depth.clamp(1, 8) as usize;
         if bytes.len() >= 8 && &bytes[..8] == b"bplist00" {
             // Prefer NSKeyedArchiver CF$UID dereferencing when archive marker is present.
             if bytes.windows(15).any(|w| w == b"NSKeyedArchiver") {
-                let nodes = decode_blob_chain(&bytes, max_depth.clamp(1, 8) as usize);
+                let nodes = decode_blob_chain_guarded(&bytes, bounded_depth)?;
                 if nodes.iter().any(|n| n.kind == "nskeyedarchiver") {
                     return Ok(nodes);
                 }
             }
-            match decode_bplist_bytes_to_nodes(&bytes) {
-                Ok(nodes) => return Ok(nodes),
-                Err(err) => {
+            let parsed_bplist = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_bplist_bytes_to_nodes(&bytes)
+            }));
+            match parsed_bplist {
+                Ok(Ok(nodes)) => return Ok(nodes),
+                Ok(Err(err)) => {
                     let message = err.to_string();
-                    let mut nodes = decode_blob_chain(&bytes, max_depth.clamp(1, 8) as usize);
+                    let mut nodes = decode_blob_chain_guarded(&bytes, bounded_depth)?;
                     nodes.insert(
                         0,
                         DecodeNode {
@@ -3970,9 +4155,28 @@ impl Service for CoreService {
                     );
                     return Ok(nodes);
                 }
+                Err(_) => {
+                    return Err(ServiceError::Corrupt(
+                        "plist decoder panicked while decoding bplist00 bytes".to_string(),
+                    ));
+                }
             }
         }
-        Ok(decode_blob_chain(&bytes, max_depth.clamp(1, 8) as usize))
+        decode_blob_chain_guarded(&bytes, bounded_depth)
+    }
+}
+
+fn decode_blob_chain_guarded(
+    bytes: &[u8],
+    max_depth: usize,
+) -> Result<Vec<DecodeNode>, ServiceError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_blob_chain(bytes, max_depth)
+    })) {
+        Ok(nodes) => Ok(nodes),
+        Err(_) => Err(ServiceError::Corrupt(
+            "blob decoder panicked while decoding payload".to_string(),
+        )),
     }
 }
 
@@ -4006,16 +4210,144 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn normalize_path_for_compare(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
+fn read_descriptor_bytes_bounded(descriptor_path: &Path) -> Result<Vec<u8>, ServiceError> {
+    use std::io::Read as _;
+    const MAX_DESCRIPTOR_BYTES: u64 = 16 * 1024 * 1024;
+    let file = std::fs::File::open(descriptor_path).map_err(|e| {
+        ServiceError::Io(format!(
+            "failed to open descriptor file {}: {e}",
+            descriptor_path.display()
+        ))
+    })?;
+    let mut buf = Vec::new();
+    file.take(MAX_DESCRIPTOR_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            ServiceError::Io(format!(
+                "failed to read descriptor file {}: {e}",
+                descriptor_path.display()
+            ))
+        })?;
+    if buf.len() as u64 > MAX_DESCRIPTOR_BYTES {
+        return Err(ServiceError::InvalidArgument(format!(
+            "descriptor file exceeds {} MiB limit",
+            MAX_DESCRIPTOR_BYTES / (1024 * 1024)
+        )));
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            return canon_parent.join(name);
+    Ok(buf)
+}
+
+/// Purely lexical path normalization: resolves `.`/`..` segments even when the
+/// intermediate path does not exist. Leading relative `..` segments are kept so
+/// callers can explicitly reject relative escape attempts.
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Path::new(std::path::MAIN_SEPARATOR_STR)),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last_is_normal = matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                );
+                if last_is_normal {
+                    normalized.pop();
+                } else {
+                    let at_root = matches!(
+                        normalized.components().next_back(),
+                        Some(Component::RootDir) | Some(Component::Prefix(_))
+                    );
+                    if !at_root {
+                        normalized.push("..");
+                    }
+                }
+            }
+            Component::Normal(segment) => normalized.push(segment),
         }
     }
-    path.to_path_buf()
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
+}
+
+fn canonicalize_with_deepest_existing_ancestor(lexical: &Path) -> PathBuf {
+    let mut cursor = lexical.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&cursor) {
+            let mut result = canonical;
+            for segment in suffix.iter().rev() {
+                result.push(segment);
+            }
+            return result;
+        }
+        let Some(name) = cursor.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return lexical.to_path_buf();
+        };
+        suffix.push(name);
+        cursor.pop();
+        if cursor.as_os_str().is_empty() {
+            return lexical.to_path_buf();
+        }
+    }
+}
+
+fn normalize_path_for_compare_checked(path: &Path) -> Result<PathBuf, ServiceError> {
+    let lexical = lexical_normalize_path(path);
+    if matches!(
+        lexical.components().next(),
+        Some(std::path::Component::ParentDir)
+    ) {
+        return Err(ServiceError::PermissionDenied(format!(
+            "导出路径禁止通过前导 '..' 相对路径逃逸: {}",
+            path.display()
+        )));
+    }
+    Ok(canonicalize_with_deepest_existing_ancestor(&lexical))
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let lexical = lexical_normalize_path(path);
+    canonicalize_with_deepest_existing_ancestor(&lexical)
+}
+
+fn path_component_eq(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str().to_string_lossy().to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn paths_equal_normalized(a: &Path, b: &Path) -> bool {
+    let mut left = a.components();
+    let mut right = b.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(lhs), Some(rhs)) if path_component_eq(lhs, rhs) => {}
+            _ => return false,
+        }
+    }
+}
+
+fn path_is_within_dir_platform(path: &Path, dir: &Path) -> bool {
+    let mut path_components = path.components();
+    for dir_component in dir.components() {
+        match path_components.next() {
+            Some(path_component) if path_component_eq(path_component, dir_component) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn paths_equal_platform(a: &Path, b: &Path) -> bool {
@@ -4024,51 +4356,80 @@ fn paths_equal_platform(a: &Path, b: &Path) -> bool {
     }
     let na = normalize_path_for_compare(a);
     let nb = normalize_path_for_compare(b);
-    #[cfg(windows)]
-    {
-        na.to_string_lossy()
-            .eq_ignore_ascii_case(&nb.to_string_lossy())
+    paths_equal_normalized(&na, &nb)
+}
+
+fn validate_export_target_basic(output: &Path) -> Result<(), ServiceError> {
+    if output.as_os_str().is_empty() || output.file_name().is_none() {
+        return Err(ServiceError::InvalidArgument(format!(
+            "导出路径必须指向具体文件: {}",
+            output.display()
+        )));
     }
-    #[cfg(not(windows))]
-    {
-        na == nb
+    if output.is_dir() {
+        return Err(ServiceError::InvalidArgument(format!(
+            "导出路径不能指向目录: {}",
+            output.display()
+        )));
     }
+    let _ = normalize_path_for_compare_checked(output)?;
+    Ok(())
+}
+
+fn validate_export_not_equal(output: &Path, guard: &Path, label: &str) -> Result<(), ServiceError> {
+    if paths_equal_platform(output, guard) {
+        return Err(ServiceError::PermissionDenied(format!(
+            "导出路径禁止覆盖{label}: {}",
+            output.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_export_not_within_dir(
+    output: &Path,
+    dir: &Path,
+    label: &str,
+) -> Result<(), ServiceError> {
+    let normalized_output = normalize_path_for_compare_checked(output)?;
+    let normalized_dir =
+        normalize_path_for_compare_checked(dir).unwrap_or_else(|_| normalize_path_for_compare(dir));
+    if path_is_within_dir_platform(&normalized_output, &normalized_dir) {
+        return Err(ServiceError::PermissionDenied(format!(
+            "导出路径禁止写入{label}: {}",
+            output.display()
+        )));
+    }
+    Ok(())
 }
 
 fn validate_export_target(output: &Path, source: &SourceEntry) -> Result<(), ServiceError> {
-    let mut protected = vec![
+    validate_export_target_basic(output)?;
+    let mut protected = Vec::new();
+    let mut bases = vec![
         source.original_path.clone(),
         source.open_path.clone(),
         source.wal_path.clone(),
     ];
-    for suffix in ["-wal", "-shm", "-journal", ".crc"] {
-        protected.push(companion_path(&source.original_path, suffix));
-        protected.push(companion_path(&source.open_path, suffix));
+    for sibling in &source.sibling_dbs {
+        bases.push(PathBuf::from(sibling));
     }
-    for guard in &protected {
-        if paths_equal_platform(output, guard) {
-            return Err(ServiceError::PermissionDenied(format!(
-                "导出路径禁止覆盖原始检材、伴生文件或工作副本: {}",
-                output.display()
-            )));
+    for base in &bases {
+        protected.push(base.clone());
+        for suffix in ["-wal", "-shm", "-journal", ".crc"] {
+            protected.push(companion_path(base, suffix));
         }
     }
     if let Some(copy_dir) = &source.working_copy_dir {
-        let norm_out = normalize_path_for_compare(output);
-        let norm_dir = normalize_path_for_compare(copy_dir);
-        #[cfg(windows)]
-        let inside = norm_out
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .starts_with(&norm_dir.to_string_lossy().to_ascii_lowercase());
-        #[cfg(not(windows))]
-        let inside = norm_out.starts_with(&norm_dir);
-        if inside {
-            return Err(ServiceError::PermissionDenied(format!(
-                "导出路径禁止写入受控工作副本目录: {}",
-                output.display()
-            )));
+        for companion in &source.companions {
+            protected.push(copy_dir.join(companion));
         }
+    }
+    for guard in &protected {
+        validate_export_not_equal(output, guard, "原始检材、伴生文件或工作副本")?;
+    }
+    if let Some(copy_dir) = &source.working_copy_dir {
+        validate_export_not_within_dir(output, copy_dir, "受控工作副本目录")?;
     }
     Ok(())
 }
@@ -5696,7 +6057,11 @@ mod tests {
             blob_mode: futileviewer_service::BlobExportMode::Skip,
             limit: None,
         };
-        let err2 = service.export(&qid, futileviewer_service::ExportFormat::JsonLines, opts_wal);
+        let err2 = service.export(
+            &qid,
+            futileviewer_service::ExportFormat::JsonLines,
+            opts_wal,
+        );
         assert!(
             err2.is_err(),
             "exporting onto -wal companion must be rejected"
@@ -6586,6 +6951,43 @@ import time; time.sleep(10)
     }
 
     #[test]
+    fn glm10_query_and_sql_reject_limit_above_50000() {
+        let service = CoreService::new(None).expect("service");
+        for limit in [50_001u32, u32::MAX] {
+            let query_err = service
+                .query(QueryRequest {
+                    source_id: SourceId::new("glm10-source"),
+                    dataset_id: DatasetId::new("glm10-dataset"),
+                    filter: None,
+                    sort: Vec::new(),
+                    page_size: Some(limit),
+                    tz_offset_secs: None,
+                })
+                .expect_err("query page_size above 50000 must be rejected");
+            assert!(
+                matches!(query_err, ServiceError::InvalidArgument(_)),
+                "expected InvalidArgument for query page_size {limit}, got: {query_err:?}"
+            );
+
+            let fetch_err = service
+                .fetch(&QueryId::new("glm10-query"), None, limit)
+                .expect_err("fetch limit above 50000 must be rejected");
+            assert!(
+                matches!(fetch_err, ServiceError::InvalidArgument(_)),
+                "expected InvalidArgument for fetch limit {limit}, got: {fetch_err:?}"
+            );
+
+            let sql_err = service
+                .execute_sql(&SourceId::new("glm10-source"), "SELECT 1", limit)
+                .expect_err("execute_sql limit above 50000 must be rejected");
+            assert!(
+                matches!(sql_err, ServiceError::InvalidArgument(_)),
+                "expected InvalidArgument for execute_sql limit {limit}, got: {sql_err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn r4_01_close_with_missing_original_does_not_leave_zombie_source() {
         let work = tempfile::tempdir().expect("tempdir");
         let sidecar = tempfile::tempdir().expect("sidecar");
@@ -6661,6 +7063,13 @@ import time; time.sleep(10)
             .expect("open");
         let copy_dir = PathBuf::from(info.working_copy_dir.clone().expect("copy dir"));
         assert!(copy_dir.exists());
+
+        // Ensure the background original-evidence hash worker has finished before
+        // replacing the session log, so it cannot recreate `sessions.jsonl`
+        // between remove_file and create_dir and make this test flaky.
+        service
+            .wait_hash(&info.id)
+            .expect("wait for background hash before replacing session log");
 
         let log_path = sidecar.path().join("sessions.jsonl");
         assert!(log_path.is_file(), "session log must exist after open");
@@ -7572,5 +7981,305 @@ import time; time.sleep(10)
         assert_eq!(sibling_parent_dir(Path::new("")), Path::new("."));
         let found = collect_sibling_dbs(Path::new("single_segment.db"));
         assert!(found.iter().all(|path| !path.is_empty()));
+    }
+
+    #[test]
+    fn k01_export_guarded_text_blocks_evidence_companion_and_hardlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("orig.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("create sqlite db");
+            conn.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO items(body) VALUES ('keep-me');")
+                .expect("seed sqlite");
+        }
+        let wal_path = dir.path().join("orig.sqlite-wal");
+        std::fs::write(&wal_path, b"wal-bytes").expect("write wal");
+
+        let sha_before = futileviewer_export::compute_file_sha256(&db_path).expect("sha before");
+        let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+
+        let service = CoreService::new(Some(dir.path().join("work"))).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open");
+
+        // Must refuse overwriting original evidence and companion WAL.
+        assert!(matches!(
+            service.export_guarded_text(&db_path, b"evil", "timeline_csv"),
+            Err(ServiceError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            service.export_guarded_text(&wal_path, b"evil", "timeline_csv"),
+            Err(ServiceError::PermissionDenied(_))
+        ));
+
+        // Must refuse overwriting a hardlink pointing at original evidence.
+        let hl = dir.path().join("hardlink.csv");
+        if std::fs::hard_link(&db_path, &hl).is_ok() {
+            assert!(matches!(
+                service.export_guarded_text(&hl, b"evil", "timeline_csv"),
+                Err(ServiceError::PermissionDenied(_))
+            ));
+        }
+
+        // Valid export path succeeds and returns SHA-256 of written content.
+        let out_csv = dir.path().join("timeline.csv");
+        let payload = b"timestamp,summary\r\n2026-01-01,ok\r\n";
+        let digest = service
+            .export_guarded_text(&out_csv, payload, "timeline_csv")
+            .expect("guarded export succeeds");
+        assert_eq!(digest.len(), 64);
+        assert_eq!(std::fs::read(&out_csv).unwrap(), payload);
+
+        // Original evidence must remain untouched.
+        assert_eq!(
+            futileviewer_export::compute_file_sha256(&db_path).expect("sha after"),
+            sha_before
+        );
+        assert_eq!(
+            std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+            mtime_before
+        );
+        let _ = service.close_fast_on_exit(&info.id);
+    }
+
+    #[test]
+    fn k05_list_descriptor_messages_rejects_oversized_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big_path = dir.path().join("huge.binpb");
+        let file = std::fs::File::create(&big_path).expect("create");
+        file.set_len(16 * 1024 * 1024 + 64).expect("set_len");
+        let service = CoreService::new(Some(dir.path().join("work"))).expect("service");
+        let err = service
+            .list_protobuf_descriptor_messages(&big_path)
+            .expect_err("oversized descriptor must fail");
+        assert!(matches!(err, ServiceError::InvalidArgument(_)));
+    }
+
+    fn seed_items_sqlite(path: &Path, body: &str) {
+        let conn = rusqlite::Connection::open(path).expect("open seed sqlite");
+        conn.execute_batch(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO items (id, body) VALUES (1, 'seed');",
+        )
+        .expect("seed sqlite");
+        conn.execute(
+            "INSERT INTO items (id, body) VALUES (2, ?1)",
+            rusqlite::params![body],
+        )
+        .expect("insert seed row");
+    }
+
+    #[test]
+    fn ds01_export_rejects_overwriting_second_open_source_and_wal() {
+        let work = tempfile::tempdir().expect("workdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let db_a = work.path().join("ds01_a.sqlite");
+        let db_b = work.path().join("ds01_b.sqlite");
+        seed_items_sqlite(&db_a, "source-a");
+        seed_items_sqlite(&db_b, "source-b");
+        let db_b_wal = work.path().join("ds01_b.sqlite-wal");
+
+        let wal_writer = rusqlite::Connection::open(&db_b).expect("open wal writer");
+        wal_writer
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .expect("enable wal");
+        wal_writer
+            .execute("INSERT INTO items (id, body) VALUES (3, 'wal-only')", [])
+            .expect("write wal row");
+        assert!(db_b_wal.is_file(), "expected non-empty WAL companion");
+
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info_a = service
+            .open(
+                &db_a.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open source a");
+        let info_b = service
+            .open(
+                &db_b.to_string_lossy(),
+                OpenMode::WorkingCopy { copy_dir: None },
+            )
+            .expect("open source b");
+        service.wait_hash(&info_a.id).expect("wait hash a");
+        service.wait_hash(&info_b.id).expect("wait hash b");
+
+        let query_id = service
+            .query(QueryRequest {
+                source_id: info_a.id.clone(),
+                dataset_id: DatasetId::new("items"),
+                filter: None,
+                sort: Vec::new(),
+                page_size: Some(10),
+                tz_offset_secs: None,
+            })
+            .expect("query source a");
+
+        let make_opts = |path: &Path| ExportOptions {
+            output_path: Some(path.to_string_lossy().into_owned()),
+            include_metadata_header: false,
+            include_decoded_timestamps: false,
+            timezone: "UTC+8".to_string(),
+            blob_mode: futileviewer_service::BlobExportMode::Skip,
+            limit: None,
+        };
+
+        let err_main = service.export(&query_id, ExportFormat::JsonLines, make_opts(&db_b));
+        assert!(
+            matches!(err_main, Err(ServiceError::PermissionDenied(_))),
+            "export from source a onto source b main must be rejected: {err_main:?}"
+        );
+
+        let err_wal = service.export(&query_id, ExportFormat::Csv, make_opts(&db_b_wal));
+        assert!(
+            matches!(err_wal, Err(ServiceError::PermissionDenied(_))),
+            "export from source a onto source b -wal must be rejected: {err_wal:?}"
+        );
+
+        let err_guarded = service.export_guarded_text(&db_b_wal, b"evil", "timeline_csv");
+        assert!(
+            matches!(err_guarded, Err(ServiceError::PermissionDenied(_))),
+            "guarded export onto source b -wal must be rejected: {err_guarded:?}"
+        );
+
+        let _ = service.close_with_report(&info_a.id);
+        let _ = service.close_with_report(&info_b.id);
+        drop(wal_writer);
+    }
+
+    #[test]
+    fn ds02_export_path_validation_matrix_and_component_prefix() {
+        let work = tempfile::tempdir().expect("workdir");
+        let sidecar = tempfile::tempdir().expect("sidecar");
+        let case_dir = work.path().join("case");
+        std::fs::create_dir_all(&case_dir).expect("create case dir");
+        let db_path = case_dir.join("evidence.sqlite");
+        seed_items_sqlite(&db_path, "matrix");
+        let original_bytes = std::fs::read(&db_path).expect("read original");
+
+        // Known sibling DB + companion must be protected even though not opened.
+        let sibling_db = case_dir.join("ChatStorage.sqlite");
+        let sibling_wal = case_dir.join("ChatStorage.sqlite-wal");
+        std::fs::write(&sibling_db, b"synthetic sibling database").expect("write sibling db");
+        std::fs::write(&sibling_wal, b"synthetic sibling wal").expect("write sibling wal");
+
+        let copy_root = work.path().join("work_dir");
+        let service = CoreService::new(Some(sidecar.path().to_path_buf())).expect("service");
+        let info = service
+            .open(
+                &db_path.to_string_lossy(),
+                OpenMode::WorkingCopy {
+                    copy_dir: Some(copy_root.to_string_lossy().into_owned()),
+                },
+            )
+            .expect("open source");
+        assert!(
+            service
+                .get_source(&info.id)
+                .expect("source")
+                .sibling_dbs
+                .iter()
+                .any(|path| path.ends_with("ChatStorage.sqlite")),
+            "known sibling DB must be registered for protection"
+        );
+        let copy_dir = PathBuf::from(info.working_copy_dir.clone().expect("copy dir"));
+
+        // Lexical `..` bypass with an existing intermediate directory.
+        std::fs::create_dir_all(case_dir.join("sub")).expect("create sub");
+        let traversal_existing = case_dir.join("sub").join("..").join("evidence.sqlite");
+        assert!(
+            matches!(
+                service.export_guarded_text(&traversal_existing, b"evil", "timeline_csv"),
+                Err(ServiceError::PermissionDenied(_))
+            ),
+            "sub/../evidence.sqlite must be rejected"
+        );
+
+        // Lexical `..` bypass through a non-existent intermediate directory.
+        let traversal_missing = case_dir
+            .join("missing_dir")
+            .join("..")
+            .join("evidence.sqlite");
+        assert!(
+            matches!(
+                service.export_guarded_text(&traversal_missing, b"evil", "timeline_csv"),
+                Err(ServiceError::PermissionDenied(_))
+            ),
+            "missing_dir/../evidence.sqlite must be rejected"
+        );
+
+        // Relative leading `..` escape must be rejected explicitly.
+        assert!(
+            matches!(
+                service.export_guarded_text(Path::new("../escape.csv"), b"evil", "timeline_csv"),
+                Err(ServiceError::PermissionDenied(_))
+            ),
+            "relative leading '..' escape must be rejected"
+        );
+
+        // Protected companion path (even if currently absent) and sibling DB + companions.
+        let companion_wal = case_dir.join("evidence.sqlite-wal");
+        assert!(matches!(
+            service.export_guarded_text(&companion_wal, b"evil", "timeline_csv"),
+            Err(ServiceError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            service.export_guarded_text(&sibling_db, b"evil", "timeline_csv"),
+            Err(ServiceError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            service.export_guarded_text(&sibling_wal, b"evil", "timeline_csv"),
+            Err(ServiceError::PermissionDenied(_))
+        ));
+
+        // Adjacent directory with same string prefix as copy_dir must NOT be rejected.
+        let adjacent = copy_dir.with_file_name("copy_extra").join("out.csv");
+        service
+            .export_guarded_text(&adjacent, b"ok", "timeline_csv")
+            .expect("adjacent copy_extra directory must not be treated as inside copy");
+        assert!(adjacent.is_file());
+        // But a path actually inside copy_dir must still be rejected.
+        assert!(matches!(
+            service.export_guarded_text(&copy_dir.join("evil.csv"), b"evil", "timeline_csv"),
+            Err(ServiceError::PermissionDenied(_))
+        ));
+
+        // GLM-22: audit log and controlled sidecar/work directory are protected.
+        let log_path = sidecar.path().join("sessions.jsonl");
+        assert!(matches!(
+            service.export_guarded_text(&log_path, b"evil", "timeline_csv"),
+            Err(ServiceError::PermissionDenied(_))
+        ));
+        let sidecar_out = sidecar.path().join("sidecar_out.csv");
+        assert!(matches!(
+            service.export_guarded_text(&sidecar_out, b"evil", "timeline_csv"),
+            Err(ServiceError::PermissionDenied(_))
+        ));
+
+        // GLM-20/21: export target must not point at an existing directory.
+        assert!(matches!(
+            service.export_guarded_text(&case_dir, b"evil", "timeline_csv"),
+            Err(ServiceError::InvalidArgument(_))
+        ));
+
+        // Component-level helper check: work_dir_2 is not inside work_dir.
+        let norm_case = normalize_path_for_compare(&case_dir);
+        let norm_adjacent = normalize_path_for_compare(&work.path().join("case_2").join("out.csv"));
+        assert!(!path_is_within_dir_platform(&norm_case, &norm_adjacent));
+        assert!(path_is_within_dir_platform(
+            &normalize_path_for_compare(&case_dir.join("inside.csv")),
+            &norm_case
+        ));
+
+        assert_eq!(
+            std::fs::read(&db_path).expect("re-read original"),
+            original_bytes,
+            "original evidence must remain untouched"
+        );
+        let _ = service.close_fast_on_exit(&info.id);
     }
 }

@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 encoding_rs = "0.8"
-futileviewer-service = { path = "../service", version = "0.3.5" }
+futileviewer-service = { path = "../service", version = "0.4.0" }
 memchr = "2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

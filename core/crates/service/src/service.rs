@@ -11,6 +11,8 @@ use crate::error::ServiceError;
 use futileviewer_model::{PageData, PageSummary, TimestampCandidate};
 use futileviewer_timestamp::EpochInfo;
 
+pub type TombstoneLiveRow = (Option<String>, Option<Vec<(String, String)>>);
+
 /// Core service contract shared by Tauri IPC, the optional HTTP adapter and CLI.
 ///
 /// Implementations must never open or mutate original evidence directly except
@@ -141,6 +143,21 @@ pub trait Service {
     ) -> Result<SqlQueryResult, ServiceError> {
         Err(ServiceError::Unsupported(
             "read-only SQL console is only supported for SQLite sources".to_string(),
+        ))
+    }
+
+    /// Resolve a CoreData entity table name from `Z_PRIMARYKEY` and, when the
+    /// table still exists, fetch the live row identified by `Z_PK` as up to 24
+    /// non-null `(column, short value)` pairs.
+    fn lookup_tombstone_live_row(
+        &self,
+        _source_id: &SourceId,
+        _entity_id: Option<i64>,
+        _entity_pk: i64,
+        _resolved_table: Option<&str>,
+    ) -> Result<TombstoneLiveRow, ServiceError> {
+        Err(ServiceError::Unsupported(
+            "tombstone live row lookup not supported".to_string(),
         ))
     }
 

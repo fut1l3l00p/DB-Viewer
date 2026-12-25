@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-futileviewer-service = { path = "../service", version = "0.3.5" }
-futileviewer-filter = { path = "../filter", version = "0.3.5" }
+futileviewer-service = { path = "../service", version = "0.4.0" }
+futileviewer-filter = { path = "../filter", version = "0.4.0" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 serde = { version = "1", features = ["derive"] }

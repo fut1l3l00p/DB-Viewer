@@ -1217,7 +1217,10 @@ mod tests {
 
     fn unique_temp_path(tag: &str) -> std::path::PathBuf {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("futileviewer_text_{tag}_{}_{id}.log", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "futileviewer_text_{tag}_{}_{id}.log",
+            std::process::id()
+        ))
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub use profiles::{
 pub use rpc::{
     discover_plugins, inspect_plugins, probe_plugin_runtime, verify_plugin_integrity,
     JsonRpcPluginClient, PluginInspectReport, PluginIntegrityStatus, PluginManifest,
-    PluginRuntimeInfo, HOST_CAPABILITIES,
+    PluginRuntimeInfo, PluginRuntimeStatus, DEFAULT_CALL_TIMEOUT, HOST_CAPABILITIES,
+    MAX_FRAME_BYTES, MAX_MANIFEST_BYTES, MAX_QUEUED_RESPONSE_BYTES, MAX_QUEUED_RESPONSE_FRAMES,
 };
 pub use translate::{translate_offline, TranslateProvider, TranslateRequest, TranslateResponse};

@@ -1,0 +1,11 @@
+futileviewer
+Copyright 2026 futileviewer contributors
+
+This project is dual-licensed under either of:
+- MIT License (LICENSE-MIT)
+- Apache License, Version 2.0 (LICENSE-APACHE)
+
+at your option.
+
+Third-party Rust dependencies are verified by `cargo-deny` (`deny.toml`) to
+exclude GPL/LGPL/AGPL crates from the main repository.

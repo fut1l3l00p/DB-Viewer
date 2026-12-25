@@ -11,17 +11,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 const MAX_TRANSLATE_BYTES: usize = 64 * 1024;
 const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TranslateProvider {
     ArgosLocalCli,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranslateRequest {
     pub text: String,
     pub from_lang: String,
@@ -29,7 +28,7 @@ pub struct TranslateRequest {
     pub provider: TranslateProvider,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranslateResponse {
     pub translated_text: String,
     pub provider: String,

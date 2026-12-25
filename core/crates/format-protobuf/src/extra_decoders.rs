@@ -1126,3 +1126,186 @@ fn truncated_node(key: &str) -> DecodeNode {
         children: Vec::new(),
     }
 }
+
+/// Bounded Brotli (`br`, RFC 7932) stream decompression (pure Rust, BSD-3-Clause/MIT).
+pub fn decode_brotli_bounded(data: &[u8]) -> Option<(Vec<u8>, bool)> {
+    if data.len() < 2 {
+        return None;
+    }
+    let decoder = brotli_decompressor::Decompressor::new(Cursor::new(data), 4096);
+    bounded_decompress(decoder, data.len())
+}
+
+fn is_printable_utf8_payload(bytes: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if s.is_empty()
+        || s.bytes()
+            .any(|b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
+    {
+        return false;
+    }
+    let total = s.chars().count();
+    let printable = s
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .count();
+    total > 0 && printable * 10 >= total * 9
+}
+
+fn has_known_container_magic(bytes: &[u8]) -> bool {
+    (bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b) // gzip
+        || (bytes.len() >= 2 && bytes[0] == 0x78 && matches!(bytes[1], 0x01 | 0x5e | 0x9c | 0xda)) // zlib
+        || is_zstd_frame(bytes)
+        || is_lz4_frame(bytes)
+        || (bytes.len() >= 8 && &bytes[..8] == b"bplist00")
+}
+
+/// Conservative Brotli auto-detection used at the tail of `decode_blob_chain`:
+/// since raw Brotli has no magic header, only accept streams that decompress
+/// cleanly into a known container magic or printable UTF-8 payload (>= 4 bytes).
+pub fn try_decode_brotli_conservative(data: &[u8]) -> Option<(Vec<u8>, bool)> {
+    if data.len() < 4 {
+        return None;
+    }
+    let (inflated, truncated) = decode_brotli_bounded(data)?;
+    if inflated.len() < 4 {
+        return None;
+    }
+    if has_known_container_magic(&inflated) || is_printable_utf8_payload(&inflated) {
+        Some((inflated, truncated))
+    } else {
+        None
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Detect and decode an even-length ASCII hex payload (>= 16 chars / 8 bytes)
+/// when the decoded bytes are printable UTF-8 or a known container format.
+pub fn decode_hex_text_bytes(trimmed: &str) -> Option<Vec<u8>> {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 16 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out.push((hi << 4) | lo);
+    }
+    if has_known_container_magic(&out) || is_printable_utf8_payload(&out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Decode URL percent-encoded UTF-8 text when at least one valid `%XX` sequence exists.
+pub fn decode_url_percent_text(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut decoded_any = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            decoded_any = true;
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if !decoded_any {
+        return None;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded != text {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+
+/// Decode `\uXXXX` Unicode escape sequences (including UTF-16 surrogate pairs).
+pub fn decode_unicode_escape_text(text: &str) -> Option<String> {
+    if !text.contains("\\u") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(text.len());
+    let mut decoded_any = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 5 < bytes.len() && bytes[i + 1] == b'u' {
+            let mut unit = 0u16;
+            let mut valid = true;
+            for j in 0..4 {
+                if let Some(n) = hex_nibble(bytes[i + 2 + j]) {
+                    unit = (unit << 4) | u16::from(n);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                if (0xD800..=0xDBFF).contains(&unit)
+                    && i + 11 < bytes.len()
+                    && bytes[i + 6] == b'\\'
+                    && bytes[i + 7] == b'u'
+                {
+                    let mut low = 0u16;
+                    let mut low_valid = true;
+                    for j in 0..4 {
+                        if let Some(n) = hex_nibble(bytes[i + 8 + j]) {
+                            low = (low << 4) | u16::from(n);
+                        } else {
+                            low_valid = false;
+                            break;
+                        }
+                    }
+                    if low_valid && (0xDC00..=0xDFFF).contains(&low) {
+                        let code =
+                            0x10000 + ((u32::from(unit - 0xD800)) << 10) + u32::from(low - 0xDC00);
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            decoded_any = true;
+                            i += 12;
+                            continue;
+                        }
+                    }
+                } else if let Some(ch) = char::from_u32(u32::from(unit)) {
+                    out.push(ch);
+                    decoded_any = true;
+                    i += 6;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if decoded_any && out != text {
+        Some(out)
+    } else {
+        None
+    }
+}

@@ -9,8 +9,8 @@ use futileviewer_model::ByteSpan;
 use futileviewer_service::{BlobExportMode, ExportFormat, HashState, RawTarget, SqlCipherParams};
 
 use crate::state::{
-    format_cell_short, normalize_sqlcipher_key, recovery_fragment_target, FutileViewerApp, ModalKind,
-    ModalResizeEdge, TIMEZONE_OPTIONS,
+    format_cell_short, normalize_sqlcipher_key, recovery_fragment_target, FutileViewerApp,
+    ModalKind, ModalResizeEdge, TIMEZONE_OPTIONS,
 };
 use crate::theme::{
     apply_visuals, glass_card_frame, glass_modal_shell_frame, ThemeConfig, ThemePreset,
@@ -24,11 +24,7 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut FutileViewerApp) {
         && !ctx.egui_wants_keyboard_input()
         && ctx.input(|i| i.key_pressed(egui::Key::Escape))
     {
-        app.modal_resize_drag = None;
-        if app.active_modal == Some(ModalKind::ByteSearch) {
-            app.cancel_and_reset_byte_search();
-        }
-        app.active_modal = None;
+        app.switch_modal(ctx, None);
         return;
     }
 
@@ -45,6 +41,8 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut FutileViewerApp) {
         ModalKind::Export => ("导出当前查询结果", Vec2::new(520.0, 340.0)),
         ModalKind::Plugin => ("独立进程插件 (JSON-RPC)", Vec2::new(700.0, 490.0)),
         ModalKind::Timeline => ("通用取证时间线视图", Vec2::new(860.0, 560.0)),
+        ModalKind::Diff => ("跨表 / WAL 差异对比 (Diff)", Vec2::new(820.0, 560.0)),
+        ModalKind::CommandPalette => ("命令面板 (Ctrl+K)", Vec2::new(560.0, 420.0)),
         ModalKind::Alias => ("字段值别名便签", Vec2::new(520.0, 430.0)),
         ModalKind::SessionLog => ("取证操作审计日志与哈希链", Vec2::new(740.0, 490.0)),
         ModalKind::Appearance => ("外观、时区与 Sky Glass 壁纸设置", Vec2::new(500.0, 460.0)),
@@ -150,6 +148,8 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut FutileViewerApp) {
             ModalKind::Export => render_export_modal(ctx, ui, app),
             ModalKind::Plugin => render_plugin_modal(ctx, ui, app),
             ModalKind::Timeline => crate::timeline::render_timeline_modal(ctx, ui, app),
+            ModalKind::Diff => crate::diff_view::render_diff_modal(ctx, ui, app),
+            ModalKind::CommandPalette => render_command_palette(ctx, ui, app),
             ModalKind::Alias => render_alias_modal(ui, app),
             ModalKind::SessionLog => render_session_log_modal(ctx, ui, app),
             ModalKind::Appearance => render_appearance_modal(ctx, ui, app),
@@ -167,11 +167,7 @@ pub fn render_active_modal(ctx: &egui::Context, app: &mut FutileViewerApp) {
     }
 
     if !open {
-        app.modal_resize_drag = None;
-        if modal == ModalKind::ByteSearch {
-            app.cancel_and_reset_byte_search();
-        }
-        app.active_modal = None;
+        app.switch_modal(ctx, None);
     }
 }
 
@@ -1546,37 +1542,41 @@ fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileV
             };
             ui.label(RichText::new(int_txt).small().color(int_color))
                 .on_hover_text(int_tip);
-            let (rt_txt, rt_color, rt_tip) = if !report.runtime.available {
-                let err_txt = report.runtime.error.clone().unwrap_or_default();
-                if err_txt.starts_with("skipped runtime probe:") {
-                    (
-                        "⊘ 已跳过运行时探测（校验未通过）".to_string(),
-                        STATUS_WARN,
-                        err_txt,
-                    )
-                } else {
-                    (
-                        format!("✕ 缺失运行时: {}", report.runtime.command),
-                        STATUS_DANGER,
-                        err_txt,
-                    )
+            let (rt_txt, rt_color, rt_tip) = match report.runtime.status {
+                futileviewer_plugin_host::PluginRuntimeStatus::Available => {
+                    if let Some(ref err) = report.runtime.error {
+                        (
+                            format!("⚠ 运行时探测异常: {}", report.runtime.command),
+                            STATUS_WARN,
+                            err.clone(),
+                        )
+                    } else {
+                        let txt = match report.runtime.version.as_deref() {
+                            Some(ver) => format!("✓ 运行时就绪: {ver}"),
+                            None => format!("✓ 运行时就绪: {}", report.runtime.command),
+                        };
+                        (
+                            txt,
+                            STATUS_OK,
+                            report.runtime.resolved_path.clone().unwrap_or_default(),
+                        )
+                    }
                 }
-            } else if let Some(ref err) = report.runtime.error {
-                (
-                    format!("⚠ 运行时探测异常: {}", report.runtime.command),
+                futileviewer_plugin_host::PluginRuntimeStatus::SkippedIntegrityFailed => (
+                    "⊘ 已跳过运行时探测（校验未通过）".to_string(),
                     STATUS_WARN,
-                    err.clone(),
-                )
-            } else {
-                let txt = match report.runtime.version.as_deref() {
-                    Some(ver) => format!("✓ 运行时就绪: {ver}"),
-                    None => format!("✓ 运行时就绪: {}", report.runtime.command),
-                };
-                (
-                    txt,
-                    STATUS_OK,
-                    report.runtime.resolved_path.clone().unwrap_or_default(),
-                )
+                    report.runtime.error.clone().unwrap_or_default(),
+                ),
+                futileviewer_plugin_host::PluginRuntimeStatus::PathInvalid => (
+                    format!("✕ 运行时路径非法: {}", report.runtime.command),
+                    STATUS_DANGER,
+                    report.runtime.error.clone().unwrap_or_default(),
+                ),
+                futileviewer_plugin_host::PluginRuntimeStatus::Unavailable => (
+                    format!("✕ 缺失运行时: {}", report.runtime.command),
+                    STATUS_DANGER,
+                    report.runtime.error.clone().unwrap_or_default(),
+                ),
             };
             let rt_label = ui.label(RichText::new(rt_txt).small().color(rt_color));
             if !rt_tip.is_empty() {
@@ -1610,7 +1610,9 @@ fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileV
                         app.timeline_day_filter = None;
                         app.timeline_source_filter.clear();
                         app.timeline_category_filter.clear();
-                        app.active_modal = Some(ModalKind::Timeline);
+                        app.timeline_range_start = 0;
+                        app.timeline_range_end = usize::MAX;
+                        app.switch_modal(ctx, Some(ModalKind::Timeline));
                     }
                     Err(e) => app.set_toast(true, e),
                 }
@@ -1636,6 +1638,233 @@ fn render_plugin_modal(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileV
                 .desired_width(f32::INFINITY),
         );
     });
+    if !app.local_history.plugin_history.is_empty() {
+        ui.add_space(6.0);
+        let mut restore_entry: Option<(String, String, String)> = None;
+        let mut clear_history = false;
+        egui::CollapsingHeader::new(
+            RichText::new(format!(
+                "最近运行历史 ({})",
+                app.local_history.plugin_history.len()
+            ))
+            .small()
+            .color(TEXT_SECONDARY),
+        )
+        .show(ui, |ui| {
+            if ui.small_button("清空历史").clicked() {
+                clear_history = true;
+            }
+            for rec in &app.local_history.plugin_history {
+                ui.horizontal_wrapped(|ui| {
+                    let (mark, col) = if rec.ok {
+                        ("✓", STATUS_OK)
+                    } else {
+                        ("✕", STATUS_DANGER)
+                    };
+                    ui.label(RichText::new(mark).small().color(col));
+                    ui.label(
+                        RichText::new(format!("{} · {}", rec.plugin_id, rec.method))
+                            .small()
+                            .monospace()
+                            .color(TEXT_PRIMARY),
+                    );
+                    if ui.small_button("回填").clicked() {
+                        restore_entry = Some((
+                            rec.plugin_id.clone(),
+                            rec.method.clone(),
+                            rec.params_json.clone(),
+                        ));
+                    }
+                });
+            }
+        });
+        if clear_history {
+            app.local_history.plugin_history.clear();
+        }
+        if let Some((pid, method, params)) = restore_entry {
+            if let Some(pos) = app.plugins.iter().position(|p| p.id == pid) {
+                app.selected_plugin_idx = Some(pos);
+            }
+            app.plugin_method = method;
+            app.plugin_params_json = if params.is_empty() {
+                "{}".to_string()
+            } else {
+                params
+            };
+        }
+    }
+}
+
+fn render_command_palette(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
+    let resp = ui.add(
+        egui::TextEdit::singleline(&mut app.palette_query)
+            .hint_text("输入命令名或最近打开的文件路径…")
+            .desired_width(f32::INFINITY),
+    );
+    if app.palette_query.is_empty() {
+        resp.request_focus();
+    }
+    ui.add_space(6.0);
+    let q = app.palette_query.trim().to_lowercase();
+    let has_source = app.active_source_id.is_some();
+
+    enum PaletteAction {
+        OpenDialog,
+        OpenModal(ModalKind),
+        OpenRecent(String),
+        ToggleSidebar,
+        ToggleInspector,
+    }
+
+    let mut items: Vec<(String, String, bool, PaletteAction)> = vec![
+        (
+            "打开检材文件…".into(),
+            "Ctrl+O".into(),
+            true,
+            PaletteAction::OpenDialog,
+        ),
+        (
+            "SQLite 页结构与删除恢复".into(),
+            "工具".into(),
+            has_source,
+            PaletteAction::OpenModal(ModalKind::PageExplorer),
+        ),
+        (
+            "跨表 / WAL 差异对比 (Diff)".into(),
+            "工具".into(),
+            has_source,
+            PaletteAction::OpenModal(ModalKind::Diff),
+        ),
+        (
+            "原始字节搜索".into(),
+            "Ctrl+F".into(),
+            has_source,
+            PaletteAction::OpenModal(ModalKind::ByteSearch),
+        ),
+        (
+            "只读 SQL 控制台".into(),
+            "工具".into(),
+            has_source,
+            PaletteAction::OpenModal(ModalKind::SqlConsole),
+        ),
+        (
+            "打开 SQLCipher 加密库".into(),
+            "工具".into(),
+            true,
+            PaletteAction::OpenModal(ModalKind::SqlCipher),
+        ),
+        (
+            "导出当前查询结果".into(),
+            "工具".into(),
+            has_source,
+            PaletteAction::OpenModal(ModalKind::Export),
+        ),
+        (
+            "独立进程插件".into(),
+            "工具".into(),
+            true,
+            PaletteAction::OpenModal(ModalKind::Plugin),
+        ),
+        (
+            "通用取证时间线".into(),
+            "工具".into(),
+            true,
+            PaletteAction::OpenModal(ModalKind::Timeline),
+        ),
+        (
+            "字段值别名便签".into(),
+            "工具".into(),
+            true,
+            PaletteAction::OpenModal(ModalKind::Alias),
+        ),
+        (
+            "审计日志与哈希链".into(),
+            "工具".into(),
+            true,
+            PaletteAction::OpenModal(ModalKind::SessionLog),
+        ),
+        (
+            "外观与壁纸设置".into(),
+            "设置".into(),
+            true,
+            PaletteAction::OpenModal(ModalKind::Appearance),
+        ),
+        (
+            "切换左侧栏固定/自动隐藏".into(),
+            "布局".into(),
+            true,
+            PaletteAction::ToggleSidebar,
+        ),
+        (
+            "切换右侧检视器固定/自动隐藏".into(),
+            "布局".into(),
+            true,
+            PaletteAction::ToggleInspector,
+        ),
+    ];
+    for p in &app.local_history.recent_files {
+        items.push((
+            p.clone(),
+            "最近打开".into(),
+            true,
+            PaletteAction::OpenRecent(p.clone()),
+        ));
+    }
+
+    let mut chosen: Option<PaletteAction> = None;
+    ScrollArea::vertical()
+        .id_salt("cmd_palette_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (label, tag, enabled, action) in items {
+                if !q.is_empty()
+                    && !label.to_lowercase().contains(&q)
+                    && !tag.to_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                let btn = egui::Button::new(
+                    RichText::new(format!("[{tag}]  {label}"))
+                        .small()
+                        .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .fill(app.theme.surface_card())
+                .min_size(Vec2::new(ui.available_width(), 28.0));
+                if ui.add_enabled(enabled, btn).clicked() {
+                    chosen = Some(action);
+                }
+                ui.add_space(2.0);
+            }
+        });
+
+    if let Some(act) = chosen {
+        app.palette_query.clear();
+        app.switch_modal(ctx, None);
+        match act {
+            PaletteAction::OpenDialog => {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .set_title("选择取证数据库或证据文件（只读打开）")
+                    .pick_files()
+                {
+                    for p in paths {
+                        app.open_path(ctx, p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            PaletteAction::OpenModal(m) => {
+                app.switch_modal(ctx, Some(m));
+            }
+            PaletteAction::OpenRecent(path) => {
+                app.open_path(ctx, path);
+            }
+            PaletteAction::ToggleSidebar => {
+                app.theme.sidebar_pinned = !app.theme.sidebar_pinned;
+            }
+            PaletteAction::ToggleInspector => {
+                app.theme.inspector_pinned = !app.theme.inspector_pinned;
+            }
+        }
+    }
 }
 
 fn render_alias_modal(ui: &mut egui::Ui, app: &mut FutileViewerApp) {

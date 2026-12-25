@@ -16,7 +16,7 @@ pub use futileviewer_model::{
     TimestampCandidate,
 };
 pub use futileviewer_timestamp::EpochInfo;
-pub use service::Service;
+pub use service::{Service, TombstoneLiveRow};
 
 #[cfg(test)]
 mod tests;

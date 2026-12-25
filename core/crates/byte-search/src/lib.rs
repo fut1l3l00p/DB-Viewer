@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use futileviewer_service::{ByteSearchHit, ByteSearchMode, ServiceError};
 use memchr::memmem::Finder;
@@ -193,7 +194,7 @@ fn fold_ascii(input: &[u8], kind: EncKind) -> Vec<u8> {
 
 #[derive(Debug, Clone)]
 struct TextNeedle {
-    encoding: String,
+    encoding: Arc<str>,
     kind: EncKind,
     needle: Vec<u8>,
     finder: Finder<'static>,
@@ -250,7 +251,7 @@ impl CompiledMode {
                     max_len = max_len.max(needle.len());
                     let finder = Finder::new(&needle).into_owned();
                     needles.push(TextNeedle {
-                        encoding: canonical,
+                        encoding: Arc::from(canonical),
                         kind,
                         needle,
                         finder,
@@ -360,15 +361,62 @@ fn matches_wildcard(window: &[u8], start: usize, pattern: &[Option<u8>]) -> bool
         })
 }
 
+type HitKey = (u64, Option<Arc<str>>);
+type WindowHit = (u64, usize, Option<Arc<str>>);
+
+struct WindowHitCollector<'a> {
+    hits: Vec<WindowHit>,
+    existing_seen: &'a HashSet<HitKey>,
+    window_seen: HashSet<HitKey>,
+    max_hits: usize,
+    truncated: bool,
+}
+
+impl<'a> WindowHitCollector<'a> {
+    fn new(existing_seen: &'a HashSet<HitKey>, max_hits: usize) -> Self {
+        Self {
+            hits: Vec::new(),
+            existing_seen,
+            window_seen: HashSet::new(),
+            max_hits,
+            truncated: false,
+        }
+    }
+
+    /// Record a candidate hit; returns `false` once the remaining hit budget is
+    /// exhausted and another distinct hit proves the result is truncated.
+    fn push(&mut self, offset: u64, len: usize, encoding: Option<Arc<str>>) -> bool {
+        if self.truncated {
+            return false;
+        }
+        let key = (offset, encoding.clone());
+        if self.existing_seen.contains(&key) {
+            return true;
+        }
+        if !self.window_seen.insert(key) {
+            return true;
+        }
+        if self.hits.len() >= self.max_hits {
+            self.truncated = true;
+            return false;
+        }
+        self.hits.push((offset, len, encoding));
+        true
+    }
+}
+
 fn search_window(
     compiled: &CompiledMode,
     window: &[u8],
     window_start: u64,
-) -> Result<Vec<(u64, usize, Option<String>)>, ServiceError> {
-    let mut found = Vec::new();
+    max_hits: usize,
+    existing_seen: &HashSet<HitKey>,
+) -> Result<(Vec<WindowHit>, bool), ServiceError> {
+    let mut collector = WindowHitCollector::new(existing_seen, max_hits);
     match compiled {
         CompiledMode::Text { needles, .. } => {
-            for needle in needles {
+            'needles: for needle in needles {
+                let needle_len = needle.needle.len();
                 if needle.fold {
                     if matches!(needle.kind, EncKind::Utf16Le | EncKind::Utf16Be) {
                         for phase in 0..=1usize {
@@ -377,32 +425,41 @@ fn search_window(
                             }
                             let folded_slice = fold_ascii(&window[phase..], needle.kind);
                             for rel in needle.finder.find_iter(&folded_slice) {
-                                if rel % 2 == 0 {
-                                    found.push((
+                                if rel % 2 == 0
+                                    && !collector.push(
                                         window_start + (phase + rel) as u64,
-                                        needle.needle.len(),
+                                        needle_len,
                                         Some(needle.encoding.clone()),
-                                    ));
+                                    )
+                                {
+                                    break 'needles;
                                 }
+                            }
+                            if collector.truncated {
+                                break 'needles;
                             }
                         }
                     } else {
                         let folded_window = fold_ascii(window, needle.kind);
                         for start in needle.finder.find_iter(&folded_window) {
-                            found.push((
+                            if !collector.push(
                                 window_start + start as u64,
-                                needle.needle.len(),
+                                needle_len,
                                 Some(needle.encoding.clone()),
-                            ));
+                            ) {
+                                break 'needles;
+                            }
                         }
                     }
                 } else {
                     for start in needle.finder.find_iter(window) {
-                        found.push((
+                        if !collector.push(
                             window_start + start as u64,
-                            needle.needle.len(),
+                            needle_len,
                             Some(needle.encoding.clone()),
-                        ));
+                        ) {
+                            break 'needles;
+                        }
                     }
                 }
             }
@@ -410,7 +467,7 @@ fn search_window(
         CompiledMode::Hex { pattern, .. } => {
             let plen = pattern.len();
             if plen == 0 || window.len() < plen {
-                return Ok(found);
+                return Ok((Vec::new(), false));
             }
             let candidate_count = window.len() - plen + 1;
             if let Some((anchor_idx, anchor_byte)) = pattern
@@ -420,6 +477,9 @@ fn search_window(
             {
                 let mut next_start = 0usize;
                 while next_start < candidate_count {
+                    if collector.truncated {
+                        break;
+                    }
                     let search_from = next_start + anchor_idx;
                     let search_to = candidate_count - 1 + anchor_idx + 1;
                     if search_from >= search_to || search_to > window.len() {
@@ -430,14 +490,19 @@ fn search_window(
                         break;
                     };
                     let candidate = next_start + rel;
-                    if candidate < candidate_count && matches_wildcard(window, candidate, pattern) {
-                        found.push((window_start + candidate as u64, plen, None));
+                    if candidate < candidate_count
+                        && matches_wildcard(window, candidate, pattern)
+                        && !collector.push(window_start + candidate as u64, plen, None)
+                    {
+                        break;
                     }
                     next_start = candidate + 1;
                 }
             } else {
                 for candidate in 0..candidate_count {
-                    found.push((window_start + candidate as u64, plen, None));
+                    if !collector.push(window_start + candidate as u64, plen, None) {
+                        break;
+                    }
                 }
             }
         }
@@ -454,12 +519,16 @@ fn search_window(
                         max_match_len
                     )));
                 }
-                found.push((window_start + matched.start() as u64, matched.len(), None));
+                if !collector.push(window_start + matched.start() as u64, matched.len(), None) {
+                    break;
+                }
             }
         }
     }
+    let truncated = collector.truncated;
+    let mut found = collector.hits;
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-    Ok(found)
+    Ok((found, truncated))
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -490,7 +559,7 @@ fn search_compiled<R: Read + Seek>(
     let overlap = compiled.overlap();
     let mut tail: Vec<u8> = Vec::new();
     let mut hits: Vec<ByteSearchHit> = Vec::new();
-    let mut seen: HashSet<(u64, Option<String>)> = HashSet::new();
+    let mut seen: HashSet<HitKey> = HashSet::new();
     let mut buffer = vec![0u8; options.chunk_size];
     let mut read_pos = 0u64;
 
@@ -519,30 +588,11 @@ fn search_compiled<R: Read + Seek>(
         window.extend_from_slice(&buffer[..filled]);
         let window_start = read_pos - tail.len() as u64;
 
-        let found = search_window(compiled, &window, window_start)?;
+        let remaining_budget = options.max_hits.saturating_sub(hits.len());
+        let (found, window_truncated) =
+            search_window(compiled, &window, window_start, remaining_budget, &seen)?;
         for (offset, len, encoding) in found {
-            let key = (offset, encoding.clone());
-            if !seen.insert(key) {
-                continue;
-            }
-            if hits.len() >= options.max_hits {
-                let scanned = read_pos.saturating_add(filled as u64).min(total_size);
-                if let Some(c) = counters {
-                    if let Some(sb) = c.scanned_bytes {
-                        sb.store(scanned, Ordering::Relaxed);
-                    }
-                    if let Some(hc) = c.hit_count {
-                        hc.store(hits.len(), Ordering::Relaxed);
-                    }
-                }
-                return Ok(SearchOutcome {
-                    hits,
-                    truncated: true,
-                    truncated_reason: Some("max_hits".to_string()),
-                    scanned_bytes: scanned,
-                    total_bytes: total_size,
-                });
-            }
+            seen.insert((offset, encoding.clone()));
             let local_start = (offset - window_start) as usize;
             let preview = preview_hex(&window, local_start, len);
             if total_preview_bytes.saturating_add(preview.len()) > max_total_preview_bytes
@@ -569,7 +619,7 @@ fn search_compiled<R: Read + Seek>(
             hits.push(ByteSearchHit {
                 offset,
                 len,
-                encoding,
+                encoding: encoding.map(|value| value.to_string()),
                 preview_hex: preview,
                 region: None,
                 wal_frame: None,
@@ -581,6 +631,24 @@ fn search_compiled<R: Read + Seek>(
                     hc.store(hits.len(), Ordering::Relaxed);
                 }
             }
+        }
+        if window_truncated {
+            let scanned = read_pos.saturating_add(filled as u64).min(total_size);
+            if let Some(c) = counters {
+                if let Some(sb) = c.scanned_bytes {
+                    sb.store(scanned, Ordering::Relaxed);
+                }
+                if let Some(hc) = c.hit_count {
+                    hc.store(hits.len(), Ordering::Relaxed);
+                }
+            }
+            return Ok(SearchOutcome {
+                hits,
+                truncated: true,
+                truncated_reason: Some("max_hits".to_string()),
+                scanned_bytes: scanned,
+                total_bytes: total_size,
+            });
         }
 
         let keep = overlap.min(window.len());
@@ -869,6 +937,43 @@ mod tests {
         assert!(outcome.hits.len() < 100);
         assert_eq!(hit_count.load(Ordering::Relaxed), outcome.hits.len());
         assert!(scanned.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn search_window_respects_max_hits_budget_and_marks_truncated() {
+        let data = b"AAA AAA AAA AAA";
+        let mode = ByteSearchMode::Text {
+            pattern: "AAA".to_string(),
+            encodings: vec!["utf-8".to_string()],
+            ascii_case_insensitive: false,
+        };
+
+        // 4 actual hits with budget 2 must stop early and report max_hits truncation.
+        let outcome = search_bytes_with_progress(data, &mode, &opts(1024, 2), None, None).unwrap();
+        assert_eq!(outcome.hits.len(), 2);
+        assert!(outcome.truncated);
+        assert_eq!(outcome.truncated_reason.as_deref(), Some("max_hits"));
+
+        // Exactly max_hits matches must not be marked truncated.
+        let outcome = search_bytes_with_progress(data, &mode, &opts(1024, 4), None, None).unwrap();
+        assert_eq!(outcome.hits.len(), 4);
+        assert!(!outcome.truncated);
+        assert_eq!(outcome.truncated_reason, None);
+
+        // A single dense 4 MiB-style window must not materialize millions of hits.
+        let dense = vec![b'A'; 256 * 1024];
+        let single = ByteSearchMode::Text {
+            pattern: "A".to_string(),
+            encodings: vec!["utf-8".to_string()],
+            ascii_case_insensitive: false,
+        };
+        let outcome =
+            search_bytes_with_progress(&dense, &single, &opts(1024 * 1024, 5), None, None).unwrap();
+        assert_eq!(outcome.hits.len(), 5);
+        assert!(outcome.truncated);
+        assert_eq!(outcome.truncated_reason.as_deref(), Some("max_hits"));
+        let offsets: Vec<u64> = outcome.hits.iter().map(|hit| hit.offset).collect();
+        assert_eq!(offsets, vec![0, 1, 2, 3, 4]);
     }
 
     #[test]

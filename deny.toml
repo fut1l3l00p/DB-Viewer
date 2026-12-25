@@ -1,6 +1,6 @@
 # cargo-deny configuration (compatible with cargo-deny 0.14+ / 0.16+).
-# Policy: permissive licenses plus MPL-2.0 for unmodified Tauri transitive
-# crates (see comment in [licenses]). GPL, LGPL, AGPL and any other license
+# Policy: permissive licenses plus MPL-2.0 for unmodified transitive crates
+# still present in Cargo.lock (see comment in [licenses]). GPL, LGPL, AGPL and any other license
 # not listed under [licenses].allow are rejected.
 
 [graph]
@@ -9,14 +9,14 @@ all-features = true
 [advisories]
 yanked = "warn"
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration to jiff/time deferred to v0.4" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration to jiff/time deferred to v0.5" },
 ]
 
 [licenses]
 # GPL, LGPL and AGPL remain strictly prohibited.
-# MPL-2.0 is allowed ONLY because Spike 3 found 5 unmodified MPL-2.0
-# transitive crates in tauri 2.13.1 (file-level weak copyleft; no changes to
-# those crates): cssparser, cssparser-macros, dtoa-short, option-ext, selectors.
+# MPL-2.0 is allowed ONLY because unmodified MPL-2.0 transitive crates remain in
+# Cargo.lock (file-level weak copyleft; no changes to those crates). As of v0.4.0
+# the only remaining one is option-ext 0.2.0 (pulled in via dirs-sys).
 allow = [
     "MIT",
     "Apache-2.0",

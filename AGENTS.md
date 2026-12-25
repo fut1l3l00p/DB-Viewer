@@ -14,7 +14,7 @@
    - Apply defensive SQLite settings (`SQLITE_OPEN_READONLY`, `PRAGMA query_only=ON`, `PRAGMA trusted_schema=OFF`, `SQLITE_DBCONFIG_DEFENSIVE=1`, disabled `load_extension`, read-only authorizer, progress handler).
 2. **License Isolation**:
    - The main repository (`Cargo.toml`) **must only** use permissive dependencies (`MIT`, `Apache-2.0`, `BSD`, `Zlib`, `Unlicense`, etc.) and **must never** depend on `GPL`, `LGPL`, or `AGPL` crates/libraries.
-   - Copyleft format plugins (`libesedb`/LGPL, Berkeley DB/AGPL) and key-derivation helper plugins belong in separate repositories and communicate only via JSON-RPC over stdio.
+   - Copyleft format plugins (`libesedb`/LGPL, Berkeley DB/AGPL) and any copyleft helper tools belong in separate repositories and communicate only via JSON-RPC over stdio. Permissive (`MIT`/`Apache-2.0`/`BSD`) helper plugins without copyleft dependency pollution (such as `plugins/wechat-key-helper`, MIT) may remain in the main repository under the same stdio JSON-RPC isolation boundary.
    - Enforce dependency rules in CI via `cargo-deny`.
 3. **Open-Source Hygiene & Privacy**:
    - Never hardcode personal local drive letters or machine paths (e.g. `C:\Users\...`, `K:\...`) in source code, scripts, or docs.

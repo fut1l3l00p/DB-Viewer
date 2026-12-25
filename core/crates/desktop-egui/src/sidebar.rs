@@ -36,7 +36,11 @@ pub fn render_sidebar_docked(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut F
         });
 }
 
-pub fn render_sidebar_peek_overlay(ctx: &egui::Context, app: &mut FutileViewerApp, full_rect: Rect) {
+pub fn render_sidebar_peek_overlay(
+    ctx: &egui::Context,
+    app: &mut FutileViewerApp,
+    full_rect: Rect,
+) {
     if app.theme.sidebar_pinned {
         app.sidebar_hover_rect = None;
         return;
@@ -142,6 +146,40 @@ fn render_sidebar_contents(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Fut
             .small()
             .color(TEXT_MUTED),
         );
+        if !app.local_history.recent_files.is_empty() {
+            ui.add_space(6.0);
+            let mut open_recent: Option<String> = None;
+            let mut clear_recent = false;
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "最近打开 ({})",
+                    app.local_history.recent_files.len()
+                ))
+                .small()
+                .color(TEXT_SECONDARY),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                for p in &app.local_history.recent_files {
+                    let name = Path::new(p)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.clone());
+                    if ui.small_button(name).on_hover_text(p).clicked() {
+                        open_recent = Some(p.clone());
+                    }
+                }
+                if ui.small_button("清空最近记录").clicked() {
+                    clear_recent = true;
+                }
+            });
+            if clear_recent {
+                app.local_history.recent_files.clear();
+            }
+            if let Some(p) = open_recent {
+                app.open_path(ctx, p);
+            }
+        }
     } else {
         let active_id = app.active_source_id.as_ref();
         ScrollArea::vertical()

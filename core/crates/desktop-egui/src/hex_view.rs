@@ -259,8 +259,13 @@ fn render_string_extractor(
                             .color(TEXT_MUTED),
                     );
                 } else {
-                    for item in &app.extracted_strings {
-                        if !q.is_empty() && !item.text.to_lowercase().contains(&q) {
+                    for (idx, item) in app.extracted_strings.iter().enumerate() {
+                        if !q.is_empty()
+                            && !app
+                                .extracted_strings_lower
+                                .get(idx)
+                                .is_some_and(|haystack| haystack.contains(&q))
+                        {
                             continue;
                         }
                         ui.horizontal(|ui| {

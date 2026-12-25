@@ -11,7 +11,6 @@ use std::str::FromStr;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
 use futileviewer_model::TimestampCandidate as ModelTimestampCandidate;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Default display timezone offset (UTC+8 in seconds).
 pub const DEFAULT_TZ_OFFSET_SECS: i32 = 28_800;
@@ -34,7 +33,7 @@ const OLE_TO_UNIX_DAYS: f64 = 25_569.0;
 const UUIDV1_EPOCH_DIFF_100NS: i128 = 122_192_928_000_000_000;
 
 /// Supported forensic timestamp epochs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TimestampEpoch {
     UnixSec,
     UnixMs,
@@ -50,7 +49,7 @@ pub enum TimestampEpoch {
 }
 
 /// Descriptive metadata for UI epoch dropdown selectors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochInfo {
     pub id: String,
     pub label_zh: String,
@@ -378,9 +377,8 @@ pub fn parse_time_literal(input: &str, default_tz_offset_secs: i32) -> Result<i6
 }
 
 /// Decoded timestamp in UTC milliseconds and requested display timezone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodedTimestamp {
-    #[ts(type = "string")]
     pub utc_nanos: i128,
     pub utc_ms: i64,
     pub iso8601: String,

@@ -1,6 +1,6 @@
 //! Serializable data transfer objects for the core service contract.
 //!
-//! Every DTO derives `Debug, Clone, Serialize, Deserialize, TS` so that the
+//! Every DTO derives `Debug, Clone, Serialize, Deserialize` so that the
 //! same contract can be consumed by Tauri IPC, an optional HTTP adapter, the
 //! CLI (`--json`), and generated TypeScript bindings.
 
@@ -9,16 +9,14 @@ use std::fmt;
 
 use futileviewer_model::{FormatDetectionResult, ParserCapabilities};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 macro_rules! string_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
         #[derive(
-            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS,
+            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
         )]
         #[serde(transparent)]
-        #[ts(type = "string")]
         pub struct $name(pub String);
 
         impl $name {
@@ -81,7 +79,7 @@ string_id!(
 );
 
 /// Capability flags reserved for future write support (§5.13).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub read_only: bool,
     pub can_write: bool,
@@ -90,7 +88,7 @@ pub struct Capabilities {
 }
 
 /// How the evidence file is opened and isolated.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpenMode {
     /// Copy the evidence (plus `-wal`, `-shm`, `-journal`) into a working
     /// copy directory, optionally overridden by the user.
@@ -100,7 +98,7 @@ pub enum OpenMode {
 }
 
 /// Which logical SQLite view is exposed for a source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
     /// Main database plus WAL, using normal SQLite merge semantics.
     MainWithWal,
@@ -111,7 +109,7 @@ pub enum ViewMode {
 }
 
 /// Asynchronous state of the original-evidence SHA-256 computation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HashState {
     Pending,
     Computing { progress: f32 },
@@ -120,7 +118,7 @@ pub enum HashState {
 }
 
 /// Metadata and state of an opened source.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceInfo {
     pub id: SourceId,
     pub path: String,
@@ -150,7 +148,7 @@ pub struct SourceInfo {
 }
 
 /// Result of re-verifying the original evidence when closing or on demand.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyReport {
     pub source_id: SourceId,
     pub ok: bool,
@@ -162,7 +160,7 @@ pub struct VerifyReport {
 }
 
 /// Kind of a browsable dataset inside a source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DatasetKind {
     Table,
     View,
@@ -174,7 +172,7 @@ pub enum DatasetKind {
 }
 
 /// Lightweight dataset descriptor returned by `list_datasets`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatasetSummary {
     pub id: DatasetId,
     pub source_id: SourceId,
@@ -184,7 +182,7 @@ pub struct DatasetSummary {
 }
 
 /// Optional semantic annotation attached to a field by a Profile or user.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldSemantic {
     /// Semantic kind, for example `timestamp` or `translatable`.
     pub kind: String,
@@ -196,7 +194,7 @@ pub struct FieldSemantic {
 }
 
 /// Schema of a single field/column.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldSchema {
     pub name: String,
     pub declared_type: String,
@@ -206,7 +204,7 @@ pub struct FieldSchema {
 }
 
 /// Schema of a dataset.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatasetSchema {
     pub source_id: SourceId,
     pub dataset_id: DatasetId,
@@ -216,7 +214,7 @@ pub struct DatasetSchema {
 }
 
 /// A single cell value in typed form, tagged by SQLite storage class.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value")]
 pub enum CellValue {
     Null,
@@ -231,28 +229,28 @@ pub enum CellValue {
 }
 
 /// One row of a table/view dataset. `values` aligns with `DatasetSchema.fields`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RowData {
     pub rowid: Option<i64>,
     pub values: Vec<CellValue>,
 }
 
 /// Sort direction for a query.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortDir {
     Asc,
     Desc,
 }
 
 /// One sort key in a query request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SortSpec {
     pub field: String,
     pub dir: SortDir,
 }
 
 /// Parameters for creating a stored, cursor-based query.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueryRequest {
     pub source_id: SourceId,
     pub dataset_id: DatasetId,
@@ -266,7 +264,7 @@ pub struct QueryRequest {
 }
 
 /// A page of results plus an opaque continuation cursor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageResult<T> {
     pub rows: Vec<T>,
     pub next_cursor: Option<String>,
@@ -279,7 +277,7 @@ pub struct PageResult<T> {
 }
 
 /// Row count information; `exact` may be unavailable for large tables.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CountResult {
     pub exact: Option<u64>,
     pub estimate: u64,
@@ -287,7 +285,7 @@ pub struct CountResult {
 }
 
 /// A single diagnostic produced while parsing or validating a filter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterDiagnostic {
     pub message: String,
     pub span_start: usize,
@@ -295,7 +293,7 @@ pub struct FilterDiagnostic {
 }
 
 /// Result of validating a filter expression against a dataset schema.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterValidation {
     pub valid: bool,
     pub pushdown_supported: bool,
@@ -303,7 +301,7 @@ pub struct FilterValidation {
 }
 
 /// Raw byte target for `raw_size` / `raw_read` / `byte_search`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RawTarget {
     SourceMain(SourceId),
     SourceWal(SourceId),
@@ -311,7 +309,7 @@ pub enum RawTarget {
 }
 
 /// Byte search mode.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ByteSearchMode {
     Text {
         pattern: String,
@@ -328,7 +326,7 @@ pub enum ByteSearchMode {
 }
 
 /// One byte-search hit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ByteSearchHit {
     pub offset: u64,
     pub len: usize,
@@ -344,14 +342,14 @@ pub struct ByteSearchHit {
 }
 
 /// Export file format.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExportFormat {
     Csv,
     JsonLines,
 }
 
 /// How BLOB cells are serialized during export.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlobExportMode {
     Hex,
     Base64,
@@ -359,7 +357,7 @@ pub enum BlobExportMode {
 }
 
 /// Options for `Service::export`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportOptions {
     pub output_path: Option<String>,
     pub include_metadata_header: bool,
@@ -370,7 +368,7 @@ pub struct ExportOptions {
 }
 
 /// Result of a completed export.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportResult {
     pub path: String,
     pub format: ExportFormat,
@@ -381,7 +379,7 @@ pub struct ExportResult {
 }
 
 /// One append-only session log event (with optional v0.3 SHA-256 hash-chain fields).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEvent {
     pub ts_utc: String,
     pub source_id: Option<SourceId>,
@@ -394,7 +392,7 @@ pub struct SessionEvent {
 }
 
 /// Reserved v0.2 DTO: offset-to-page/table/row lookup result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocateResult {
     pub offset: u64,
     pub page: u64,
@@ -407,7 +405,7 @@ pub struct LocateResult {
 }
 
 /// Reserved v0.2 DTO: a classified byte range (for Hex view colouring).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionSpan {
     pub kind: String,
     pub offset: u64,
@@ -416,7 +414,7 @@ pub struct RegionSpan {
 }
 
 /// A node in a hierarchical tree view (for example a plist document).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeNode {
     pub key: String,
     pub value_type: String,
@@ -426,7 +424,7 @@ pub struct TreeNode {
 }
 
 /// Reserved v0.2 DTO: a node in a BLOB decode chain.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodeNode {
     pub kind: String,
     pub label: String,
@@ -438,7 +436,7 @@ pub struct DecodeNode {
 }
 
 /// Parameters for opening an encrypted SQLCipher database read-only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlCipherParams {
     pub key: String,
     #[serde(default)]
@@ -451,7 +449,7 @@ pub struct SqlCipherParams {
 }
 
 /// Result of executing a read-only SQL query in the SQL console.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SqlQueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<RowData>,
@@ -460,7 +458,7 @@ pub struct SqlQueryResult {
 }
 
 /// One line-level match from a streaming text/log search.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogSearchMatch {
     pub line_no: u64,
     pub byte_offset: u64,
@@ -468,7 +466,7 @@ pub struct LogSearchMatch {
 }
 
 /// Result of streaming a text/log file for matches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogSearchResult {
     pub total_matches: u64,
     pub lines_scanned: u64,
@@ -481,7 +479,7 @@ pub struct LogSearchResult {
 }
 
 /// One printable string run extracted from raw bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedString {
     pub offset: u64,
     pub len: usize,

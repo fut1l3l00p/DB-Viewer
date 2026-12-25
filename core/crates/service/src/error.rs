@@ -2,13 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use ts_rs::TS;
 
 /// Unified error type crossing the `Service` boundary.
 ///
 /// All variants serialize as `{ "kind": "<Variant>", "message": "<detail>" }`
 /// so that UI and CLI consumers can handle failures without parsing strings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[serde(tag = "kind", content = "message")]
 pub enum ServiceError {
     #[error("invalid argument: {0}")]

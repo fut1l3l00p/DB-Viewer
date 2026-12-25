@@ -46,10 +46,16 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 fn csv_escape(value: &str) -> String {
-    if value.contains([',', '"', '\n', '\r']) {
-        let mut out = String::with_capacity(value.len() + 2);
+    // Neutralize spreadsheet formula injection by prefixing a single quote when
+    // the cell starts with a formula-triggering character, matching timeline CSV export.
+    let neutralized = match value.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{value}"),
+        _ => value.to_string(),
+    };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(neutralized.len() + 2);
         out.push('"');
-        for ch in value.chars() {
+        for ch in neutralized.chars() {
             if ch == '"' {
                 out.push('"');
             }
@@ -58,7 +64,7 @@ fn csv_escape(value: &str) -> String {
         out.push('"');
         out
     } else {
-        value.to_string()
+        neutralized
     }
 }
 
@@ -448,7 +454,7 @@ where
     })
 }
 
-fn compute_file_sha256(path: &Path) -> Result<String, ServiceError> {
+pub fn compute_file_sha256(path: &Path) -> Result<String, ServiceError> {
     use std::io::Read as _;
     let mut file = fs::File::open(path).map_err(|err| {
         ServiceError::Io(format!(
@@ -493,7 +499,7 @@ fn temp_export_path(target: &Path) -> PathBuf {
     ))
 }
 
-fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
     let tmp_path = temp_export_path(target);
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp_path)?;
@@ -703,6 +709,45 @@ mod tests {
         assert_eq!(parsed.tz_offset_secs, 28_800);
         assert_eq!(parsed.row_count, 1);
         assert_eq!(parsed.view_mode, ViewMode::MainWithWal);
+    }
+
+    #[test]
+    fn csv_escape_neutralizes_formula_injection_prefixes() {
+        assert_eq!(csv_escape("=1+1"), "'=1+1");
+        assert_eq!(csv_escape("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0");
+        assert_eq!(csv_escape("-42"), "'-42");
+        assert_eq!(csv_escape("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(csv_escape("\tformula"), "'\tformula");
+        assert_eq!(csv_escape("\rformula"), "\"'\rformula\"");
+        assert_eq!(csv_escape("plain text"), "plain text");
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape("=cmd,\"x\""), "\"'=cmd,\"\"x\"\"\"");
+
+        // End-to-end CSV row: text cell starting with '=' must be neutralized.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("formula.csv");
+        let mut schema = schema_with_timestamp();
+        schema.fields.truncate(1);
+        let rows = vec![RowData {
+            rowid: Some(1),
+            values: vec![CellValue::Text("=HYPERLINK(\"http://evil\")".to_string())],
+        }];
+        let opts = options(BlobExportMode::Skip);
+        export_rows(
+            &out,
+            ExportFormat::Csv,
+            &schema,
+            &rows,
+            &opts,
+            &provenance(),
+            |_| Err(ServiceError::PermissionDenied("skip".to_string())),
+        )
+        .unwrap();
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(
+            text.contains("\"'=HYPERLINK(\"\"http://evil\"\")\""),
+            "formula cell must be prefixed with a single quote: {text}"
+        );
     }
 
     #[test]

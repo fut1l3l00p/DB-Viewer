@@ -1,13 +1,16 @@
 //! Schema-less Protobuf wire-format parser and multi-layer BLOB decode chain
-//! (`gzip` / `zlib` / `zstd` / `lz4` / `bplist00` / `NSKeyedArchiver` /
-//! `base64` / `json` / `protobuf` / `cbor` / `msgpack` / `utf8`), plus optional
-//! `FileDescriptorSet` (`.binpb`) schema-aware decoding via `prost-reflect`.
+//! (`gzip` / `zlib` / `zstd` / `lz4` / `brotli` / `bplist00` / `NSKeyedArchiver` /
+//! `base64` / `hex` / `url` / `unicode_escape` / `json` / `protobuf` / `cbor` /
+//! `msgpack` / `utf8`), plus optional `FileDescriptorSet` (`.binpb`) schema-aware
+//! decoding via `prost-reflect`.
 
 mod extra_decoders;
 
 pub use extra_decoders::{
-    decode_bplist_node, decode_cbor_node, decode_lz4_frame_bounded, decode_msgpack_node,
-    decode_protobuf_with_descriptor, decode_zstd_bounded, list_descriptor_messages,
+    decode_bplist_node, decode_brotli_bounded, decode_cbor_node, decode_hex_text_bytes,
+    decode_lz4_frame_bounded, decode_msgpack_node, decode_protobuf_with_descriptor,
+    decode_unicode_escape_text, decode_url_percent_text, decode_zstd_bounded,
+    list_descriptor_messages,
 };
 
 use std::io::Read;
@@ -501,6 +504,29 @@ fn decode_blob_chain_budgeted(
             });
             return out;
         }
+        // Check Hex BEFORE Base64 because hex strings whose length is a multiple of 4
+        // also satisfy the Base64 alphabet check.
+        if *node_budget > 0 {
+            if let Some(hex_bytes) = extra_decoders::decode_hex_text_bytes(trimmed) {
+                let children = if max_depth > 1 {
+                    decode_blob_chain_budgeted(&hex_bytes, max_depth - 1, node_budget)
+                } else {
+                    Vec::new()
+                };
+                out.push(DecodeNode {
+                    kind: "hex_decode".to_string(),
+                    label: format!("Hex 解码 ({} 字符 → {} B)", trimmed.len(), hex_bytes.len()),
+                    offset: 0,
+                    len: data.len() as u64,
+                    preview: std::str::from_utf8(&hex_bytes)
+                        .ok()
+                        .map(|s| s.chars().take(120).collect()),
+                    value: truncate_utf8_preview(&hex_bytes),
+                    children,
+                });
+                return out;
+            }
+        }
         if trimmed.len() >= 16
             && trimmed.len().is_multiple_of(4)
             && trimmed
@@ -555,6 +581,45 @@ fn decode_blob_chain_budgeted(
             .bytes()
             .any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
         {
+            let mut children = Vec::new();
+            if *node_budget > 0 {
+                if let Some(url_decoded) = extra_decoders::decode_url_percent_text(text) {
+                    *node_budget = node_budget.saturating_sub(1);
+                    let capped: String = url_decoded.chars().take(MAX_DECODE_TEXT_CHARS).collect();
+                    children.push(DecodeNode {
+                        kind: "url_decode".to_string(),
+                        label: format!(
+                            "URL 解码 ({} → {} 字符)",
+                            text.chars().count(),
+                            url_decoded.chars().count()
+                        ),
+                        offset: 0,
+                        len: data.len() as u64,
+                        preview: Some(capped.chars().take(120).collect()),
+                        value: Some(capped),
+                        children: Vec::new(),
+                    });
+                }
+            }
+            if *node_budget > 0 {
+                if let Some(uni_decoded) = extra_decoders::decode_unicode_escape_text(text) {
+                    *node_budget = node_budget.saturating_sub(1);
+                    let capped: String = uni_decoded.chars().take(MAX_DECODE_TEXT_CHARS).collect();
+                    children.push(DecodeNode {
+                        kind: "unicode_escape".to_string(),
+                        label: format!(
+                            "Unicode 转义解码 ({} → {} 字符)",
+                            text.chars().count(),
+                            uni_decoded.chars().count()
+                        ),
+                        offset: 0,
+                        len: data.len() as u64,
+                        preview: Some(capped.chars().take(120).collect()),
+                        value: Some(capped),
+                        children: Vec::new(),
+                    });
+                }
+            }
             out.push(DecodeNode {
                 kind: "utf8".to_string(),
                 label: format!("UTF-8 文本 ({} B)", data.len()),
@@ -562,7 +627,7 @@ fn decode_blob_chain_budgeted(
                 len: data.len() as u64,
                 preview: Some(text.chars().take(120).collect()),
                 value: Some(text.chars().take(MAX_DECODE_TEXT_CHARS).collect()),
-                children: Vec::new(),
+                children,
             });
             return out;
         }
@@ -577,6 +642,34 @@ fn decode_blob_chain_budgeted(
     // 8. Strict exact-consumption MessagePack container (map/array)
     if let Some(node) = extra_decoders::decode_msgpack_node(data, max_depth, node_budget) {
         out.push(node);
+        return out;
+    }
+
+    // 9. Conservative raw Brotli stream (no magic bytes; accepts only clean container/text output)
+    if let Some((inflated, truncated)) = extra_decoders::try_decode_brotli_conservative(data) {
+        let children = if truncated {
+            Vec::new()
+        } else {
+            decode_blob_chain_budgeted(&inflated, max_depth - 1, node_budget)
+        };
+        let suffix = if truncated {
+            " [已达解压预算上限，已截断]"
+        } else {
+            ""
+        };
+        out.push(DecodeNode {
+            kind: "brotli".to_string(),
+            label: format!(
+                "Brotli 解压 ({} B → {} B){suffix}",
+                data.len(),
+                inflated.len()
+            ),
+            offset: 0,
+            len: data.len() as u64,
+            preview: Some(format!("{} bytes{suffix}", inflated.len())),
+            value: truncate_utf8_preview(&inflated),
+            children,
+        });
         return out;
     }
 
@@ -845,5 +938,72 @@ mod tests {
             .children
             .iter()
             .any(|c| c.label.starts_with("ts:") && c.value.as_deref() == Some("1700000000")));
+    }
+
+    #[test]
+    fn v04_decodes_brotli_hex_url_and_unicode_escape_previews() {
+        // RFC 7932 uncompressed metablock for `{"msg":"hello futileviewer!"}`.
+        let payload = br#"{"msg":"hello futileviewer!"}"#;
+        let mlen_minus_1 = (payload.len() - 1) as u32;
+        let mut br = Vec::new();
+        let mut bits = 0u64;
+        let mut nbits = 0u32;
+        fn push_bits(bits: &mut u64, nbits: &mut u32, val: u32, count: u32, out: &mut Vec<u8>) {
+            *bits |= u64::from(val) << *nbits;
+            *nbits += count;
+            while *nbits >= 8 {
+                out.push((*bits & 0xff) as u8);
+                *bits >>= 8;
+                *nbits -= 8;
+            }
+        }
+        push_bits(&mut bits, &mut nbits, 0, 1, &mut br); // WBITS = 16
+        push_bits(&mut bits, &mut nbits, 0, 1, &mut br); // ISLAST = 0
+        push_bits(&mut bits, &mut nbits, 0, 2, &mut br); // MNIBBLES = 00 (4 nibbles)
+        push_bits(&mut bits, &mut nbits, mlen_minus_1, 16, &mut br); // MLEN - 1
+        push_bits(&mut bits, &mut nbits, 1, 1, &mut br); // ISUNCOMPRESSED = 1
+        if nbits > 0 {
+            br.push((bits & 0xff) as u8);
+            bits = 0;
+            nbits = 0;
+        }
+        br.extend_from_slice(payload);
+        push_bits(&mut bits, &mut nbits, 1, 1, &mut br); // ISLAST = 1
+        push_bits(&mut bits, &mut nbits, 1, 1, &mut br); // ISLASTEMPTY = 1
+        if nbits > 0 {
+            br.push((bits & 0xff) as u8);
+        }
+
+        let (inflated, truncated) = decode_brotli_bounded(&br).expect("valid brotli stream");
+        assert!(!truncated);
+        assert_eq!(inflated.as_slice(), payload);
+
+        let br_chain = decode_blob_chain(&br, 4);
+        assert_eq!(br_chain.len(), 1);
+        assert_eq!(br_chain[0].kind, "brotli");
+        assert_eq!(br_chain[0].children[0].kind, "json");
+
+        // Hex decode node (checked ahead of Base64 to avoid false Base64 match)
+        let hex_text = b"48656c6c6f20667574696c65766965776572";
+        let hex_chain = decode_blob_chain(hex_text, 4);
+        assert_eq!(hex_chain[0].kind, "hex_decode");
+        assert_eq!(hex_chain[0].value.as_deref(), Some("Hello futileviewer"));
+
+        // URL percent-decode preview node
+        let url_text = b"https%3A%2F%2Fexample.com%2F%E6%B5%8B%E8%AF%95";
+        let url_chain = decode_blob_chain(url_text, 4);
+        assert!(url_chain[0]
+            .children
+            .iter()
+            .any(|n| n.kind == "url_decode"
+                && n.value.as_deref() == Some("https://example.com/测试")));
+
+        // Unicode escape preview node (including surrogate pair for U+1F50D)
+        let uni_text = br"\u4e2d\u6587 \uD83D\uDD0D";
+        let uni_chain = decode_blob_chain(uni_text, 4);
+        assert!(uni_chain[0]
+            .children
+            .iter()
+            .any(|n| n.kind == "unicode_escape" && n.value.as_deref() == Some("中文 🔍")));
     }
 }

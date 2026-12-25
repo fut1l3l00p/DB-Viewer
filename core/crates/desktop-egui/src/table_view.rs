@@ -36,6 +36,12 @@ pub fn build_filter_eq_expr(field_name: &str, cell: &CellValue) -> Option<String
     }
 }
 
+/// DS-09: All modal transitions go through `switch_modal` so leaving ByteSearch
+/// always cancels active backend search state and clears resize drags.
+fn activate_export_modal(ctx: &egui::Context, app: &mut FutileViewerApp) {
+    app.switch_modal(ctx, Some(ModalKind::Export));
+}
+
 pub fn render_table_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut FutileViewerApp) {
     if app.active_source_id.is_none() {
         ui.centered_and_justified(|ui| {
@@ -104,7 +110,7 @@ pub fn render_table_view(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Futil
                 export_btn = export_btn.on_disabled_hover_text(tip);
             }
             if export_btn.clicked() {
-                app.active_modal = Some(ModalKind::Export);
+                activate_export_modal(ctx, app);
             }
         });
 
@@ -707,5 +713,25 @@ fn render_tree_node(ui: &mut egui::Ui, node: &TreeNode, depth: usize) {
                     render_tree_node(ui, child, depth + 1);
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui;
+    use futileviewer_service::SourceId;
+
+    #[test]
+    fn ds09_export_modal_transition_cancels_byte_search() {
+        let ctx = egui::Context::default();
+        let mut app = FutileViewerApp::new_headless_for_test();
+        app.active_modal = Some(ModalKind::ByteSearch);
+        app.search_req_id = 4;
+        app.active_search_target = Some(RawTarget::SourceMain(SourceId::new("s1")));
+        activate_export_modal(&ctx, &mut app);
+        assert_eq!(app.active_modal, Some(ModalKind::Export));
+        assert!(app.active_search_target.is_none());
+        assert!(app.search_req_id > 4);
     }
 }

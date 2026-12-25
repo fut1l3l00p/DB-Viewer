@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-futileviewer-service = { path = "../service", version = "0.3.5" }
+futileviewer-service = { path = "../service", version = "0.4.0" }
 memmap2 = "0.9"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }

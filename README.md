@@ -15,7 +15,7 @@
   - **Apple plist**（XML / `bplist00` 树视图与扁平表）；
   - **LevelDB**（SSTable / Snappy / 删除 Tombstone 标记）；
   - **腾讯 MMKV**（支持 `ff ff ff 07` 现代布局与 `.crc` 配套，保留最新与历史覆盖值）；
-  - **Protobuf & 通用 BLOB 递归解码链**（无 Schema wire 解析 + `FileDescriptorSet` `.binpb` 描述符导入；`gzip`/`zlib`/`zstd`/`lz4`/`bplist00`/`NSKeyedArchiver`/`CBOR`/`MessagePack`/`json`/`base64`/`protobuf`/`utf8` 逐层解码链）；
+  - **Protobuf & 通用 BLOB 递归解码链**（无 Schema wire 解析 + `FileDescriptorSet` `.binpb` 描述符导入；`gzip`/`zlib`/`zstd`/`lz4`/`brotli`/`bplist00`/`NSKeyedArchiver`/`CBOR`/`MessagePack`/`json`/`base64`/`hex`/`url`/`unicode_escape`/`protobuf`/`utf8` 逐层解码链）；
   - **本地只读 MCP Server**（`futileviewer-cli mcp`，stdio JSON-RPC 2.0，暴露 15 个只读取证工具）与**通用时间线视图**（JSON/JSONL 导入、按日柱状图、按来源安全回跳原表或 Hex）；
   - **轻量通用文本**（JSON 树、XML / 文本日志）及未知二进制流式 Hex 兜底。
 - **显示过滤器 DSL、多纪元时间戳与 CJK 字节搜索**：Wireshark 风格字段级过滤（59 用例零差异差分测试）；独立时间戳引擎支持 11 种数值纪元 + UUIDv1/v7，提供置信度排序与**手动下拉选择纪元**；字节搜索支持 UTF-8 / UTF-16LE / UTF-16BE / Latin-1 / **GB18030 / Big5 / Shift-JIS**、Hex 通配符与字节正则。
@@ -43,7 +43,7 @@
 - `core/crates/service/`、`core-app/`、`cli/`：统一服务编排与 `futileviewer-cli`
 - `core/crates/desktop-egui/`：纯 Rust `egui`/`eframe` 原生桌面端（二进制名 `futileviewer`）
 - `plugins/`：首批 6 个独立进程取证插件与开发模板（公共 SDK：`plugins/_sdk/futileviewer_host.py`）
-- `docs/`：[DSL 语法规范](docs/dsl-spec.md)
+- `docs/`：[DSL 语法规范](docs/dsl-spec.md)、[MCP Server 接入指南](docs/mcp-guide.md)、[插件安全与完整性校验规范](docs/plugin-security.md)
 
 ---
 
@@ -80,6 +80,7 @@ cargo build --release -p futileviewer-cli
 - **工作副本生命周期与多实例隔离**：每个工作副本目录在打开期间持续持有 OS 级独占锁（`.owner.lock`）并记录 `.owner.json` 租约；关闭数据源时先触发源级取消并等待在途查询/SQL 控制台/搜索释放句柄后再删除工作副本。
 - **删除恢复（`recover_deleted_report`）**：扫描主库 B-Tree 未分配间隙、freeblock、freelist trunk/leaf 以及通过 salt/checksum 与提交事务边界校验的**已提交且被后续已提交帧覆盖的历史 WAL 旧帧**。
 - **SQLCipher 平台说明**：Windows 本地源码编译启用 `sqlcipher` feature 需先安装 Perl 与 NASM（GitHub Actions Release 流水线已固定版本并执行验证）。
+- **Unix 文件路径编码限制（v0.4.0）**：`Service::open(path: &str)` 当前以 UTF-8 字符串接收路径，在 Unix 平台上暂不支持包含非 UTF-8 字节的文件名（Windows 不受影响）。
 - **文档仓库策略**：`.gitignore` 仅保留公开规范文档（`docs/dsl-spec.md`、`docs/mcp-guide.md`、`docs/plugin-security.md`），其余规划草稿为本地工作文档不随仓库发布。
 
 ---

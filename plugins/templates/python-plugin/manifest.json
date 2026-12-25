@@ -1,7 +1,7 @@
 {
   "id": "example-python-plugin",
   "name": "示例 Python 取证插件模板",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "kind": "format",
   "license": "MIT",
   "command": "python",

@@ -20,10 +20,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use ts_rs::TS;
 
 /// Manifest (`manifest.json`) describing an installed out-of-process plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
     pub id: String,
     pub name: String,
@@ -82,11 +81,24 @@ struct VerifiedSpawnTarget {
     args: Vec<String>,
 }
 
+/// Structured status for plugin runtime resolution (replaces string-prefix matching).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginRuntimeStatus {
+    Available,
+    SkippedIntegrityFailed,
+    #[default]
+    Unavailable,
+    PathInvalid,
+}
+
 /// Runtime binary availability and version probe result for a plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginRuntimeInfo {
     pub command: String,
     pub available: bool,
+    #[serde(default)]
+    pub status: PluginRuntimeStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,8 +306,45 @@ struct ResolvedCommand {
     inside_plugin_root: bool,
 }
 
+/// Detect Windows NTFS Alternate Data Stream (`:`) suffixes outside a valid
+/// leading drive-letter prefix (`C:\...` or `\\?\C:\...`).
+///
+/// Boundary note on Windows 8.3 short names: `resolve_command_path` calls
+/// `fs::canonicalize`, which resolves existing 8.3 aliases to their canonical
+/// long paths on NTFS volumes. Manifests should still always use canonical
+/// long relative paths in `command`, `entry`, and `files_sha256` because
+/// short-name generation varies per volume/OS configuration.
+fn has_ntfs_ads_syntax(raw: &str) -> bool {
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(raw);
+    let mut skipped_drive = false;
+    for seg in stripped.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if !skipped_drive
+            && seg.len() == 2
+            && seg.as_bytes()[0].is_ascii_alphabetic()
+            && seg.as_bytes()[1] == b':'
+        {
+            skipped_drive = true;
+            continue;
+        }
+        skipped_drive = true;
+        if seg.contains(':') {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_noncanonical_command_alias(raw: &str) -> bool {
     if raw != raw.trim() {
+        return true;
+    }
+    if cfg!(windows) && has_ntfs_ads_syntax(raw) {
         return true;
     }
     raw.split(['/', '\\']).any(|seg| {
@@ -304,10 +353,12 @@ fn has_noncanonical_command_alias(raw: &str) -> bool {
 }
 
 /// Resolve `manifest.command` consistently for integrity checks, runtime probing, and spawning:
-/// - Rejects non-canonical leading/trailing whitespace or trailing-dot path aliases (N-63).
+/// - Rejects non-canonical leading/trailing whitespace, trailing-dot path aliases (N-63),
+///   and on Windows NTFS Alternate Data Stream (`:`) syntax.
 /// - Bare interpreter names resolve strictly from system PATH and reject shadows in `root_dir` (N-54).
 /// - Relative paths containing separators resolve against `manifest.root_dir`, never host CWD (N-55).
-/// - Absolute paths are canonicalized directly.
+/// - Absolute paths are canonicalized directly (note: on NTFS, `canonicalize` resolves existing
+///   8.3 short names, so manifests must still pin canonical long paths).
 fn resolve_command_path(
     manifest: &PluginManifest,
     root_canon: Option<&Path>,
@@ -764,6 +815,7 @@ fn probe_plugin_runtime_with_integrity(
         return PluginRuntimeInfo {
             command: String::new(),
             available: false,
+            status: PluginRuntimeStatus::PathInvalid,
             resolved_path: None,
             version: None,
             error: Some("manifest command is empty".to_string()),
@@ -777,6 +829,7 @@ fn probe_plugin_runtime_with_integrity(
         return PluginRuntimeInfo {
             command: cmd_name.to_string(),
             available: false,
+            status: PluginRuntimeStatus::SkippedIntegrityFailed,
             resolved_path: None,
             version: None,
             error: Some("skipped runtime probe: plugin integrity check failed".to_string()),
@@ -785,10 +838,15 @@ fn probe_plugin_runtime_with_integrity(
     let root_canon = fs::canonicalize(&manifest.root_dir).ok();
     let resolved_cmd = match resolve_command_path(manifest, root_canon.as_deref()) {
         Ok(rc) => rc,
-        Err((err, _)) => {
+        Err((err, is_security_err)) => {
             return PluginRuntimeInfo {
                 command: cmd_name.to_string(),
                 available: false,
+                status: if is_security_err {
+                    PluginRuntimeStatus::PathInvalid
+                } else {
+                    PluginRuntimeStatus::Unavailable
+                },
                 resolved_path: None,
                 version: None,
                 error: Some(err),
@@ -803,6 +861,7 @@ fn probe_plugin_runtime_with_integrity(
     PluginRuntimeInfo {
         command: cmd_name.to_string(),
         available: true,
+        status: PluginRuntimeStatus::Available,
         resolved_path: Some(resolved_cmd.canon.to_string_lossy().into_owned()),
         version: None,
         error: None,
@@ -860,7 +919,7 @@ pub fn discover_plugins(plugins_dir: &Path) -> Vec<PluginManifest> {
             continue;
         }
         let manifest_path = dir.join("manifest.json");
-        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+        if let Ok(raw) = read_manifest_bounded(&manifest_path) {
             if let Ok(mut manifest) = serde_json::from_str::<PluginManifest>(&raw) {
                 if manifest.validate().is_ok() {
                     manifest.root_dir = dir;
@@ -882,10 +941,77 @@ pub const HOST_CAPABILITIES: [&str; 3] = [
 const MAX_HOST_CALLBACKS: usize = 4096;
 /// Hard cap on a single JSON-RPC frame body from a plugin (32 MiB).
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Hard cap on a plugin `manifest.json` read during discovery (1 MiB).
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+/// Bound on queued stdout frames between the reader thread and caller.
+pub const MAX_QUEUED_RESPONSE_FRAMES: usize = 4;
+/// Hard byte budget implied by the bounded reader queue (4 × 32 MiB = 128 MiB).
+pub const MAX_QUEUED_RESPONSE_BYTES: usize = MAX_QUEUED_RESPONSE_FRAMES * MAX_FRAME_BYTES;
 const MAX_HEADER_LINES: usize = 32;
 const MAX_HEADER_LINE_BYTES: usize = 4096;
 /// Default wall-clock timeout for a single plugin RPC invocation.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+const THREAD_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn validate_outbound_frame_len(body_len: usize) -> Result<(), String> {
+    if body_len > MAX_FRAME_BYTES {
+        Err(format!(
+            "outbound RPC frame ({body_len} B) exceeds maximum allowed ({MAX_FRAME_BYTES} B)"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn read_manifest_bounded(manifest_path: &Path) -> Result<String, String> {
+    let file = fs::File::open(manifest_path)
+        .map_err(|e| format!("open manifest '{}': {e}", manifest_path.display()))?;
+    let mut limited = file.take((MAX_MANIFEST_BYTES + 1) as u64);
+    let mut buf = Vec::new();
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read manifest '{}': {e}", manifest_path.display()))?;
+    if buf.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest '{}' exceeds maximum allowed size ({MAX_MANIFEST_BYTES} B)",
+            manifest_path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        format!(
+            "manifest '{}' is not valid UTF-8: {e}",
+            manifest_path.display()
+        )
+    })
+}
+
+fn is_sensitive_env_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let upper = name.to_ascii_uppercase();
+    ["KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL"]
+        .iter()
+        .any(|marker| upper.contains(marker))
+}
+
+fn remove_sensitive_env(cmd: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if is_sensitive_env_name(&name) {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+fn join_thread_bounded(handle: thread::JoinHandle<()>, deadline: Instant) {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
 
 fn read_frame_bounded<R: BufRead>(reader: &mut R) -> Result<Value, String> {
     let mut content_length: Option<usize> = None;
@@ -915,20 +1041,19 @@ fn read_frame_bounded<R: BufRead>(reader: &mut R) -> Result<Value, String> {
         if trimmed.is_empty() {
             break;
         }
-        if let Some(rest) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
-            let parsed = rest
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| "invalid Content-Length header in plugin message".to_string())?;
-            if parsed > MAX_FRAME_BYTES {
-                return Err(format!(
-                    "plugin frame Content-Length ({parsed} B) exceeds maximum allowed ({MAX_FRAME_BYTES} B)"
-                ));
+        if let Some((name, rest)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                let parsed = rest
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "invalid Content-Length header in plugin message".to_string())?;
+                if parsed > MAX_FRAME_BYTES {
+                    return Err(format!(
+                        "plugin frame Content-Length ({parsed} B) exceeds maximum allowed ({MAX_FRAME_BYTES} B)"
+                    ));
+                }
+                content_length = Some(parsed);
             }
-            content_length = Some(parsed);
         }
     }
 
@@ -941,12 +1066,19 @@ fn read_frame_bounded<R: BufRead>(reader: &mut R) -> Result<Value, String> {
     serde_json::from_slice(&resp_buf).map_err(|e| format!("decode rpc message: {e}"))
 }
 
+struct WriteJob {
+    frame: Vec<u8>,
+    done: mpsc::Sender<Result<(), String>>,
+}
+
 /// Active stdio JSON-RPC 2.0 client connected to a single plugin process.
 pub struct JsonRpcPluginClient {
     child: Child,
-    stdin: ChildStdin,
+    write_tx: Option<mpsc::SyncSender<WriteJob>>,
     rx: Receiver<Result<Value, String>>,
     next_id: AtomicU64,
+    reader_thread: Option<thread::JoinHandle<()>>,
+    writer_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl JsonRpcPluginClient {
@@ -992,6 +1124,7 @@ impl JsonRpcPluginClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        remove_sensitive_env(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn plugin '{}': {e}", manifest.id))?;
@@ -1004,8 +1137,24 @@ impl JsonRpcPluginClient {
             .take()
             .ok_or_else(|| "plugin stdout unavailable".to_string())?;
 
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
+        let (write_tx, write_rx) = mpsc::sync_channel::<WriteJob>(1);
+        let writer_thread = thread::spawn(move || {
+            let mut stdin: ChildStdin = stdin;
+            while let Ok(job) = write_rx.recv() {
+                let result = stdin
+                    .write_all(&job.frame)
+                    .and_then(|_| stdin.flush())
+                    .map_err(|e| format!("write rpc message: {e}"));
+                let failed = result.is_err();
+                let _ = job.done.send(result);
+                if failed {
+                    break;
+                }
+            }
+        });
+
+        let (tx, rx) = mpsc::sync_channel::<Result<Value, String>>(MAX_QUEUED_RESPONSE_FRAMES);
+        let reader_thread = thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let frame = read_frame_bounded(&mut reader);
@@ -1018,20 +1167,52 @@ impl JsonRpcPluginClient {
 
         Ok(Self {
             child,
-            stdin,
+            write_tx: Some(write_tx),
             rx,
             next_id: AtomicU64::new(1),
+            reader_thread: Some(reader_thread),
+            writer_thread: Some(writer_thread),
         })
     }
 
-    fn write_frame(&mut self, msg: &Value) -> Result<(), String> {
+    fn write_frame(&mut self, msg: &Value, deadline: Instant) -> Result<(), String> {
         let body = serde_json::to_vec(msg).map_err(|e| format!("encode rpc message: {e}"))?;
+        validate_outbound_frame_len(body.len())?;
         let header = format!("Content-Length: {}\r\n\r\n", body.len());
-        self.stdin
-            .write_all(header.as_bytes())
-            .and_then(|_| self.stdin.write_all(&body))
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("write rpc message: {e}"))
+        let mut frame = Vec::with_capacity(header.len() + body.len());
+        frame.extend_from_slice(header.as_bytes());
+        frame.extend_from_slice(&body);
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("write rpc message timed out before plugin accepted input".to_string());
+        }
+        let Some(write_tx) = self.write_tx.as_ref() else {
+            return Err("plugin stdin writer is unavailable".to_string());
+        };
+        let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
+        write_tx
+            .try_send(WriteJob {
+                frame,
+                done: done_tx,
+            })
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => {
+                    "plugin stdin writer is busy (write queue full)".to_string()
+                }
+                mpsc::TrySendError::Disconnected(_) => "plugin stdin writer closed".to_string(),
+            })?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match done_rx.recv_timeout(remaining) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(format!(
+                "write rpc message timed out after {} ms",
+                deadline.saturating_duration_since(now).as_millis()
+            )),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("plugin stdin writer stopped unexpectedly".to_string())
+            }
+        }
     }
 
     fn kill_child(&mut self) {
@@ -1092,18 +1273,19 @@ impl JsonRpcPluginClient {
         F: FnMut(&str, Value, Instant) -> Result<Value, String>,
     {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let expected_id = Value::from(id);
         let req = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
-        if let Err(err) = self.write_frame(&req) {
+        let deadline = Instant::now() + timeout;
+        if let Err(err) = self.write_frame(&req, deadline) {
             self.kill_child();
             return Err(err);
         }
 
-        let deadline = Instant::now() + timeout;
         let mut callbacks = 0usize;
         loop {
             let now = Instant::now();
@@ -1169,7 +1351,7 @@ impl JsonRpcPluginClient {
                             },
                         }),
                     };
-                    if let Err(err) = self.write_frame(&reply) {
+                    if let Err(err) = self.write_frame(&reply, deadline) {
                         self.kill_child();
                         return Err(err);
                     }
@@ -1177,7 +1359,16 @@ impl JsonRpcPluginClient {
                 continue;
             }
 
-            // Response to our original request.
+            // Response to our original request: require the matching request id.
+            if msg.get("id") != Some(&expected_id) {
+                self.kill_child();
+                return Err(format!(
+                    "plugin rpc response id mismatch for '{method}': expected {id}, got {}",
+                    msg.get("id")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "<missing>".to_string())
+                ));
+            }
             if let Some(err) = msg.get("error") {
                 return Err(format!("plugin rpc error: {err}"));
             }
@@ -1189,6 +1380,19 @@ impl JsonRpcPluginClient {
 impl Drop for JsonRpcPluginClient {
     fn drop(&mut self) {
         self.kill_child();
+        // Disconnect both channels before bounded joins so helper threads unblock promptly.
+        drop(self.write_tx.take());
+        drop(std::mem::replace(
+            &mut self.rx,
+            mpsc::channel::<Result<Value, String>>().1,
+        ));
+        let deadline = Instant::now() + THREAD_JOIN_TIMEOUT;
+        if let Some(handle) = self.writer_thread.take() {
+            join_thread_bounded(handle, deadline);
+        }
+        if let Some(handle) = self.reader_thread.take() {
+            join_thread_bounded(handle, deadline);
+        }
     }
 }
 
@@ -1231,8 +1435,13 @@ mod tests {
             files_sha256: BTreeMap::new(),
             root_dir: dir,
         };
-        let Ok(mut client) = JsonRpcPluginClient::spawn(&manifest) else {
-            return;
+        let mut client = match JsonRpcPluginClient::spawn(&manifest) {
+            Ok(client) => client,
+            Err(err) if err.contains("unavailable") || err.contains("not found") => {
+                eprintln!("skipping plugin runtime test (runtime unavailable): {err}");
+                return;
+            }
+            Err(err) => panic!("unexpected spawn failure: {err}"),
         };
         let err = client
             .call_with_host_timeout(
@@ -1282,8 +1491,13 @@ import time; time.sleep(30)
             files_sha256: BTreeMap::new(),
             root_dir: dir,
         };
-        let Ok(mut client) = JsonRpcPluginClient::spawn(&manifest) else {
-            return;
+        let mut client = match JsonRpcPluginClient::spawn(&manifest) {
+            Ok(client) => client,
+            Err(err) if err.contains("unavailable") || err.contains("not found") => {
+                eprintln!("skipping plugin runtime test (runtime unavailable): {err}");
+                return;
+            }
+            Err(err) => panic!("unexpected spawn failure: {err}"),
         };
         let err = client
             .call_with_host_deadline(
@@ -1616,5 +1830,238 @@ import time; time.sleep(30)
         let _ = fs::remove_dir_all(&outside_dir);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v04_ntfs_ads_detection_and_structured_runtime_status() {
+        assert!(!has_ntfs_ads_syntax(r"C:\Python312\python.exe"));
+        assert!(!has_ntfs_ads_syntax(r"\\?\C:\Tools\python.exe"));
+        assert!(!has_ntfs_ads_syntax("bin/python.exe"));
+        assert!(!has_ntfs_ads_syntax("python"));
+
+        assert!(has_ntfs_ads_syntax(r"C:\Tools\python.exe:stream"));
+        assert!(has_ntfs_ads_syntax(r"\\?\C:\Tools\python.exe:$DATA"));
+        assert!(has_ntfs_ads_syntax("bin/python.exe:ads"));
+        assert!(has_ntfs_ads_syntax("tool.exe:$DATA"));
+        assert!(has_ntfs_ads_syntax("foo:bar"));
+
+        let empty_cmd = PluginManifest {
+            id: "empty-cmd".to_string(),
+            name: "Empty".to_string(),
+            version: "0.4.0".to_string(),
+            kind: "format".to_string(),
+            license: "MIT".to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            formats: Vec::new(),
+            description_zh: String::new(),
+            sha256: None,
+            entry: None,
+            files_sha256: BTreeMap::new(),
+            root_dir: std::env::temp_dir(),
+        };
+        assert_eq!(
+            probe_plugin_runtime(&empty_cmd).status,
+            PluginRuntimeStatus::PathInvalid
+        );
+
+        let missing = PluginManifest {
+            command: "definitely-missing-futileviewer-runtime-v04".to_string(),
+            ..empty_cmd.clone()
+        };
+        assert_eq!(
+            probe_plugin_runtime(&missing).status,
+            PluginRuntimeStatus::Unavailable
+        );
+
+        let integrity_failed = PluginIntegrityStatus::Mismatch {
+            file: "plugin.py".to_string(),
+            expected: "aa".to_string(),
+            actual: "bb".to_string(),
+        };
+        let skipped = probe_plugin_runtime_with_integrity(&missing, &integrity_failed);
+        assert!(!skipped.available);
+        assert_eq!(skipped.status, PluginRuntimeStatus::SkippedIntegrityFailed);
+
+        if cfg!(windows) {
+            let ads = PluginManifest {
+                command: "bin/python.exe:stream".to_string(),
+                ..empty_cmd
+            };
+            let rt = probe_plugin_runtime(&ads);
+            assert!(!rt.available);
+            assert_eq!(rt.status, PluginRuntimeStatus::PathInvalid);
+        }
+    }
+
+    #[test]
+    fn content_length_header_is_case_insensitive() {
+        for header in [
+            "Content-Length: 2\r\n\r\n{}",
+            "content-length: 2\r\n\r\n{}",
+            "CONTENT-LENGTH: 2\r\n\r\n{}",
+            "CoNtEnT-lEnGtH: 2\r\n\r\n{}",
+        ] {
+            let mut cursor = Cursor::new(header.as_bytes().to_vec());
+            let value = read_frame_bounded(&mut cursor)
+                .unwrap_or_else(|e| panic!("header '{header:?}' should parse: {e}"));
+            assert_eq!(value, serde_json::json!({}));
+        }
+    }
+
+    #[test]
+    fn outbound_frame_size_limit_is_enforced() {
+        assert!(validate_outbound_frame_len(0).is_ok());
+        assert!(validate_outbound_frame_len(MAX_FRAME_BYTES).is_ok());
+        let err = validate_outbound_frame_len(MAX_FRAME_BYTES + 1).unwrap_err();
+        assert!(err.contains("exceeds maximum allowed"), "got: {err}");
+        assert_eq!(
+            MAX_QUEUED_RESPONSE_BYTES,
+            MAX_QUEUED_RESPONSE_FRAMES * MAX_FRAME_BYTES
+        );
+    }
+
+    #[test]
+    fn non_reading_plugin_write_times_out_without_hanging() {
+        let manifest = PluginManifest {
+            id: "write-hang-test".to_string(),
+            name: "Write Hang Test".to_string(),
+            version: "0.1.0".to_string(),
+            kind: "format".to_string(),
+            license: "MIT".to_string(),
+            command: "python".to_string(),
+            args: vec!["-c".to_string(), "import time; time.sleep(30)".to_string()],
+            formats: vec![],
+            description_zh: String::new(),
+            sha256: None,
+            entry: None,
+            files_sha256: BTreeMap::new(),
+            root_dir: std::env::temp_dir(),
+        };
+        let mut client = match JsonRpcPluginClient::spawn(&manifest) {
+            Ok(client) => client,
+            Err(err) if err.contains("unavailable") || err.contains("not found") => {
+                eprintln!("skipping plugin runtime test (runtime unavailable): {err}");
+                return;
+            }
+            Err(err) => panic!("unexpected spawn failure: {err}"),
+        };
+        // Large enough to fill the OS stdin pipe while the plugin never reads it.
+        let large_params = Value::String("x".repeat(2 * 1024 * 1024));
+        let err = client
+            .call_with_host_timeout(
+                "plugin.info",
+                large_params,
+                Duration::from_millis(400),
+                |_, _| Ok(Value::Null),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("timed out"),
+            "expected write timeout, got: {err}"
+        );
+    }
+
+    #[test]
+    fn mismatched_response_id_is_rejected() {
+        let py = r#"
+import json, sys
+hdr = b""
+while not hdr.endswith(b"\r\n\r\n"):
+    ch = sys.stdin.buffer.read(1)
+    if not ch: sys.exit(0)
+    hdr += ch
+n = int([l for l in hdr.decode().split("\r\n") if l.lower().startswith("content-length:")][0].split(":")[1].strip())
+sys.stdin.buffer.read(n)
+msg = json.dumps({"jsonrpc": "2.0", "id": 999, "result": {"ok": True}}).encode()
+sys.stdout.buffer.write(f"Content-Length: {len(msg)}\r\n\r\n".encode() + msg)
+sys.stdout.buffer.flush()
+"#;
+        let manifest = PluginManifest {
+            id: "wrong-id-test".to_string(),
+            name: "Wrong Id Test".to_string(),
+            version: "0.1.0".to_string(),
+            kind: "format".to_string(),
+            license: "MIT".to_string(),
+            command: "python".to_string(),
+            args: vec!["-c".to_string(), py.to_string()],
+            formats: vec![],
+            description_zh: String::new(),
+            sha256: None,
+            entry: None,
+            files_sha256: BTreeMap::new(),
+            root_dir: std::env::temp_dir(),
+        };
+        let mut client = match JsonRpcPluginClient::spawn(&manifest) {
+            Ok(client) => client,
+            Err(err) if err.contains("unavailable") || err.contains("not found") => {
+                eprintln!("skipping plugin runtime test (runtime unavailable): {err}");
+                return;
+            }
+            Err(err) => panic!("unexpected spawn failure: {err}"),
+        };
+        let err = client
+            .call_with_host_timeout(
+                "plugin.info",
+                Value::Null,
+                Duration::from_secs(3),
+                |_, _| Ok(Value::Null),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("response id mismatch"),
+            "expected id mismatch error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn oversized_manifest_is_ignored_during_discovery() {
+        let root = std::env::temp_dir().join(format!(
+            "futileviewer_manifest_limit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let small_dir = root.join("small");
+        let big_dir = root.join("big");
+        fs::create_dir_all(&small_dir).unwrap();
+        fs::create_dir_all(&big_dir).unwrap();
+        let valid = r#"{"id":"small","name":"Small","version":"0.1.0","kind":"format","license":"MIT","command":"python"}"#;
+        fs::write(small_dir.join("manifest.json"), valid).unwrap();
+        let big = format!(
+            "{}{}",
+            valid.replace("\"small\"", "\"big\""),
+            " ".repeat(MAX_MANIFEST_BYTES + 1)
+        );
+        fs::write(big_dir.join("manifest.json"), big).unwrap();
+        let found = discover_plugins(&root);
+        assert_eq!(found.len(), 1, "oversized manifest must be skipped");
+        assert_eq!(found[0].id, "small");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sensitive_env_names_are_detected() {
+        for name in [
+            "FUTILEVIEWER_SQLCIPHER_KEY",
+            "API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "DB_PASSWORD",
+            "SERVICE_CREDENTIALS",
+        ] {
+            assert!(
+                is_sensitive_env_name(std::ffi::OsStr::new(name)),
+                "{name} should be treated as sensitive"
+            );
+        }
+        for name in ["PATH", "PATHEXT", "TEMP", "HOME", "USERPROFILE"] {
+            assert!(
+                !is_sensitive_env_name(std::ffi::OsStr::new(name)),
+                "{name} should stay available to plugins"
+            );
+        }
     }
 }

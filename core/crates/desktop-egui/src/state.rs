@@ -44,6 +44,64 @@ pub enum CenterTab {
     Log,
 }
 
+pub const HISTORY_STORAGE_KEY: &str = "futileviewer.egui.history.v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginRunRecord {
+    pub plugin_id: String,
+    pub method: String,
+    /// K-10: Never persist raw plugin parameters (may contain paths, IDs, or secrets).
+    #[serde(skip)]
+    pub params_json: String,
+    pub ok: bool,
+    pub timestamp_label: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct LocalHistory {
+    #[serde(default)]
+    pub recent_files: Vec<String>,
+    #[serde(default)]
+    pub plugin_history: Vec<PluginRunRecord>,
+}
+
+impl LocalHistory {
+    pub fn push_recent_file(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_files.retain(|p| p != trimmed);
+        self.recent_files.insert(0, trimmed.to_string());
+        self.recent_files.truncate(15);
+    }
+
+    pub fn push_plugin_run(
+        &mut self,
+        plugin_id: String,
+        method: String,
+        params_json: String,
+        ok: bool,
+    ) {
+        let ts_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let timestamp_label = format!("unix:{ts_secs}");
+        self.plugin_history.insert(
+            0,
+            PluginRunRecord {
+                plugin_id,
+                method,
+                params_json,
+                ok,
+                timestamp_label,
+            },
+        );
+        self.plugin_history.truncate(20);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModalKind {
     PageExplorer,
@@ -53,6 +111,8 @@ pub enum ModalKind {
     Export,
     Plugin,
     Timeline,
+    Diff,
+    CommandPalette,
     Alias,
     SessionLog,
     Appearance,
@@ -68,6 +128,8 @@ impl ModalKind {
             Self::Export => "export",
             Self::Plugin => "plugin",
             Self::Timeline => "timeline",
+            Self::Diff => "diff",
+            Self::CommandPalette => "command_palette",
             Self::Alias => "alias",
             Self::SessionLog => "session_log",
             Self::Appearance => "appearance",
@@ -203,6 +265,21 @@ pub fn timezone_label(offset_secs: i32) -> String {
     }
 }
 
+/// Run a background computation with panic isolation; panics become a normal
+/// `Err(String)` so loading flags are reset and a toast is shown by the handler.
+fn run_guarded_bg<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(_) => Err("后台任务异常终止（panic）".to_string()),
+    }
+}
+
+/// Panic-isolated wrapper for background tasks returning composite values.
+fn catch_bg<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|_| "后台任务异常终止（panic）".to_string())
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum BgResult {
     WallpaperLoaded {
@@ -244,6 +321,7 @@ pub enum BgResult {
     LoadedTree {
         req_id: u64,
         source_id: SourceId,
+        dataset_id: DatasetId,
         tree: Result<TreeNode, String>,
     },
     LoadedHex {
@@ -270,12 +348,29 @@ pub enum BgResult {
     },
     BlobDecoded {
         req_id: u64,
+        descriptor_gen: Option<u64>,
+        msg_name: Option<String>,
         target: RawTarget,
         result: Result<Vec<DecodeNode>, String>,
+    },
+    PbDescriptorLoaded {
+        gen: u64,
+        path: String,
+        result: Result<Vec<String>, String>,
+    },
+    TimelineFileLoaded {
+        req_id: u64,
+        result: Result<crate::timeline::TimelineParseResult, String>,
+    },
+    TimelineExported {
+        count: usize,
+        path: String,
+        result: Result<String, String>,
     },
     RowLocated {
         req_id: u64,
         source_id: SourceId,
+        dataset_id: DatasetId,
         result: Result<LocateResult, String>,
     },
     PagesLoaded {
@@ -339,7 +434,24 @@ pub enum BgResult {
         reports: Vec<PluginInspectReport>,
     },
     PluginCalled {
+        plugin_id: String,
+        method: String,
+        params_json: String,
         result: Result<serde_json::Value, String>,
+    },
+    TableDiffLoaded {
+        req_id: u64,
+        source_id: SourceId,
+        params: crate::diff_view::DiffTableParams,
+        left_has_more: bool,
+        right_has_more: bool,
+        result: Result<crate::diff_view::TableDiffReport, String>,
+    },
+    RecordDiffLiveLoaded {
+        req_id: u64,
+        source_id: SourceId,
+        identity: crate::diff_view::RecoveryRecordIdentity,
+        result: Result<Vec<(String, crate::diff_view::DiffValue)>, String>,
     },
 }
 
@@ -440,6 +552,8 @@ pub struct FutileViewerApp {
     pub strings_min_len: usize,
     pub strings_filter: String,
     pub extracted_strings: Vec<ExtractedString>,
+    /// GLM-35: Precomputed lowercase text parallel to `extracted_strings`.
+    pub extracted_strings_lower: Vec<String>,
     pub strings_scan_offset: Option<u64>,
 
     // Log search state (A-03 / E-08 real cancel + before/after context)
@@ -548,10 +662,46 @@ pub struct FutileViewerApp {
 
     // Timeline modal (v0.4.0)
     pub timeline_events: Vec<crate::timeline::TimelineEvent>,
+    pub timeline_load_req_id: u64,
+    pub timeline_loading: bool,
+    pub timeline_truncated: bool,
+    pub timeline_events_version: u64,
+    pub timeline_derived_cache: crate::timeline::TimelineDerivedCache,
+    pub timeline_export_shared: Option<Arc<Vec<crate::timeline::TimelineEvent>>>,
     pub timeline_day_filter: Option<String>,
     pub timeline_source_filter: String,
     pub timeline_category_filter: String,
     pub timeline_query: String,
+    pub timeline_range_start: usize,
+    pub timeline_range_end: usize,
+
+    // Protobuf FileDescriptorSet (.binpb) GUI import (v0.4.0 / K-05 / K-06)
+    pub pb_descriptor_gen: u64,
+    pub pb_descriptor_loading: bool,
+    pub pb_descriptor_path: String,
+    pub pb_descriptor_messages: Vec<String>,
+    pub pb_descriptor_selected_msg: String,
+
+    // Diff view modal (v0.4.0 / K-04)
+    pub diff_req_id: u64,
+    pub diff_mode: usize,
+    pub diff_left_dataset: String,
+    pub diff_right_dataset: String,
+    pub diff_key_col: String,
+    pub diff_only_changes: bool,
+    pub diff_loading: bool,
+    pub diff_table_entries: Vec<crate::diff_view::DiffRowEntry>,
+    pub diff_table_warnings: (usize, usize, usize),
+    pub diff_table_params: Option<crate::diff_view::DiffTableParams>,
+    pub diff_table_has_more: (bool, bool),
+    pub diff_selected_rec_idx: Option<usize>,
+    pub diff_selected_rec_identity: Option<crate::diff_view::RecoveryRecordIdentity>,
+    pub diff_record_live: Vec<(String, crate::diff_view::DiffValue)>,
+    pub diff_record_error: Option<String>,
+
+    // Local-only recent files & plugin run history + Command palette (v0.4.0)
+    pub local_history: LocalHistory,
+    pub palette_query: String,
 
     // SessionLog modal
     pub session_events: Vec<SessionEvent>,
@@ -566,6 +716,11 @@ impl FutileViewerApp {
         let theme: ThemeConfig = cc
             .storage
             .and_then(|s| s.get_string(THEME_STORAGE_KEY))
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let local_history: LocalHistory = cc
+            .storage
+            .and_then(|s| s.get_string(HISTORY_STORAGE_KEY))
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         crate::theme::apply_visuals(&cc.egui_ctx, &theme);
@@ -662,6 +817,7 @@ impl FutileViewerApp {
             strings_min_len: 4,
             strings_filter: String::new(),
             extracted_strings: Vec::new(),
+            extracted_strings_lower: Vec::new(),
             strings_scan_offset: None,
             log_req_id: 0,
             log_loading: false,
@@ -751,15 +907,248 @@ impl FutileViewerApp {
             plugin_output: String::new(),
             plugin_running: false,
             timeline_events: Vec::new(),
+            timeline_load_req_id: 0,
+            timeline_loading: false,
+            timeline_truncated: false,
+            timeline_events_version: 0,
+            timeline_derived_cache: crate::timeline::TimelineDerivedCache::default(),
+            timeline_export_shared: None,
             timeline_day_filter: None,
             timeline_source_filter: String::new(),
             timeline_category_filter: String::new(),
             timeline_query: String::new(),
+            timeline_range_start: 0,
+            timeline_range_end: usize::MAX,
+            pb_descriptor_gen: 0,
+            pb_descriptor_loading: false,
+            pb_descriptor_path: String::new(),
+            pb_descriptor_messages: Vec::new(),
+            pb_descriptor_selected_msg: String::new(),
+            diff_req_id: 0,
+            diff_mode: 0,
+            diff_left_dataset: String::new(),
+            diff_right_dataset: String::new(),
+            diff_key_col: "rowid".to_string(),
+            diff_only_changes: true,
+            diff_loading: false,
+            diff_table_entries: Vec::new(),
+            diff_table_warnings: (0, 0, 0),
+            diff_table_params: None,
+            diff_table_has_more: (false, false),
+            diff_selected_rec_idx: None,
+            diff_selected_rec_identity: None,
+            diff_record_live: Vec::new(),
+            diff_record_error: None,
+            local_history,
+            palette_query: String::new(),
             session_events: Vec::new(),
             audit_chain: None,
         };
         app.sync_wallpaper_async(&cc.egui_ctx);
         app
+    }
+
+    #[cfg(test)]
+    pub fn new_headless_for_test() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            service: None,
+            init_error: None,
+            tx,
+            rx,
+            sources_closed_on_exit: true,
+            theme: ThemeConfig::default(),
+            wallpaper_tex: None,
+            wallpaper_loaded_key: String::new(),
+            wallpaper_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            timestamp_epochs: Vec::new(),
+            startup_size_checked: true,
+            titlebar_height: 44.0,
+            sidebar_peek_open: false,
+            inspector_peek_open: false,
+            sidebar_enter_at: None,
+            inspector_enter_at: None,
+            sidebar_leave_at: None,
+            inspector_leave_at: None,
+            sidebar_hover_rect: None,
+            inspector_hover_rect: None,
+            modal_rects: HashMap::new(),
+            modal_resize_drag: None,
+            zero_copy_mode: false,
+            auto_link_companions: true,
+            opening_source: false,
+            closing_source: false,
+            switching_view_mode: false,
+            sources: Vec::new(),
+            active_source_id: None,
+            source_meta_req_id: 0,
+            datasets: Vec::new(),
+            dataset_filter: String::new(),
+            active_dataset_id: None,
+            hash_states: HashMap::new(),
+            coredata_entities: HashMap::new(),
+            center_tab: CenterTab::Table,
+            active_modal: None,
+            toast: None,
+            table_req_id: 0,
+            table_loading: false,
+            bound_query: None,
+            active_schema: None,
+            rows_page: None,
+            cursor_stack: Vec::new(),
+            current_cursor: None,
+            page_limit: 100,
+            filter_input: String::new(),
+            applied_filter: String::new(),
+            filter_validate_req_id: 0,
+            filter_dirty_since: None,
+            filter_validation: None,
+            sort_specs: Vec::new(),
+            selected_row_idx: None,
+            selected_cell: None,
+            tree_req_id: 0,
+            tree_loading: false,
+            tree_root: None,
+            hex_req_id: 0,
+            hex_loading: false,
+            hex_target: None,
+            hex_offset: 0,
+            hex_offset_input: "0".to_string(),
+            hex_page_size: 4096,
+            hex_total_size: 0,
+            hex_bytes: Vec::new(),
+            hex_highlights: None,
+            strings_req_id: 0,
+            strings_loading: false,
+            strings_encoding: "utf-8".to_string(),
+            strings_min_len: 4,
+            strings_filter: String::new(),
+            extracted_strings: Vec::new(),
+            extracted_strings_lower: Vec::new(),
+            strings_scan_offset: None,
+            log_req_id: 0,
+            log_loading: false,
+            log_cancel: Arc::new(AtomicBool::new(false)),
+            log_query: String::new(),
+            log_regex: false,
+            log_ignore_case: true,
+            log_strip_ansi: true,
+            log_result: None,
+            log_window_req_id: 0,
+            log_window: Vec::new(),
+            manual_epoch: "auto".to_string(),
+            tz_offset_secs: 28_800,
+            cached_ts_row_key: None,
+            cached_row_timestamps: Vec::new(),
+            expanded_text_fields: HashSet::new(),
+            cached_inspector_text: HashMap::new(),
+            blob_decode_req_id: 0,
+            blob_decode_loading: false,
+            blob_decode_target: None,
+            blob_decode_nodes: Vec::new(),
+            tombstone_req_id: 0,
+            tombstone_loading: false,
+            tombstone_view: None,
+            row_locate_req_id: 0,
+            aliases: HashMap::new(),
+            alias_new_key: String::new(),
+            alias_new_val: String::new(),
+            pages_req_id: 0,
+            pages_loading: false,
+            pages_start: 1,
+            pages_list: Vec::new(),
+            selected_page_no: None,
+            page_detail_req_id: 0,
+            page_detail_loading: false,
+            page_detail: None,
+            recovery_req_id: 0,
+            recovering: false,
+            recovery_query: String::new(),
+            recovery_applied_query: String::new(),
+            recovery_max_pages: 4096,
+            recovery_max_results: 500,
+            recovery_tab: 0,
+            recovery_report: None,
+            search_req_id: 0,
+            search_target_kind: 0,
+            search_mode_kind: 0,
+            search_query: String::new(),
+            search_ignore_case: true,
+            active_search_id: None,
+            active_search_target: None,
+            search_status: None,
+            search_hits: Vec::new(),
+            search_loaded_pages: HashSet::new(),
+            search_page: 0,
+            search_has_more: false,
+            search_poll_inflight: false,
+            search_next_poll_at: None,
+            sql_req_id: 0,
+            sql_loading: false,
+            sql_cancel: Arc::new(AtomicBool::new(false)),
+            sql_input: String::new(),
+            sql_limit: 500,
+            sql_result: None,
+            sqlcipher_presets: Vec::new(),
+            sqlcipher_selected_preset: 0,
+            sqlcipher_path: String::new(),
+            sqlcipher_key: String::new(),
+            sqlcipher_raw_hex: false,
+            sqlcipher_kdf_iter: String::new(),
+            sqlcipher_page_size: String::new(),
+            sqlcipher_hmac_algo: String::new(),
+            sqlcipher_kdf_algo: String::new(),
+            export_format: ExportFormat::Csv,
+            export_blob_mode: BlobExportMode::Hex,
+            export_out_path: String::new(),
+            exporting: false,
+            last_export: None,
+            plugins_dir: String::new(),
+            plugins: Vec::new(),
+            plugin_reports: Vec::new(),
+            selected_plugin_idx: None,
+            plugin_method: "plugin.info".to_string(),
+            plugin_params_json: "{}".to_string(),
+            plugin_output: String::new(),
+            plugin_running: false,
+            timeline_events: Vec::new(),
+            timeline_load_req_id: 0,
+            timeline_loading: false,
+            timeline_truncated: false,
+            timeline_events_version: 0,
+            timeline_derived_cache: crate::timeline::TimelineDerivedCache::default(),
+            timeline_export_shared: None,
+            timeline_day_filter: None,
+            timeline_source_filter: String::new(),
+            timeline_category_filter: String::new(),
+            timeline_query: String::new(),
+            timeline_range_start: 0,
+            timeline_range_end: usize::MAX,
+            pb_descriptor_gen: 0,
+            pb_descriptor_loading: false,
+            pb_descriptor_path: String::new(),
+            pb_descriptor_messages: Vec::new(),
+            pb_descriptor_selected_msg: String::new(),
+            diff_req_id: 0,
+            diff_mode: 0,
+            diff_left_dataset: String::new(),
+            diff_right_dataset: String::new(),
+            diff_key_col: "rowid".to_string(),
+            diff_only_changes: true,
+            diff_loading: false,
+            diff_table_entries: Vec::new(),
+            diff_table_warnings: (0, 0, 0),
+            diff_table_params: None,
+            diff_table_has_more: (false, false),
+            diff_selected_rec_idx: None,
+            diff_selected_rec_identity: None,
+            diff_record_live: Vec::new(),
+            diff_record_error: None,
+            local_history: LocalHistory::default(),
+            palette_query: String::new(),
+            session_events: Vec::new(),
+            audit_chain: None,
+        }
     }
 
     pub fn service_arc(&self) -> Option<Arc<CoreService>> {
@@ -828,7 +1217,8 @@ impl FutileViewerApp {
             if gen_ref.load(Ordering::Relaxed) != gen {
                 return;
             }
-            let result = decode_wallpaper_image(&p, blur_sigma);
+            let result =
+                run_guarded_bg(|| Ok(decode_wallpaper_image(&p, blur_sigma))).unwrap_or_else(Err);
             if gen_ref.load(Ordering::Relaxed) != gen {
                 return;
             }
@@ -899,10 +1289,13 @@ impl FutileViewerApp {
     pub fn invalidate_hex_target_state(&mut self) {
         self.hex_req_id += 1;
         self.hex_loading = false;
+        self.hex_bytes.clear();
+        self.hex_total_size = 0;
         self.strings_req_id += 1;
         self.strings_loading = false;
         self.strings_scan_offset = None;
         self.extracted_strings.clear();
+        self.extracted_strings_lower.clear();
     }
 
     /// N-11 item 2: Invalidate any in-flight/displayed filter validation the
@@ -948,6 +1341,7 @@ impl FutileViewerApp {
         self.tree_req_id += 1;
         self.tree_loading = false;
         self.tree_root = None;
+        self.row_locate_req_id += 1;
         self.invalidate_row_state();
     }
 
@@ -992,10 +1386,261 @@ impl FutileViewerApp {
         self.recovering = false;
         self.recovery_report = None;
         self.recovery_applied_query.clear();
+        self.invalidate_diff_state();
 
         self.sql_req_id += 1;
         self.sql_loading = false;
         self.sql_result = None;
+        self.diff_left_dataset.clear();
+        self.diff_right_dataset.clear();
+        self.diff_key_col = "rowid".to_string();
+        self.invalidate_diff_state();
+    }
+
+    /// K-04: Clear all pending/displayed diff results and bump `diff_req_id`.
+    pub fn invalidate_diff_state(&mut self) {
+        self.diff_req_id += 1;
+        self.diff_loading = false;
+        self.diff_table_entries.clear();
+        self.diff_table_warnings = (0, 0, 0);
+        self.diff_table_params = None;
+        self.diff_table_has_more = (false, false);
+        self.diff_selected_rec_idx = None;
+        self.diff_selected_rec_identity = None;
+        self.diff_record_live.clear();
+        self.diff_record_error = None;
+    }
+
+    /// DS-04: Update two-table diff parameters and immediately invalidate any
+    /// displayed/in-flight result when left/right table or key column changes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn update_diff_table_params(
+        &mut self,
+        left_dataset: String,
+        right_dataset: String,
+        key_col: String,
+    ) {
+        if self.diff_left_dataset == left_dataset
+            && self.diff_right_dataset == right_dataset
+            && self.diff_key_col == key_col
+        {
+            return;
+        }
+        self.diff_left_dataset = left_dataset;
+        self.diff_right_dataset = right_dataset;
+        self.diff_key_col = key_col;
+        self.invalidate_diff_state();
+    }
+
+    /// K-12: Single centralized modal transition that always runs ByteSearch
+    /// cancellation cleanup and clears resize drags when switching or closing.
+    pub fn switch_modal(&mut self, ctx: &egui::Context, next: Option<ModalKind>) {
+        let prev = self.active_modal;
+        if prev == Some(ModalKind::ByteSearch) && next != Some(ModalKind::ByteSearch) {
+            self.cancel_and_reset_byte_search();
+        }
+        if prev != next {
+            self.modal_resize_drag = None;
+        }
+        self.active_modal = next;
+        match next {
+            Some(ModalKind::PageExplorer) if prev != next => self.load_pages(ctx, 1),
+            Some(ModalKind::Plugin) if prev != next && self.plugins.is_empty() => {
+                self.discover_plugins(ctx)
+            }
+            Some(ModalKind::SessionLog) if prev != next => self.load_session_log(ctx),
+            Some(ModalKind::CommandPalette) if prev != next => self.palette_query.clear(),
+            _ => {}
+        }
+    }
+
+    /// DS-07 / GLM-03 / GLM-42: Bump decode request id and drop all BLOB decode state.
+    pub fn invalidate_blob_decode_all(&mut self) {
+        self.blob_decode_req_id += 1;
+        self.blob_decode_loading = false;
+        self.blob_decode_target = None;
+        self.blob_decode_nodes.clear();
+    }
+
+    /// Clear only the decoded nodes (keeps decode target so user can re-decode with
+    /// another descriptor message type).
+    pub fn invalidate_blob_decode_result(&mut self) {
+        self.blob_decode_req_id += 1;
+        self.blob_decode_loading = false;
+        self.blob_decode_nodes.clear();
+    }
+
+    /// DS-07: Switching the selected protobuf message type clears old typed nodes
+    /// and bumps `blob_decode_req_id` so in-flight old-message responses are dropped.
+    pub fn set_pb_descriptor_message(&mut self, msg: String) {
+        if self.pb_descriptor_selected_msg == msg {
+            return;
+        }
+        self.pb_descriptor_selected_msg = msg;
+        self.invalidate_blob_decode_result();
+    }
+
+    pub fn clear_pb_descriptor(&mut self) {
+        self.pb_descriptor_gen += 1;
+        self.pb_descriptor_loading = false;
+        self.pb_descriptor_path.clear();
+        self.pb_descriptor_messages.clear();
+        self.pb_descriptor_selected_msg.clear();
+        self.invalidate_blob_decode_all();
+    }
+
+    pub fn load_timeline_file_async(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.timeline_load_req_id += 1;
+        let req_id = self.timeline_load_req_id;
+        self.timeline_loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = run_guarded_bg(|| {
+                crate::timeline::read_timeline_file_bounded(&path)
+                    .and_then(|raw| crate::timeline::parse_timeline_text_with_truncation(&raw))
+            });
+            let _ = tx.send(BgResult::TimelineFileLoaded { req_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// DS-11/GLM-06/07/38: Parse plugin timeline JSON off the UI thread and reply
+    /// through `TimelineFileLoaded` bound to `timeline_load_req_id`.
+    pub fn import_plugin_timeline_async(&mut self, ctx: &egui::Context) {
+        self.timeline_load_req_id += 1;
+        let req_id = self.timeline_load_req_id;
+        self.timeline_loading = true;
+        let raw = self.plugin_output.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = run_guarded_bg(|| {
+                if raw.len() as u64 > crate::timeline::MAX_TIMELINE_FILE_BYTES {
+                    return Err(format!(
+                        "插件时间线结果超过 {} MiB 安全上限，已拒绝解析",
+                        crate::timeline::MAX_TIMELINE_FILE_BYTES / (1024 * 1024)
+                    ));
+                }
+                let val: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("当前插件输出不是有效 JSON: {e}"))?;
+                crate::timeline::parse_timeline_events_with_truncation(&val)
+            });
+            let _ = tx.send(BgResult::TimelineFileLoaded { req_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// DS-10 / GLM-37: Apply a timeline result and invalidate the derived cache.
+    pub fn apply_timeline_result(&mut self, parsed: crate::timeline::TimelineParseResult) {
+        let count = parsed.events.len();
+        let truncated = parsed.truncated;
+        self.timeline_events = parsed.events;
+        self.timeline_events_version = self.timeline_events_version.wrapping_add(1);
+        self.timeline_export_shared = None;
+        self.timeline_truncated = truncated;
+        self.timeline_day_filter = None;
+        self.timeline_source_filter.clear();
+        self.timeline_category_filter.clear();
+        self.timeline_range_start = 0;
+        self.timeline_range_end = usize::MAX;
+        self.timeline_loading = false;
+        if truncated {
+            self.set_toast(
+                false,
+                format!("已载入前 {count} 条时间线事件（已达 50,000 条上限，后续事件已截断）"),
+            );
+        } else {
+            self.set_toast(false, format!("已载入 {count} 条时间线事件"));
+        }
+    }
+
+    /// DS-10 / GLM-37: Clear timeline events and invalidate pending async loads.
+    pub fn clear_timeline(&mut self) {
+        self.timeline_load_req_id += 1;
+        self.timeline_loading = false;
+        self.timeline_events.clear();
+        self.timeline_events_version = self.timeline_events_version.wrapping_add(1);
+        self.timeline_export_shared = None;
+        self.timeline_truncated = false;
+        self.timeline_day_filter = None;
+        self.timeline_source_filter.clear();
+        self.timeline_category_filter.clear();
+        self.timeline_query.clear();
+        self.timeline_range_start = 0;
+        self.timeline_range_end = usize::MAX;
+    }
+
+    /// DS-11 / GLM-38/39: Refresh cached buckets/sources/categories only when the
+    /// event list fingerprint (version + allocation + length) changes.
+    pub fn sync_timeline_cache(&mut self) {
+        let version = self.timeline_events_version;
+        let ptr = self.timeline_events.as_ptr() as usize;
+        let len = self.timeline_events.len();
+        if self.timeline_derived_cache.is_current(version, ptr, len) {
+            return;
+        }
+        // Direct assignment from legacy UI paths (e.g. plugin modal) does not bump
+        // version; reset stale truncation flag when such an external swap is seen.
+        if self.timeline_derived_cache.version == version {
+            self.timeline_truncated = false;
+        }
+        {
+            let (cache, events) = (&mut self.timeline_derived_cache, &self.timeline_events);
+            cache.rebuild(events, version, ptr);
+        }
+        self.timeline_export_shared = Some(Arc::new(self.timeline_events.clone()));
+    }
+
+    /// Return a shared immutable event snapshot so export threads never deep-clone
+    /// timeline events on the UI thread (GLM-39).
+    pub fn timeline_events_shared(&mut self) -> Arc<Vec<crate::timeline::TimelineEvent>> {
+        self.sync_timeline_cache();
+        if let Some(shared) = self.timeline_export_shared.as_ref() {
+            return Arc::clone(shared);
+        }
+        let shared = Arc::new(self.timeline_events.clone());
+        self.timeline_export_shared = Some(Arc::clone(&shared));
+        shared
+    }
+
+    pub fn export_timeline_guarded_async(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        events: Arc<Vec<crate::timeline::TimelineEvent>>,
+        indices: Vec<usize>,
+        as_csv: bool,
+        kind: &'static str,
+    ) {
+        let Some(service) = self.service_arc() else {
+            self.set_toast(true, "核心服务未初始化，无法执行受保护导出");
+            return;
+        };
+        let count = indices.len();
+        let path_str = path.display().to_string();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = run_guarded_bg(|| {
+                let refs: Vec<&crate::timeline::TimelineEvent> =
+                    indices.iter().filter_map(|&idx| events.get(idx)).collect();
+                let payload = if as_csv {
+                    crate::timeline::format_timeline_csv(&refs)
+                } else {
+                    crate::timeline::format_timeline_jsonl(&refs)
+                };
+                service
+                    .export_guarded_text(&path, payload.as_bytes(), kind)
+                    .map_err(|e| e.to_string())
+            });
+            let _ = tx.send(BgResult::TimelineExported {
+                count,
+                path: path_str,
+                result,
+            });
+            ctx.request_repaint();
+        });
     }
 
     pub fn open_path(&mut self, ctx: &egui::Context, path: String) {
@@ -1012,9 +1657,11 @@ impl FutileViewerApp {
         };
         let auto_link = self.auto_link_companions;
         std::thread::spawn(move || {
-            let result = service
-                .open_with_options(&path, mode, auto_link)
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .open_with_options(&path, mode, auto_link)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::OpenedSource { result });
             ctx.request_repaint();
         });
@@ -1038,9 +1685,11 @@ impl FutileViewerApp {
             OpenMode::WorkingCopy { copy_dir: None }
         };
         std::thread::spawn(move || {
-            let result = service
-                .open_sqlcipher(&path, mode, params)
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .open_sqlcipher(&path, mode, params)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::OpenedSource { result });
             ctx.request_repaint();
         });
@@ -1065,23 +1714,28 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let datasets = service.list_datasets(&source_id).map_err(|e| e.to_string());
-            let hash = service.hash_status(&source_id).ok();
-            // Auto-load CoreData Z_PRIMARYKEY mapping (Z_ENT -> Z<NAME>) if present!
-            let mut coredata_entities = HashMap::new();
-            if let Ok(res) = service.execute_sql(
-                &source_id,
-                "SELECT Z_ENT, Z_NAME FROM Z_PRIMARYKEY WHERE Z_ENT IS NOT NULL AND Z_NAME IS NOT NULL",
-                512,
-            ) {
-                for row in res.rows {
-                    if let (Some(CellValue::Int(ent)), Some(CellValue::Text(name))) =
-                        (row.values.first(), row.values.get(1))
-                    {
-                        coredata_entities.insert(*ent, format!("Z{}", name.to_uppercase()));
+            let fetched = catch_bg(|| {
+                let datasets = service.list_datasets(&source_id).map_err(|e| e.to_string());
+                let hash = service.hash_status(&source_id).ok();
+                // Auto-load CoreData Z_PRIMARYKEY mapping (Z_ENT -> Z<NAME>) if present!
+                let mut coredata_entities = HashMap::new();
+                if let Ok(res) = service.execute_sql(
+                    &source_id,
+                    "SELECT Z_ENT, Z_NAME FROM Z_PRIMARYKEY WHERE Z_ENT IS NOT NULL AND Z_NAME IS NOT NULL",
+                    512,
+                ) {
+                    for row in res.rows {
+                        if let (Some(CellValue::Int(ent)), Some(CellValue::Text(name))) =
+                            (row.values.first(), row.values.get(1))
+                        {
+                            coredata_entities.insert(*ent, format!("Z{}", name.to_uppercase()));
+                        }
                     }
                 }
-            }
+                (datasets, hash, coredata_entities)
+            });
+            let (datasets, hash, coredata_entities) =
+                fetched.unwrap_or_else(|e| (Err(e.clone()), None, HashMap::new()));
             let _ = tx.send(BgResult::LoadedSourceMeta {
                 req_id,
                 source_id,
@@ -1107,9 +1761,11 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service
-                .close_with_report(&source_id)
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .close_with_report(&source_id)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::ClosedSource { source_id, result });
             ctx.request_repaint();
         });
@@ -1129,9 +1785,11 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service
-                .set_view_mode(&source_id, mode)
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .set_view_mode(&source_id, mode)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::ViewModeChanged { source_id, result });
             ctx.request_repaint();
         });
@@ -1164,7 +1822,9 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service.validate_filter(&expr, &source_id, &dataset_id).ok();
+            let result =
+                run_guarded_bg(|| Ok(service.validate_filter(&expr, &source_id, &dataset_id).ok()))
+                    .unwrap_or(None);
             let _ = tx.send(BgResult::FilterValidated {
                 req_id,
                 source_id,
@@ -1215,26 +1875,31 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let schema = service
-                .schema(&source_id, &dataset_id)
-                .map_err(|e| e.to_string());
-            let qres = service.query(QueryRequest {
-                source_id: source_id.clone(),
-                dataset_id: dataset_id.clone(),
-                filter,
-                sort,
-                page_size: Some(limit),
-                tz_offset_secs: Some(tz_offset_secs),
+            let output = catch_bg(|| {
+                let schema = service
+                    .schema(&source_id, &dataset_id)
+                    .map_err(|e| e.to_string());
+                let qres = service.query(QueryRequest {
+                    source_id: source_id.clone(),
+                    dataset_id: dataset_id.clone(),
+                    filter,
+                    sort,
+                    page_size: Some(limit),
+                    tz_offset_secs: Some(tz_offset_secs),
+                });
+                let (query_id, page) = match qres {
+                    Ok(qid) => {
+                        let p = service
+                            .fetch(&qid, cursor, limit)
+                            .map_err(|e| e.to_string());
+                        (Some(qid), p)
+                    }
+                    Err(e) => (None, Err(e.to_string())),
+                };
+                (schema, query_id, page)
             });
-            let (query_id, page) = match qres {
-                Ok(qid) => {
-                    let p = service
-                        .fetch(&qid, cursor, limit)
-                        .map_err(|e| e.to_string());
-                    (Some(qid), p)
-                }
-                Err(e) => (None, Err(e.to_string())),
-            };
+            let (schema, query_id, page) =
+                output.unwrap_or_else(|e| (Err(e.clone()), None, Err(e)));
             let _ = tx.send(BgResult::LoadedTable {
                 req_id,
                 source_id,
@@ -1261,12 +1926,15 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let tree = service
-                .get_tree(&source_id, &dataset_id)
-                .map_err(|e| e.to_string());
+            let tree = run_guarded_bg(|| {
+                service
+                    .get_tree(&source_id, &dataset_id)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::LoadedTree {
                 req_id,
                 source_id,
+                dataset_id,
                 tree,
             });
             ctx.request_repaint();
@@ -1295,6 +1963,8 @@ impl FutileViewerApp {
     }
 
     pub fn load_hex(&mut self, ctx: &egui::Context) {
+        // DS-16 / GLM-04: Never keep old bytes visible while a new offset/target loads.
+        self.hex_bytes.clear();
         let (Some(service), Some(target)) = (self.service_arc(), self.effective_hex_target())
         else {
             return;
@@ -1307,10 +1977,13 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let total_size = service.raw_size(&target).unwrap_or(0);
-            let bytes = service
-                .raw_read(&target, offset, len)
-                .map_err(|e| e.to_string());
+            let total_size =
+                run_guarded_bg(|| Ok(service.raw_size(&target).unwrap_or(0))).unwrap_or(0);
+            let bytes = run_guarded_bg(|| {
+                service
+                    .raw_read(&target, offset, len)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::LoadedHex {
                 req_id,
                 target,
@@ -1332,6 +2005,7 @@ impl FutileViewerApp {
         self.strings_loading = true;
         // N-11 item 9: clear stale strings and scan from the current Hex offset.
         self.extracted_strings.clear();
+        self.extracted_strings_lower.clear();
         let start_offset = self.hex_offset;
         self.strings_scan_offset = Some(start_offset);
         let encoding = self.strings_encoding.clone();
@@ -1339,16 +2013,18 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service
-                .extract_strings(
-                    &target,
-                    &encoding,
-                    min_len,
-                    1000,
-                    start_offset,
-                    STRING_SCAN_MAX_BYTES,
-                )
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .extract_strings(
+                        &target,
+                        &encoding,
+                        min_len,
+                        1000,
+                        start_offset,
+                        STRING_SCAN_MAX_BYTES,
+                    )
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::ExtractedStrings {
                 req_id,
                 target,
@@ -1383,17 +2059,19 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service
-                .search_log_with_cancel(
-                    &source_id,
-                    &query,
-                    is_regex,
-                    ignore_case,
-                    strip_ansi,
-                    500,
-                    Some(&cancel),
-                )
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .search_log_with_cancel(
+                        &source_id,
+                        &query,
+                        is_regex,
+                        ignore_case,
+                        strip_ansi,
+                        500,
+                        Some(&cancel),
+                    )
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::LogSearched {
                 req_id,
                 source_id,
@@ -1415,9 +2093,11 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service
-                .read_log_context(&source_id, byte_offset, line_no, 15, 25, strip_ansi)
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .read_log_context(&source_id, byte_offset, line_no, 15, 25, strip_ansi)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::LogWindowLoaded {
                 req_id,
                 source_id,
@@ -1440,10 +2120,243 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service.decode_blob(&target, 5).map_err(|e| e.to_string());
+            let result =
+                run_guarded_bg(|| service.decode_blob(&target, 5).map_err(|e| e.to_string()));
             let _ = tx.send(BgResult::BlobDecoded {
                 req_id,
+                descriptor_gen: None,
+                msg_name: None,
                 target,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn load_pb_descriptor(&mut self, ctx: &egui::Context, path: String) {
+        // K-05 / K-06 / DS-07: clear old schema and decode state immediately,
+        // even before checking service availability.
+        self.pb_descriptor_gen += 1;
+        let gen = self.pb_descriptor_gen;
+        self.pb_descriptor_loading = false;
+        self.pb_descriptor_path.clear();
+        self.pb_descriptor_messages.clear();
+        self.pb_descriptor_selected_msg.clear();
+        self.invalidate_blob_decode_all();
+        let Some(service) = self.service_arc() else {
+            self.set_toast(true, "核心服务未初始化，无法加载描述符");
+            return;
+        };
+        self.pb_descriptor_loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let path_clone = path.clone();
+        std::thread::spawn(move || {
+            let result = run_guarded_bg(|| {
+                service
+                    .list_protobuf_descriptor_messages(std::path::Path::new(&path_clone))
+                    .map_err(|e| e.to_string())
+            });
+            let _ = tx.send(BgResult::PbDescriptorLoaded { gen, path, result });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn decode_blob_target_with_descriptor(&mut self, ctx: &egui::Context, target: RawTarget) {
+        let Some(service) = self.service_arc() else {
+            return;
+        };
+        if self.pb_descriptor_path.trim().is_empty()
+            || self.pb_descriptor_selected_msg.trim().is_empty()
+        {
+            self.set_toast(true, "请先选择 .binpb 描述符文件及目标消息类型");
+            return;
+        }
+        let desc_path = PathBuf::from(&self.pb_descriptor_path);
+        let msg_name = self.pb_descriptor_selected_msg.clone();
+        let descriptor_gen = Some(self.pb_descriptor_gen);
+        self.blob_decode_req_id += 1;
+        let req_id = self.blob_decode_req_id;
+        self.blob_decode_loading = true;
+        self.blob_decode_nodes.clear();
+        self.blob_decode_target = Some(target.clone());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let msg_name_sent = Some(msg_name.clone());
+        std::thread::spawn(move || {
+            let result = run_guarded_bg(|| {
+                service
+                    .decode_blob_with_descriptor(&target, &desc_path, &msg_name)
+                    .map_err(|e| e.to_string())
+            });
+            let _ = tx.send(BgResult::BlobDecoded {
+                req_id,
+                descriptor_gen,
+                msg_name: msg_name_sent,
+                target,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn run_table_diff(&mut self, ctx: &egui::Context) {
+        let (Some(service), Some(source_id)) = (self.service_arc(), self.active_source_id.clone())
+        else {
+            return;
+        };
+        let left_dataset = self.diff_left_dataset.clone();
+        let right_dataset = self.diff_right_dataset.clone();
+        let key_col = self.diff_key_col.trim().to_string();
+        let left_id = DatasetId::new(left_dataset.clone());
+        let right_id = DatasetId::new(right_dataset.clone());
+        let params = crate::diff_view::DiffTableParams {
+            left_dataset,
+            right_dataset,
+            key_col: key_col.clone(),
+        };
+        let tz_offset = self.tz_offset_secs;
+        self.diff_req_id += 1;
+        let req_id = self.diff_req_id;
+        self.diff_loading = true;
+        // DS-04 / GLM-40: never show stale results while a new comparison runs.
+        self.diff_table_entries.clear();
+        self.diff_table_warnings = (0, 0, 0);
+        self.diff_table_has_more = (false, false);
+        self.diff_table_params = Some(params.clone());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let fetched = run_guarded_bg(|| {
+                let ls = service
+                    .schema(&source_id, &left_id)
+                    .map_err(|e| format!("读取左表结构失败: {e}"))?;
+                let rs = service
+                    .schema(&source_id, &right_id)
+                    .map_err(|e| format!("读取右表结构失败: {e}"))?;
+                let lqid = service
+                    .query(QueryRequest {
+                        source_id: source_id.clone(),
+                        dataset_id: left_id,
+                        filter: None,
+                        sort: vec![],
+                        page_size: Some(500),
+                        tz_offset_secs: Some(tz_offset),
+                    })
+                    .map_err(|e| format!("创建左表查询失败: {e}"))?;
+                let lp = service.fetch(&lqid, None, 500);
+                let _ = service.cancel_query(&lqid);
+                let lp = lp.map_err(|e| format!("读取左表数据失败: {e}"))?;
+
+                let rqid = service
+                    .query(QueryRequest {
+                        source_id: source_id.clone(),
+                        dataset_id: right_id,
+                        filter: None,
+                        sort: vec![],
+                        page_size: Some(500),
+                        tz_offset_secs: Some(tz_offset),
+                    })
+                    .map_err(|e| format!("创建右表查询失败: {e}"))?;
+                let rp = service.fetch(&rqid, None, 500);
+                let _ = service.cancel_query(&rqid);
+                let rp = rp.map_err(|e| format!("读取右表数据失败: {e}"))?;
+
+                let report = crate::diff_view::compute_table_diff_report(
+                    &ls, &lp.rows, &rs, &rp.rows, &key_col,
+                );
+                Ok((report, lp.has_more, rp.has_more))
+            });
+            let (left_has_more, right_has_more, result) = match fetched {
+                Ok((report, lmore, rmore)) => (lmore, rmore, Ok(report)),
+                Err(e) => (false, false, Err(e)),
+            };
+            let _ = tx.send(BgResult::TableDiffLoaded {
+                req_id,
+                source_id,
+                params,
+                left_has_more,
+                right_has_more,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn load_record_diff_live(&mut self, ctx: &egui::Context, rec: &RecoveredRecord) {
+        let (Some(service), Some(source_id)) = (self.service_arc(), self.active_source_id.clone())
+        else {
+            return;
+        };
+        let identity = crate::diff_view::RecoveryRecordIdentity::from_record(rec);
+        self.diff_selected_rec_identity = Some(identity.clone());
+        let Some(table_name) = rec.table_name.clone() else {
+            self.diff_req_id += 1;
+            self.diff_loading = false;
+            self.diff_record_live.clear();
+            self.diff_record_error =
+                Some("该恢复记录未解析出所属表名，无法匹配主库现存行".to_string());
+            return;
+        };
+        if rec.rowid < 0 {
+            self.diff_req_id += 1;
+            self.diff_loading = false;
+            self.diff_record_live.clear();
+            self.diff_record_error =
+                Some("该恢复记录 rowid 已被覆盖，无法按 rowid 匹配现存行".to_string());
+            return;
+        }
+        let rowid = rec.rowid;
+        let tz_offset = self.tz_offset_secs;
+        self.diff_req_id += 1;
+        let req_id = self.diff_req_id;
+        self.diff_loading = true;
+        self.diff_record_live.clear();
+        self.diff_record_error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = run_guarded_bg(|| {
+                let ds = DatasetId::new(table_name);
+                let schema = service
+                    .schema(&source_id, &ds)
+                    .map_err(|e| format!("读取表结构失败: {e}"))?;
+                let qid = service
+                    .query(QueryRequest {
+                        source_id: source_id.clone(),
+                        dataset_id: ds,
+                        filter: Some(format!("rowid == {rowid}")),
+                        sort: vec![],
+                        page_size: Some(1),
+                        tz_offset_secs: Some(tz_offset),
+                    })
+                    .map_err(|e| format!("创建现存行查询失败: {e}"))?;
+                let page = service.fetch(&qid, None, 1);
+                let _ = service.cancel_query(&qid);
+                let page = page.map_err(|e| format!("查询现存行失败: {e}"))?;
+                if let Some(row) = page.rows.first() {
+                    let pairs = schema
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            let val = row
+                                .values
+                                .get(i)
+                                .map(crate::diff_view::DiffValue::from_cell)
+                                .unwrap_or(crate::diff_view::DiffValue::Null);
+                            (f.name.clone(), val)
+                        })
+                        .collect();
+                    Ok(pairs)
+                } else {
+                    Ok(Vec::new())
+                }
+            });
+            let _ = tx.send(BgResult::RecordDiffLiveLoaded {
+                req_id,
+                source_id,
+                identity,
                 result,
             });
             ctx.request_repaint();
@@ -1462,13 +2375,17 @@ impl FutileViewerApp {
         let req_id = self.row_locate_req_id;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let dataset_for_send = dataset_id.clone();
         std::thread::spawn(move || {
-            let result = service
-                .locate_row(&source_id, dataset_id.as_str(), rowid)
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .locate_row(&source_id, dataset_for_send.as_str(), rowid)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::RowLocated {
                 req_id,
                 source_id,
+                dataset_id: dataset_for_send,
                 result,
             });
             ctx.request_repaint();
@@ -1488,9 +2405,11 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let pages = service
-                .list_pages(&source_id, start, 512)
-                .map_err(|e| e.to_string());
+            let pages = run_guarded_bg(|| {
+                service
+                    .list_pages(&source_id, start, 512)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::PagesLoaded {
                 req_id,
                 source_id,
@@ -1515,9 +2434,11 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let page = service
-                .read_page(&source_id, page_no)
-                .map_err(|e| e.to_string());
+            let page = run_guarded_bg(|| {
+                service
+                    .read_page(&source_id, page_no)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::PageDetailLoaded {
                 req_id,
                 source_id,
@@ -1549,9 +2470,11 @@ impl FutileViewerApp {
             } else {
                 Some(query.as_str())
             };
-            let result = service
-                .recover_deleted_report_filtered(&source_id, max_pages, max_results, q)
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .recover_deleted_report_filtered(&source_id, max_pages, max_results, q)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::RecoveryLoaded {
                 req_id,
                 source_id,
@@ -1560,6 +2483,18 @@ impl FutileViewerApp {
             });
             ctx.request_repaint();
         });
+    }
+
+    /// DS-21 / GLM-13: Cancel waiting for a recovery scan. The backend scan has no
+    /// standalone cancel handle (it only observes source closing_cancel), so bumping
+    /// `recovery_req_id` makes the UI ignore its eventual response immediately.
+    pub fn cancel_recovery(&mut self) {
+        if !self.recovering {
+            return;
+        }
+        self.recovery_req_id += 1;
+        self.recovering = false;
+        self.set_toast(false, "已取消恢复扫描（后台结果将被忽略）");
     }
 
     /// E-09: Exact tombstone restore using `Z_PRIMARYKEY` + `ZTOMBSTONE*` token, plus live row lookup.
@@ -1571,81 +2506,49 @@ impl FutileViewerApp {
         self.tombstone_req_id += 1;
         let req_id = self.tombstone_req_id;
         self.tombstone_loading = true;
+        self.tombstone_view = None;
         let entity_id = tomb.entity_id;
         let entity_pk = tomb.entity_pk;
-        let mut resolved_table = tomb.resolved_table.clone();
+        let resolved_table = tomb.resolved_table.clone();
         let token = tomb.best_token.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            if resolved_table.is_none() {
-                if let Some(ent) = entity_id {
-                    let sql =
-                        format!("SELECT Z_NAME FROM Z_PRIMARYKEY WHERE Z_ENT = {ent} LIMIT 1");
-                    if let Ok(res) = service.execute_sql(&source_id, &sql, 1) {
-                        if let Some(first_row) = res.rows.first() {
-                            if let Some(CellValue::Text(name)) = first_row.values.first() {
-                                resolved_table = Some(format!("Z{}", name.to_uppercase()));
-                            }
-                        }
-                    }
-                }
-            }
+            let result = run_guarded_bg(|| -> Result<TombstoneRestoreView, String> {
+                let (resolved_table, live_row) = match service.lookup_tombstone_live_row(
+                    &source_id,
+                    entity_id,
+                    entity_pk,
+                    resolved_table.as_deref(),
+                ) {
+                    Ok((table, row)) => (table.or(resolved_table), row),
+                    Err(_) => (resolved_table, None),
+                };
 
-            // Try fetching live row from resolved_table if it still exists (e.g. Insert/Update or unpurged)
-            let mut live_row: Option<Vec<(String, String)>> = None;
-            if let Some(ref tbl) = resolved_table {
-                if tbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    let sql = format!("SELECT * FROM \"{tbl}\" WHERE Z_PK = {entity_pk} LIMIT 1");
-                    if let Ok(res) = service.execute_sql(&source_id, &sql, 1) {
-                        if let Some(row) = res.rows.first() {
-                            let pairs: Vec<(String, String)> = res
-                                .columns
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(i, col)| {
-                                    let val = row.values.get(i)?;
-                                    if matches!(val, CellValue::Null) {
-                                        None
-                                    } else {
-                                        Some((col.clone(), format_cell_short(val)))
-                                    }
-                                })
-                                .take(24)
-                                .collect();
-                            if !pairs.is_empty() {
-                                live_row = Some(pairs);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // N-05: Never send the tombstone token as a server-side text filter when
-            // the target table and/or rowid is known; use targeted recovery instead.
-            let plan =
-                plan_tombstone_recovery(token.clone(), resolved_table.clone(), Some(entity_pk));
-            let used_token_filter = matches!(plan, TombstoneRecoveryPlan::Filtered { .. });
-            let report = match plan {
-                TombstoneRecoveryPlan::Targeted {
-                    query,
-                    target_table,
-                    target_rowid,
-                } => service
-                    .recover_deleted_report_targeted(
-                        &source_id,
-                        4096,
-                        500,
-                        query.as_deref(),
-                        target_table.as_deref(),
+                // N-05: Never send the tombstone token as a server-side text filter when
+                // the target table and/or rowid is known; use targeted recovery instead.
+                let plan =
+                    plan_tombstone_recovery(token.clone(), resolved_table.clone(), Some(entity_pk));
+                let used_token_filter = matches!(plan, TombstoneRecoveryPlan::Filtered { .. });
+                let rep = match plan {
+                    TombstoneRecoveryPlan::Targeted {
+                        query,
+                        target_table,
                         target_rowid,
-                    )
-                    .map_err(|e| e.to_string()),
-                TombstoneRecoveryPlan::Filtered { query } => service
-                    .recover_deleted_report_filtered(&source_id, 4096, 500, query.as_deref())
-                    .map_err(|e| e.to_string()),
-            };
-            let result = report.map(|rep| {
+                    } => service
+                        .recover_deleted_report_targeted(
+                            &source_id,
+                            4096,
+                            500,
+                            query.as_deref(),
+                            target_table.as_deref(),
+                            target_rowid,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    TombstoneRecoveryPlan::Filtered { query } => service
+                        .recover_deleted_report_filtered(&source_id, 4096, 500, query.as_deref())
+                        .map_err(|e| e.to_string())?,
+                };
                 let mut view = partition_tombstone_records(
                     entity_id,
                     entity_pk,
@@ -1655,7 +2558,7 @@ impl FutileViewerApp {
                     rep,
                 );
                 view.used_token_filter = used_token_filter;
-                view
+                Ok(view)
             });
             let _ = tx.send(BgResult::TombstoneRestored {
                 req_id,
@@ -1700,9 +2603,11 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service
-                .start_byte_search(&target, mode)
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .start_byte_search(&target, mode)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::ByteSearchStarted {
                 req_id,
                 source_id,
@@ -1745,16 +2650,21 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let status = service.search_status(&search_id).map_err(|e| e.to_string());
-            let hits = if matches!(status, Ok(ref s) if s.hit_count > 0 || s.state != "running") {
-                Some(
-                    service
-                        .search_hits(&search_id, page, 100)
-                        .map_err(|e| e.to_string()),
-                )
-            } else {
-                None
-            };
+            let (status, hits) = catch_bg(|| {
+                let status = service.search_status(&search_id).map_err(|e| e.to_string());
+                let hits = if matches!(status, Ok(ref s) if s.hit_count > 0 || s.state != "running")
+                {
+                    Some(
+                        service
+                            .search_hits(&search_id, page, 100)
+                            .map_err(|e| e.to_string()),
+                    )
+                } else {
+                    None
+                };
+                (status, hits)
+            })
+            .unwrap_or_else(|e| (Err(e.clone()), None));
             let _ = tx.send(BgResult::ByteSearchPolled {
                 req_id,
                 source_id,
@@ -1786,9 +2696,11 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service
-                .execute_sql_with_cancel(&source_id, &sql, limit, Some(cancel))
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .execute_sql_with_cancel(&source_id, &sql, limit, Some(cancel))
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::SqlExecuted {
                 req_id,
                 source_id,
@@ -1935,9 +2847,11 @@ impl FutileViewerApp {
             limit: None,
         };
         std::thread::spawn(move || {
-            let result = service
-                .export(&bq.query_id, fmt, opts)
-                .map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| {
+                service
+                    .export(&bq.query_id, fmt, opts)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(BgResult::Exported { result });
             ctx.request_repaint();
         });
@@ -1950,7 +2864,7 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service.verify(&source_id).map_err(|e| e.to_string());
+            let result = run_guarded_bg(|| service.verify(&source_id).map_err(|e| e.to_string()));
             let _ = tx.send(BgResult::Verified { source_id, result });
             ctx.request_repaint();
         });
@@ -1964,10 +2878,14 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let events = service
-                .session_log(source_id.as_ref())
-                .map_err(|e| e.to_string());
-            let chain = service.verify_session_chain().map_err(|e| e.to_string());
+            let (events, chain) = catch_bg(|| {
+                let events = service
+                    .session_log(source_id.as_ref())
+                    .map_err(|e| e.to_string());
+                let chain = service.verify_session_chain().map_err(|e| e.to_string());
+                (events, chain)
+            })
+            .unwrap_or_else(|e| (Err(e.clone()), Err(e)));
             let _ = tx.send(BgResult::SessionLogLoaded { events, chain });
             ctx.request_repaint();
         });
@@ -1981,8 +2899,12 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let reports = service.inspect_plugins(&dir);
-            let manifests = reports.iter().map(|r| r.manifest.clone()).collect();
+            let discovered = catch_bg(|| {
+                let reports = service.inspect_plugins(&dir);
+                let manifests = reports.iter().map(|r| r.manifest.clone()).collect();
+                (manifests, reports)
+            });
+            let (manifests, reports) = discovered.unwrap_or_default();
             let _ = tx.send(BgResult::PluginsDiscovered { manifests, reports });
             ctx.request_repaint();
         });
@@ -2001,7 +2923,8 @@ impl FutileViewerApp {
         let plugin_id = manifest.id.clone();
         let dir = PathBuf::from(&self.plugins_dir);
         let method = self.plugin_method.trim().to_string();
-        let params: serde_json::Value = match serde_json::from_str(&self.plugin_params_json) {
+        let params_raw = self.plugin_params_json.clone();
+        let params: serde_json::Value = match serde_json::from_str(&params_raw) {
             Ok(v) => v,
             Err(e) => {
                 self.set_toast(true, format!("插件参数 JSON 无效: {e}"));
@@ -2012,12 +2935,34 @@ impl FutileViewerApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = service
-                .call_plugin(&dir, &plugin_id, &method, params)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::PluginCalled { result });
+            let result = run_guarded_bg(|| {
+                service
+                    .call_plugin(&dir, &plugin_id, &method, params)
+                    .map_err(|e| e.to_string())
+            });
+            let _ = tx.send(BgResult::PluginCalled {
+                plugin_id,
+                method,
+                params_json: params_raw,
+                result,
+            });
             ctx.request_repaint();
         });
+    }
+
+    /// GLM-12: Remove a source from all UI state after backend removal/cleanup failure.
+    fn detach_source_from_ui(&mut self, ctx: &egui::Context, source_id: &SourceId) {
+        self.sources.retain(|s| &s.id != source_id);
+        self.hash_states.remove(&source_id.0);
+        self.coredata_entities.remove(&source_id.0);
+        if self.active_source_id.as_ref() == Some(source_id) {
+            if let Some(next) = self.sources.first().map(|s| s.id.clone()) {
+                self.select_source(ctx, next);
+            } else {
+                self.active_source_id = None;
+                self.invalidate_source_state();
+            }
+        }
     }
 
     pub fn drain_results(&mut self, ctx: &egui::Context) {
@@ -2046,6 +2991,7 @@ impl FutileViewerApp {
                     self.opening_source = false;
                     match result {
                         Ok(info) => {
+                            self.local_history.push_recent_file(&info.path);
                             let id = info.id.clone();
                             self.sources.retain(|s| s.id != id);
                             self.sources.push(info.clone());
@@ -2062,17 +3008,7 @@ impl FutileViewerApp {
                     self.closing_source = false;
                     match result {
                         Ok(report) => {
-                            self.sources.retain(|s| s.id != source_id);
-                            self.hash_states.remove(&source_id.0);
-                            self.coredata_entities.remove(&source_id.0);
-                            if self.active_source_id.as_ref() == Some(&source_id) {
-                                if let Some(next) = self.sources.first().map(|s| s.id.clone()) {
-                                    self.select_source(ctx, next);
-                                } else {
-                                    self.active_source_id = None;
-                                    self.invalidate_source_state();
-                                }
-                            }
+                            self.detach_source_from_ui(ctx, &source_id);
                             self.set_toast(
                                 !report.ok,
                                 if report.ok {
@@ -2082,7 +3018,27 @@ impl FutileViewerApp {
                                 },
                             );
                         }
-                        Err(e) => self.set_toast(true, format!("关闭证据源失败: {e}")),
+                        Err(e) => {
+                            // GLM-12: If cleanup failed after the backend already unregistered
+                            // the source (post-cleanup verify/log error or detached source),
+                            // sync UI with `list_sources` so no zombie entry remains.
+                            let backend_still_open = self
+                                .service
+                                .as_ref()
+                                .and_then(|svc| svc.list_sources().ok())
+                                .map(|list| list.iter().any(|s| s.id == source_id));
+                            if backend_still_open == Some(false) {
+                                self.detach_source_from_ui(ctx, &source_id);
+                                self.set_toast(
+                                    true,
+                                    format!(
+                                        "关闭证据源报错（已从后端注销，已同步移除界面条目）: {e}"
+                                    ),
+                                );
+                            } else {
+                                self.set_toast(true, format!("关闭证据源失败: {e}"));
+                            }
+                        }
                     }
                 }
                 BgResult::ViewModeChanged { source_id, result } => {
@@ -2137,7 +3093,10 @@ impl FutileViewerApp {
                                     let tx = self.tx.clone();
                                     let ctx = ctx.clone();
                                     std::thread::spawn(move || {
-                                        if let Ok(state) = svc.wait_hash(&sid) {
+                                        let waited = run_guarded_bg(|| {
+                                            svc.wait_hash(&sid).map_err(|e| e.to_string())
+                                        });
+                                        if let Ok(state) = waited {
                                             let _ = tx.send(BgResult::HashReady {
                                                 source_id: sid,
                                                 state,
@@ -2224,10 +3183,12 @@ impl FutileViewerApp {
                 BgResult::LoadedTree {
                     req_id,
                     source_id,
+                    dataset_id,
                     tree,
                 } => {
                     if req_id != self.tree_req_id
                         || self.active_source_id.as_ref() != Some(&source_id)
+                        || self.active_dataset_id.as_ref() != Some(&dataset_id)
                     {
                         continue;
                     }
@@ -2250,11 +3211,17 @@ impl FutileViewerApp {
                         continue;
                     }
                     self.hex_loading = false;
-                    self.hex_offset = offset;
-                    self.hex_total_size = total_size;
                     match bytes {
-                        Ok(b) => self.hex_bytes = b,
-                        Err(e) => self.set_toast(true, format!("读取 Hex 失败: {e}")),
+                        Ok(b) => {
+                            // DS-16: commit offset/size/bytes together only on success.
+                            self.hex_offset = offset;
+                            self.hex_total_size = total_size;
+                            self.hex_bytes = b;
+                        }
+                        Err(e) => {
+                            self.hex_bytes.clear();
+                            self.set_toast(true, format!("读取 Hex 失败: {e}"));
+                        }
                     }
                 }
                 BgResult::ExtractedStrings {
@@ -2269,8 +3236,16 @@ impl FutileViewerApp {
                     }
                     self.strings_loading = false;
                     match result {
-                        Ok(list) => self.extracted_strings = list,
-                        Err(e) => self.set_toast(true, format!("字符串提取失败: {e}")),
+                        Ok(list) => {
+                            self.extracted_strings_lower =
+                                list.iter().map(|item| item.text.to_lowercase()).collect();
+                            self.extracted_strings = list;
+                        }
+                        Err(e) => {
+                            self.extracted_strings.clear();
+                            self.extracted_strings_lower.clear();
+                            self.set_toast(true, format!("字符串提取失败: {e}"));
+                        }
                     }
                 }
                 BgResult::LogSearched {
@@ -2306,27 +3281,98 @@ impl FutileViewerApp {
                 }
                 BgResult::BlobDecoded {
                     req_id,
+                    descriptor_gen,
+                    msg_name,
                     target,
                     result,
                 } => {
+                    // Ignore superseded responses so a slow earlier request never
+                    // clears loading state for a newer in-flight decode request.
                     if req_id != self.blob_decode_req_id
                         || self.blob_decode_target.as_ref() != Some(&target)
                     {
                         continue;
                     }
+                    // DS-07 / GLM-03: the active request has returned; clear loading
+                    // before dropping stale descriptor_gen / msg_name results.
                     self.blob_decode_loading = false;
+                    if let Some(dg) = descriptor_gen {
+                        if dg != self.pb_descriptor_gen {
+                            continue;
+                        }
+                    }
+                    if let Some(ref expected_msg) = msg_name {
+                        if self.pb_descriptor_selected_msg != *expected_msg {
+                            continue;
+                        }
+                    }
                     match result {
                         Ok(nodes) => self.blob_decode_nodes = nodes,
-                        Err(e) => self.set_toast(true, format!("BLOB 解码失败: {e}")),
+                        Err(e) => {
+                            self.blob_decode_nodes.clear();
+                            self.set_toast(true, format!("BLOB 解码失败: {e}"));
+                        }
                     }
                 }
+                BgResult::PbDescriptorLoaded { gen, path, result } => {
+                    if gen != self.pb_descriptor_gen {
+                        continue;
+                    }
+                    self.pb_descriptor_loading = false;
+                    match result {
+                        Ok(msgs) if msgs.is_empty() => {
+                            self.set_toast(true, "该 .binpb 描述符不包含任何消息定义");
+                        }
+                        Ok(msgs) => {
+                            self.pb_descriptor_selected_msg = msgs[0].clone();
+                            self.pb_descriptor_messages = msgs;
+                            self.pb_descriptor_path = path;
+                            self.set_toast(
+                                false,
+                                format!(
+                                    "已加载 {} 个 Protobuf 消息类型",
+                                    self.pb_descriptor_messages.len()
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            self.set_toast(true, format!("加载描述符失败: {e}"));
+                        }
+                    }
+                }
+                BgResult::TimelineFileLoaded { req_id, result } => {
+                    if req_id != self.timeline_load_req_id {
+                        continue;
+                    }
+                    self.timeline_loading = false;
+                    match result {
+                        Ok(parsed) => self.apply_timeline_result(parsed),
+                        Err(e) => self.set_toast(true, e),
+                    }
+                }
+                BgResult::TimelineExported {
+                    count,
+                    path,
+                    result,
+                } => match result {
+                    Ok(sha256) => {
+                        let short = &sha256[..sha256.len().min(12)];
+                        self.set_toast(
+                            false,
+                            format!("已受保护导出 {count} 条事件至 {path} (SHA-256: {short}…)"),
+                        );
+                    }
+                    Err(e) => self.set_toast(true, format!("受保护导出失败: {e}")),
+                },
                 BgResult::RowLocated {
                     req_id,
                     source_id,
+                    dataset_id,
                     result,
                 } => {
                     if req_id != self.row_locate_req_id
                         || self.active_source_id.as_ref() != Some(&source_id)
+                        || self.active_dataset_id.as_ref() != Some(&dataset_id)
                     {
                         continue;
                     }
@@ -2397,6 +3443,10 @@ impl FutileViewerApp {
                     }
                     self.recovering = false;
                     self.recovery_applied_query = query;
+                    // GLM-02: any recovery report update/clear invalidates selected
+                    // record identity/live diff so re-scan index shifts never pair
+                    // old live rows with new recovered records.
+                    self.invalidate_diff_state();
                     match result {
                         Ok(rep) => self.recovery_report = Some(Arc::new(rep)),
                         Err(e) => self.set_toast(true, format!("删除记录恢复失败: {e}")),
@@ -2415,7 +3465,11 @@ impl FutileViewerApp {
                     self.tombstone_loading = false;
                     match result {
                         Ok(v) => self.tombstone_view = Some(v),
-                        Err(e) => self.set_toast(true, format!("墓碑还原失败: {e}")),
+                        Err(e) => {
+                            // GLM-41: never keep stale tombstone restore results after failure.
+                            self.tombstone_view = None;
+                            self.set_toast(true, format!("墓碑还原失败: {e}"));
+                        }
                     }
                 }
                 BgResult::ByteSearchStarted {
@@ -2570,11 +3624,24 @@ impl FutileViewerApp {
                     Err(e) => self.set_toast(true, format!("完整性校验失败: {e}")),
                 },
                 BgResult::SessionLogLoaded { events, chain } => {
-                    if let Ok(ev) = events {
-                        self.session_events = ev;
+                    // GLM-43: never silently swallow events/chain load failures.
+                    let mut errors: Vec<String> = Vec::new();
+                    match events {
+                        Ok(ev) => self.session_events = ev,
+                        Err(e) => {
+                            self.session_events.clear();
+                            errors.push(format!("事件加载失败: {e}"));
+                        }
                     }
-                    if let Ok(ch) = chain {
-                        self.audit_chain = Some(ch);
+                    match chain {
+                        Ok(ch) => self.audit_chain = Some(ch),
+                        Err(e) => {
+                            self.audit_chain = None;
+                            errors.push(format!("哈希链校验失败: {e}"));
+                        }
+                    }
+                    if !errors.is_empty() {
+                        self.set_toast(true, format!("会话日志加载失败：{}", errors.join("；")));
                     }
                 }
                 BgResult::PluginsDiscovered { manifests, reports } => {
@@ -2591,8 +3658,16 @@ impl FutileViewerApp {
                         None => (!self.plugins.is_empty()).then_some(0),
                     };
                 }
-                BgResult::PluginCalled { result } => {
+                BgResult::PluginCalled {
+                    plugin_id,
+                    method,
+                    params_json,
+                    result,
+                } => {
                     self.plugin_running = false;
+                    let ok = result.is_ok();
+                    self.local_history
+                        .push_plugin_run(plugin_id, method, params_json, ok);
                     match result {
                         Ok(val) => {
                             self.plugin_output = serde_json::to_string_pretty(&val)
@@ -2601,6 +3676,75 @@ impl FutileViewerApp {
                         Err(e) => {
                             self.plugin_output = format!("Error: {e}");
                             self.set_toast(true, format!("插件调用失败: {e}"));
+                        }
+                    }
+                }
+                BgResult::TableDiffLoaded {
+                    req_id,
+                    source_id,
+                    params,
+                    left_has_more,
+                    right_has_more,
+                    result,
+                } => {
+                    let current_params = crate::diff_view::DiffTableParams {
+                        left_dataset: self.diff_left_dataset.clone(),
+                        right_dataset: self.diff_right_dataset.clone(),
+                        key_col: self.diff_key_col.trim().to_string(),
+                    };
+                    if req_id != self.diff_req_id
+                        || self.diff_mode != 0
+                        || self.active_source_id.as_ref() != Some(&source_id)
+                        || self
+                            .diff_table_params
+                            .as_ref()
+                            .is_some_and(|snap| snap != &params)
+                        || current_params != params
+                    {
+                        continue;
+                    }
+                    self.diff_loading = false;
+                    match result {
+                        Ok(rep) => {
+                            self.diff_table_warnings = (
+                                rep.duplicate_left_keys,
+                                rep.duplicate_right_keys,
+                                rep.missing_key_rows,
+                            );
+                            self.diff_table_has_more = (left_has_more, right_has_more);
+                            self.diff_table_entries = rep.entries;
+                        }
+                        Err(e) => {
+                            // DS-04: clear any old rows on error under new parameters.
+                            self.diff_table_entries.clear();
+                            self.diff_table_warnings = (0, 0, 0);
+                            self.diff_table_has_more = (false, false);
+                            self.set_toast(true, format!("表格对比失败: {e}"));
+                        }
+                    }
+                }
+                BgResult::RecordDiffLiveLoaded {
+                    req_id,
+                    source_id,
+                    identity,
+                    result,
+                } => {
+                    if req_id != self.diff_req_id
+                        || self.diff_mode != 1
+                        || self.active_source_id.as_ref() != Some(&source_id)
+                        || self.diff_selected_rec_identity.as_ref() != Some(&identity)
+                    {
+                        continue;
+                    }
+                    self.diff_loading = false;
+                    match result {
+                        Ok(pairs) => {
+                            self.diff_record_live = pairs;
+                            self.diff_record_error = None;
+                        }
+                        Err(e) => {
+                            self.diff_record_live.clear();
+                            self.diff_record_error = Some(e);
                         }
                     }
                 }

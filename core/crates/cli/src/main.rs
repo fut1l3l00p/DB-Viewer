@@ -8,7 +8,7 @@ mod mcp;
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -22,6 +22,7 @@ use futileviewer_service::{
 use serde_json::Value;
 
 const DEFAULT_TZ_OFFSET_SECS: i32 = 28_800;
+const MAX_TZ_OFFSET_SECS: i32 = 86_400;
 const DEFAULT_EXTRACT_SCAN_BYTES: u32 = 4 * 1024 * 1024;
 const READ_LOG_AUTO_LINE_NO_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -47,6 +48,10 @@ struct Cli {
     #[arg(long, alias = "no-verify-on-close", global = true)]
     fast_close: bool,
     /// SQLCipher key/passphrase; when present the source is opened via open_sqlcipher.
+    ///
+    /// SECURITY: passing a key on the command line exposes it in shell history and
+    /// process listings. Prefer --sqlcipher-key-file or the FUTILEVIEWER_SQLCIPHER_KEY
+    /// environment variable.
     #[arg(long, global = true)]
     sqlcipher_key: Option<String>,
     /// Read the SQLCipher key/passphrase from a file (whitespace-trimmed).
@@ -169,6 +174,11 @@ enum Command {
         /// Emit SHA-256 verification wait progress to stderr.
         #[arg(long)]
         progress: bool,
+        /// Overwrite an existing export target (including CSV `.meta.json`).
+        /// Original evidence, companion files, working copies, and `sessions.jsonl`
+        /// are always protected by the Service layer and cannot be overwritten.
+        #[arg(long)]
+        force: bool,
     },
     /// Execute a read-only SQL query against a SQLite database.
     Sql {
@@ -220,9 +230,10 @@ enum Command {
         regex: bool,
         #[arg(long)]
         ignore_case: bool,
-        #[arg(long)]
+        /// Show or hide ANSI stripping (default strips ANSI unless --no-strip-ansi).
+        #[arg(long, conflicts_with = "no_strip_ansi")]
         strip_ansi: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "strip_ansi")]
         no_strip_ansi: bool,
         #[arg(long, default_value_t = 200)]
         max_matches: u32,
@@ -241,9 +252,10 @@ enum Command {
         before: u32,
         #[arg(long, default_value_t = 10)]
         after: u32,
-        #[arg(long)]
+        /// Show or hide ANSI stripping (default strips ANSI unless --no-strip-ansi).
+        #[arg(long, conflicts_with = "no_strip_ansi")]
         strip_ansi: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "strip_ansi")]
         no_strip_ansi: bool,
     },
     /// Extract printable string runs from raw source bytes.
@@ -286,10 +298,35 @@ enum Command {
     },
     /// Verify the SHA-256 hash chain of `sessions.jsonl` in `--work-dir`.
     VerifyAudit,
-    /// Interactive / scriptable JSONL session mode (one JSON command per stdin line).
+    /// Interactive / scriptable JSONL session mode (one JSON command per stdin line,
+    /// max 32 MiB per line; invalid UTF-8 or I/O errors return a JSON error line and
+    /// a non-zero exit code).
     Session,
     /// Run a local read-only stdio MCP (Model Context Protocol) server.
-    Mcp,
+    /// open_source has no per-call SQLCipher parameters; global --sqlcipher-* options
+    /// and FUTILEVIEWER_SQLCIPHER_KEY configured at server startup are honored.
+    Mcp {
+        /// Handling policy when a JSON-RPC request line exceeds 32 MiB.
+        #[arg(long, value_enum, default_value_t = OverlongLineArg::Disconnect)]
+        on_overlong_line: OverlongLineArg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum OverlongLineArg {
+    /// Fail-closed: emit `-32600` error and terminate the MCP stream.
+    Disconnect,
+    /// Emit `-32600` error, discard remainder of the oversized line, and continue.
+    Skip,
+}
+
+impl OverlongLineArg {
+    fn into_policy(self) -> mcp::OverlongLinePolicy {
+        match self {
+            Self::Disconnect => mcp::OverlongLinePolicy::Disconnect,
+            Self::Skip => mcp::OverlongLinePolicy::Skip,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -607,7 +644,7 @@ fn command_path(command: &Command) -> Option<&str> {
         | Command::PluginCall { .. }
         | Command::VerifyAudit
         | Command::Session
-        | Command::Mcp => None,
+        | Command::Mcp { .. } => None,
     }
 }
 
@@ -625,8 +662,13 @@ fn main() -> ExitCode {
     if matches!(cli.command, Command::Session) {
         return run_jsonl_session(&service, &open_options, cli.fast_close);
     }
-    if matches!(cli.command, Command::Mcp) {
-        return mcp::run_mcp_server(&service, &open_options, cli.fast_close);
+    if let Command::Mcp { on_overlong_line } = cli.command {
+        return mcp::run_mcp_server(
+            &service,
+            &open_options,
+            cli.fast_close,
+            on_overlong_line.into_policy(),
+        );
     }
 
     let Some(path) = command_path(&cli.command) else {
@@ -806,13 +848,14 @@ fn run_command(
         } => {
             apply_view(service, info, *view)?;
             let sort = parse_sort_specs(sort)?;
+            let tz_offset = validate_tz_offset_secs(*tz_offset, "tz_offset")?;
             let query_id = service.query(QueryRequest {
                 source_id: info.id.clone(),
                 dataset_id: DatasetId::new(dataset.clone()),
                 filter: filter.clone(),
                 sort,
                 page_size: Some(*limit),
-                tz_offset_secs: Some(*tz_offset),
+                tz_offset_secs: Some(tz_offset),
             })?;
             let page = service.fetch(&query_id, cursor.clone(), *limit)?;
             Ok(Output::Rows(page))
@@ -853,12 +896,7 @@ fn run_command(
                 (Some(parts), None, None) => {
                     let pattern = parts.join(" ");
                     let encodings = match encodings {
-                        Some(raw) => raw
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|item| !item.is_empty())
-                            .map(str::to_string)
-                            .collect::<Vec<_>>(),
+                        Some(raw) => parse_cli_encodings(raw)?,
                         None => vec!["utf-8".to_string()],
                     };
                     ByteSearchMode::Text {
@@ -905,8 +943,16 @@ fn run_command(
             no_wait_hash,
             hash_timeout,
             progress,
+            force,
             ..
         } => {
+            // GLM-20: refuse to clobber an existing output target unless the
+            // caller explicitly passes `--force`. Protected evidence paths are
+            // still unconditionally rejected by `core-app` even with `--force`.
+            check_export_overwrite_gate(out, *format, *force)?;
+            // GLM-21: warn when writing a new export into the same directory as
+            // the opened original evidence (continues without blocking).
+            warn_if_export_in_evidence_dir(out, &info.path);
             // N-20 / N-30: wait for background SHA-256 readiness gate with optional
             // timeout and stderr progress output (never polluting stdout JSON).
             if !*no_wait_hash {
@@ -914,19 +960,20 @@ fn run_command(
             }
             let filter_text = filter.as_ref().map(|parts| parts.join(" "));
             let sort = parse_sort_specs(sort)?;
+            let tz_offset = validate_tz_offset_secs(*tz_offset, "tz_offset")?;
             let query_id = service.query(QueryRequest {
                 source_id: info.id.clone(),
                 dataset_id: DatasetId::new(dataset.clone()),
                 filter: filter_text,
                 sort,
                 page_size: None,
-                tz_offset_secs: Some(*tz_offset),
+                tz_offset_secs: Some(tz_offset),
             })?;
             let options = ExportOptions {
                 output_path: Some(out.to_string_lossy().into_owned()),
                 include_metadata_header: false,
                 include_decoded_timestamps: true,
-                timezone: format!("UTC{}", offset_label(*tz_offset)),
+                timezone: format!("UTC{}", offset_label(tz_offset)),
                 blob_mode: blob_mode.into_blob_mode(),
                 limit: None,
             };
@@ -1021,11 +1068,12 @@ fn run_command(
             query,
             regex,
             ignore_case,
+            strip_ansi,
             no_strip_ansi,
             max_matches,
             ..
         } => {
-            let strip_ansi = !*no_strip_ansi;
+            let strip_ansi = *strip_ansi || !*no_strip_ansi;
             let result = service.search_log(
                 &info.id,
                 query,
@@ -1041,10 +1089,11 @@ fn run_command(
             line_no,
             before,
             after,
+            strip_ansi,
             no_strip_ansi,
             ..
         } => {
-            let strip_ansi = !*no_strip_ansi;
+            let strip_ansi = *strip_ansi || !*no_strip_ansi;
             let resolved_line_no =
                 resolve_read_log_line_no(service, &info.id, *offset, *line_no, true)?;
             let lines = read_log_window_with_context(
@@ -1091,7 +1140,7 @@ fn run_command(
         | Command::PluginCall { .. }
         | Command::VerifyAudit
         | Command::Session
-        | Command::Mcp => unreachable!("handled before source open"),
+        | Command::Mcp { .. } => unreachable!("handled before source open"),
     }
 }
 
@@ -1195,6 +1244,32 @@ fn parse_sort_specs(values: &[String]) -> Result<Vec<SortSpec>, ServiceError> {
     values.iter().map(|value| parse_sort_spec(value)).collect()
 }
 
+fn parse_cli_encodings(raw: &str) -> Result<Vec<String>, ServiceError> {
+    let list = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if list.is_empty() {
+        Err(ServiceError::InvalidArgument(
+            "--encodings must not be empty".to_string(),
+        ))
+    } else {
+        Ok(list)
+    }
+}
+
+fn validate_tz_offset_secs(value: i32, field: &str) -> Result<i32, ServiceError> {
+    if !(-MAX_TZ_OFFSET_SECS..=MAX_TZ_OFFSET_SECS).contains(&value) {
+        Err(ServiceError::InvalidArgument(format!(
+            "{field} must be within [-{MAX_TZ_OFFSET_SECS}, {MAX_TZ_OFFSET_SECS}] seconds, got {value}"
+        )))
+    } else {
+        Ok(value)
+    }
+}
+
 fn read_log_window_with_context(
     service: &CoreService,
     source_id: &SourceId,
@@ -1252,8 +1327,10 @@ fn run_jsonl_session(
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut writer = stdout.lock();
-    let _ = run_jsonl_session_stream(service, open_options, fast_close, stdin.lock(), &mut writer);
-    ExitCode::SUCCESS
+    match run_jsonl_session_stream(service, open_options, fast_close, stdin.lock(), &mut writer) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(1),
+    }
 }
 
 fn run_jsonl_session_stream<R: BufRead, W: Write>(
@@ -1263,10 +1340,63 @@ fn run_jsonl_session_stream<R: BufRead, W: Write>(
     reader: R,
     writer: &mut W,
 ) -> io::Result<()> {
+    run_jsonl_session_stream_with_limit(
+        service,
+        open_options,
+        fast_close,
+        mcp::MAX_MCP_LINE_BYTES,
+        reader,
+        writer,
+    )
+}
+
+fn run_jsonl_session_stream_with_limit<R: BufRead, W: Write>(
+    service: &CoreService,
+    open_options: &OpenCliOptions,
+    fast_close: bool,
+    max_line_bytes: usize,
+    mut reader: R,
+    writer: &mut W,
+) -> io::Result<()> {
     let mut opened: Vec<SourceId> = Vec::new();
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
+    let mut stream_error: Option<io::Error> = None;
+    loop {
+        let line = match mcp::read_line_bounded_with_limits(
+            &mut reader,
+            max_line_bytes,
+            false,
+            mcp::MAX_OVERLONG_DRAIN_BYTES,
+            "session JSONL",
+        ) {
+            Ok(Some(Ok(line))) => line,
+            Ok(None) => break,
+            Ok(Some(Err(message))) => {
+                let err_line = serde_json::json!({
+                    "id": Value::Null,
+                    "ok": false,
+                    "error": message.clone(),
+                });
+                if let Ok(text) = serde_json::to_string(&err_line) {
+                    let _ = writeln!(writer, "{text}");
+                    let _ = writer.flush();
+                }
+                stream_error = Some(io::Error::new(io::ErrorKind::InvalidData, message));
+                break;
+            }
+            Err(err) => {
+                let detail = err.to_string();
+                let err_line = serde_json::json!({
+                    "id": Value::Null,
+                    "ok": false,
+                    "error": format!("session input read error: {detail}"),
+                });
+                if let Ok(text) = serde_json::to_string(&err_line) {
+                    let _ = writeln!(writer, "{text}");
+                    let _ = writer.flush();
+                }
+                stream_error = Some(err);
+                break;
+            }
         };
         match process_session_line(service, open_options, fast_close, &mut opened, &line) {
             None => continue,
@@ -1295,7 +1425,10 @@ fn run_jsonl_session_stream<R: BufRead, W: Write>(
             let _ = service.close(&sid);
         }
     }
-    Ok(())
+    match stream_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn process_session_line(
@@ -1334,12 +1467,14 @@ fn process_session_line(
                                 (None, Some(verify)) => !verify,
                                 (None, None) => default_fast_close,
                             };
-                            opened.retain(|existing| existing != &sid);
                             let close_res = if fast {
                                 service.close_fast_on_exit(&sid)
                             } else {
                                 service.close(&sid)
                             };
+                            if close_res.is_ok() {
+                                opened.retain(|existing| existing != &sid);
+                            }
                             close_res.map(|()| serde_json::json!({ "closed": true, "fast": fast }))
                         }
                     }
@@ -1423,41 +1558,7 @@ fn process_session_line(
                         .locate_row(&sid, &dataset, rowid)
                         .and_then(|v| Ok(serde_json::to_value(v)?))
                 }
-                "recover_deleted" => {
-                    let sid = session_source_id(&req);
-                    let max_pages = match session_u32_or(&req, &["max_pages"], 512) {
-                        Ok(value) => value,
-                        Err(err) => {
-                            return Some(SessionLineOutcome::Response(session_response(
-                                id,
-                                Err(err),
-                            )))
-                        }
-                    };
-                    let max_results_u64 = match session_u64_strict(&req, &["max_results"]) {
-                        Ok(val) => val.unwrap_or(500),
-                        Err(err) => {
-                            return Some(SessionLineOutcome::Response(session_response(
-                                id,
-                                Err(err),
-                            )))
-                        }
-                    };
-                    let max_results = match usize::try_from(max_results_u64) {
-                        Ok(val) => val,
-                        Err(_) => {
-                            return Some(SessionLineOutcome::Response(session_response(
-                                id,
-                                Err(ServiceError::InvalidArgument(
-                                    "field 'max_results' is out of usize range".to_string(),
-                                )),
-                            )))
-                        }
-                    };
-                    service
-                        .recover_deleted(&sid, max_pages, max_results)
-                        .and_then(|v| Ok(serde_json::to_value(v)?))
-                }
+                "recover_deleted" => session_recover_deleted(service, &req),
                 "search_log" => session_search_log(service, &req),
                 "read_log_window" => session_read_log_window(service, &req),
                 "extract_strings" => session_extract_strings(service, &req),
@@ -1492,7 +1593,7 @@ fn session_response(id: Option<Value>, result: Result<Value, ServiceError>) -> s
 
 fn session_source_id(req: &Value) -> SourceId {
     SourceId::new(
-        req.get("source_id")
+        session_lookup(req, &["source_id"])
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
@@ -1598,18 +1699,20 @@ fn session_u32_or(req: &Value, keys: &[&str], default: u32) -> Result<u32, Servi
 }
 
 fn session_tz_offset(req: &Value) -> Result<i32, ServiceError> {
-    match session_lookup(req, &["tz_offset", "tz_offset_secs"]) {
-        None => Ok(DEFAULT_TZ_OFFSET_SECS),
+    let value = match session_lookup(req, &["tz_offset", "tz_offset_secs"]) {
+        None => return Ok(DEFAULT_TZ_OFFSET_SECS),
         Some(value) => {
             let number = value.as_i64().ok_or_else(|| {
                 ServiceError::InvalidArgument(
                     "field 'tz_offset' must be a signed integer".to_string(),
                 )
             })?;
-            i32::try_from(number)
-                .map_err(|_| ServiceError::InvalidArgument("tz_offset is out of range".to_string()))
+            i32::try_from(number).map_err(|_| {
+                ServiceError::InvalidArgument("tz_offset is out of range".to_string())
+            })?
         }
-    }
+    };
+    validate_tz_offset_secs(value, "tz_offset")
 }
 
 fn parse_session_filter(req: &Value) -> Result<Option<String>, ServiceError> {
@@ -1651,7 +1754,7 @@ fn session_open(
     req: &Value,
     opened: &mut Vec<SourceId>,
 ) -> Result<Value, ServiceError> {
-    let path = session_string(req, &["path"])
+    let path = session_string_strict(req, &["path"])?
         .ok_or_else(|| ServiceError::InvalidArgument("open requires 'path'".to_string()))?;
     let zero_copy =
         session_bool_strict(req, &["zero_copy", "zeroCopy"])?.unwrap_or(open_options.zero_copy);
@@ -1668,7 +1771,20 @@ fn session_open(
             }
         }
     };
-    let info = service.open_with_options(&path, build_open_mode(zero_copy, copy_dir), auto_link)?;
+    let mode = build_open_mode(zero_copy, copy_dir);
+    // DS-25: Global `--sqlcipher-*` options must not be silently ignored by
+    // session `open`; route to encrypted open when a key is configured and
+    // reject non-key SQLCipher option combinations explicitly.
+    let info = if open_options.sqlcipher.key.is_some() {
+        let params = build_sqlcipher_params(service, &open_options.sqlcipher)?;
+        service.open_sqlcipher(&path, mode, params)?
+    } else if open_options.sqlcipher.has_non_key_options() {
+        return Err(ServiceError::InvalidArgument(
+            "--sqlcipher-key is required when other SQLCipher options are specified".to_string(),
+        ));
+    } else {
+        service.open_with_options(&path, mode, auto_link)?
+    };
     opened.push(info.id.clone());
     serde_json::to_value(info).map_err(Into::into)
 }
@@ -1679,7 +1795,7 @@ fn session_open_sqlcipher(
     req: &Value,
     opened: &mut Vec<SourceId>,
 ) -> Result<Value, ServiceError> {
-    let path = session_string(req, &["path"]).ok_or_else(|| {
+    let path = session_string_strict(req, &["path"])?.ok_or_else(|| {
         ServiceError::InvalidArgument("open_sqlcipher requires 'path'".to_string())
     })?;
     let mut sql = open_options.sqlcipher.clone();
@@ -1808,7 +1924,7 @@ fn parse_session_target(req: &Value, source_id: &SourceId) -> Result<RawTarget, 
                     Ok(RawTarget::Blob(BlobRefId::new(blob_id)))
                 }
                 other => Err(ServiceError::InvalidArgument(format!(
-                    "unknown target '{other}' (expected main or wal)"
+                    "unknown target '{other}' (expected main, wal or blob)"
                 ))),
             };
         }
@@ -2039,6 +2155,68 @@ fn parse_blob_mode_arg(raw: &str) -> Result<BlobModeArg, ServiceError> {
     }
 }
 
+fn export_meta_path(out: &Path) -> PathBuf {
+    let mut meta = std::ffi::OsString::from(out.as_os_str());
+    meta.push(".meta.json");
+    PathBuf::from(meta)
+}
+
+/// GLM-20: CLI overwrite gate. Rejects existing `<out>` (and CSV `<out>.meta.json`)
+/// unless `--force` was supplied. Evidence-path protection remains in `core-app`.
+fn check_export_overwrite_gate(
+    out: &Path,
+    format: FormatArg,
+    force: bool,
+) -> Result<(), ServiceError> {
+    if force {
+        return Ok(());
+    }
+    let mut targets = vec![out.to_path_buf()];
+    if matches!(format, FormatArg::Csv) {
+        targets.push(export_meta_path(out));
+    }
+    for target in targets {
+        if target.exists() {
+            return Err(ServiceError::PermissionDenied(format!(
+                "export target already exists: {}; re-run with --force to overwrite",
+                target.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn export_parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// GLM-21: whether the export target resolves to the same directory as the
+/// opened original evidence file.
+fn is_output_in_evidence_dir(out: &Path, evidence_path: &str) -> bool {
+    let out_parent = export_parent_dir(out);
+    let evidence_parent = export_parent_dir(Path::new(evidence_path));
+    match (
+        std::fs::canonicalize(out_parent),
+        std::fs::canonicalize(evidence_parent),
+    ) {
+        (Ok(out_dir), Ok(evidence_dir)) => out_dir == evidence_dir,
+        _ => out_parent == evidence_parent,
+    }
+}
+
+fn warn_if_export_in_evidence_dir(out: &Path, evidence_path: &str) {
+    if is_output_in_evidence_dir(out, evidence_path) {
+        eprintln!(
+            "警告：导出目标目录与原始检材所在目录相同（{}），将在检材目录写入新的导出文件；请确认目标不是检材或伴生文件。Warning: exporting into the original evidence directory ({}); ensure the target is not evidence or a companion file.",
+            export_parent_dir(out).display(),
+            evidence_path
+        );
+    }
+}
+
 fn session_export(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
     let sid = session_source_id(req);
     // N-20 / N-30: wait for SHA-256 readiness by default (callers may opt out with
@@ -2118,12 +2296,42 @@ fn session_info(service: &CoreService, req: &Value) -> Result<Value, ServiceErro
     }))
 }
 
+fn parse_decode_blob_descriptor(req: &Value) -> Result<Option<(String, String)>, ServiceError> {
+    let desc_opt = session_string_strict(req, &["descriptor_path", "descriptor"])?;
+    let msg_opt = session_string_strict(req, &["message", "message_name"])?;
+    match (desc_opt, msg_opt) {
+        (Some(desc_path), Some(msg_name)) => {
+            if desc_path.trim().is_empty() {
+                return Err(ServiceError::InvalidArgument(
+                    "'descriptor_path' must not be empty".to_string(),
+                ));
+            }
+            if msg_name.trim().is_empty() {
+                return Err(ServiceError::InvalidArgument(
+                    "'message' must not be empty when 'descriptor_path' is specified".to_string(),
+                ));
+            }
+            Ok(Some((desc_path, msg_name)))
+        }
+        (Some(_), None) => Err(ServiceError::InvalidArgument(
+            "'message' is required when 'descriptor_path' is specified".to_string(),
+        )),
+        (None, Some(_)) => Err(ServiceError::InvalidArgument(
+            "'descriptor_path' is required when 'message' is specified".to_string(),
+        )),
+        (None, None) => Ok(None),
+    }
+}
+
 fn session_decode_blob(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
     let max_depth = session_u32_or(req, &["max_depth", "maxDepth"], 4)?;
-    let target = if let Some(blob_id) = session_string_strict(req, &["blob_id", "blobId"])? {
+    let descriptor = parse_decode_blob_descriptor(req)?;
+    let blob_id = session_string_strict(req, &["blob_id", "blobId"])?;
+    let source_id = session_string_strict(req, &["source_id"])?;
+    let target = if let Some(blob_id) = blob_id {
         RawTarget::Blob(BlobRefId::new(blob_id))
     } else {
-        let sid = session_source_id(req);
+        let sid = SourceId::new(source_id.unwrap_or_default());
         if sid.as_str().is_empty() {
             return Err(ServiceError::InvalidArgument(
                 "decode_blob requires 'source_id' or 'blob_id'".to_string(),
@@ -2131,8 +2339,48 @@ fn session_decode_blob(service: &CoreService, req: &Value) -> Result<Value, Serv
         }
         parse_session_target(req, &sid)?
     };
-    let nodes = service.decode_blob(&target, max_depth)?;
+    let nodes = match descriptor {
+        Some((desc_path, msg_name)) => service.decode_blob_with_descriptor(
+            &target,
+            std::path::Path::new(&desc_path),
+            &msg_name,
+        )?,
+        None => service.decode_blob(&target, max_depth)?,
+    };
     serde_json::to_value(nodes).map_err(Into::into)
+}
+
+fn session_recover_deleted(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
+    let sid = session_source_id(req);
+    let max_pages = session_u32_or(req, &["max_pages"], 512)?;
+    let max_results_u64 = session_u64_strict(req, &["max_results"])?.unwrap_or(500);
+    let max_results = usize::try_from(max_results_u64).map_err(|_| {
+        ServiceError::InvalidArgument("field 'max_results' is out of usize range".to_string())
+    })?;
+    let query = session_string_strict(req, &["query"])?;
+    let include_records_summary = session_bool_strict(req, &["records"])?.unwrap_or(false);
+    let report =
+        service.recover_deleted_report_filtered(&sid, max_pages, max_results, query.as_deref())?;
+    let truncated = report.truncated_pages || report.truncated_results || report.wal_truncated;
+    let record_count = report.records.len();
+    let records_truncated = report.records_truncated;
+    let mut val = serde_json::to_value(&report)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("source_id".to_string(), serde_json::json!(sid));
+        obj.insert("max_pages_budget".to_string(), serde_json::json!(max_pages));
+        obj.insert("truncated".to_string(), serde_json::json!(truncated));
+        obj.insert("records_count".to_string(), serde_json::json!(record_count));
+        if include_records_summary {
+            obj.insert(
+                "records_summary".to_string(),
+                serde_json::json!({
+                    "record_count": record_count,
+                    "records_truncated": records_truncated,
+                }),
+            );
+        }
+    }
+    Ok(val)
 }
 
 fn session_search_log(service: &CoreService, req: &Value) -> Result<Value, ServiceError> {
@@ -2423,11 +2671,19 @@ fn print_tree(node: &TreeNode, depth: usize) {
     }
 }
 
+fn error_json_fallback(error: &ServiceError) -> String {
+    serde_json::json!({
+        "kind": "Internal",
+        "message": error.to_string(),
+    })
+    .to_string()
+}
+
 fn report_error(json: bool, error: &ServiceError) -> ExitCode {
     if json {
         match serde_json::to_string_pretty(error) {
             Ok(text) => eprintln!("{text}"),
-            Err(_) => eprintln!("{{\"kind\":\"Internal\",\"message\":\"{error}\"}}"),
+            Err(_) => eprintln!("{}", error_json_fallback(error)),
         }
     } else {
         eprintln!("error: {error}");
@@ -2469,8 +2725,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let root =
-            std::env::temp_dir().join(format!("futileviewer_cli_n16_{}_{}", std::process::id(), nanos));
+        let root = std::env::temp_dir().join(format!(
+            "futileviewer_cli_n16_{}_{}",
+            std::process::id(),
+            nanos
+        ));
         std::fs::create_dir_all(&root).expect("create temp root");
         let path = root.join("sample.log");
         std::fs::write(&path, b"line1\nline2\nline3\nline4\n").expect("write log fixture");
@@ -3058,6 +3317,7 @@ mod tests {
                 no_wait_hash: false,
                 hash_timeout: Some(15),
                 progress: false,
+                force: false,
             },
             true,
         )
@@ -3193,6 +3453,132 @@ mod tests {
             1,
             "unexpected duplicate prefix in: {rendered}"
         );
+    }
+
+    #[test]
+    fn glm20_cli_export_requires_force_to_overwrite_existing_output() {
+        // CLI parsing: `--force` defaults to false and parses to true when set.
+        let without_force = Cli::try_parse_from([
+            "futileviewer-cli",
+            "export",
+            "sample.db",
+            "notes",
+            "--out",
+            "out.csv",
+        ])
+        .expect("parse export without --force");
+        assert!(matches!(
+            without_force.command,
+            Command::Export { force: false, .. }
+        ));
+        let with_force = Cli::try_parse_from([
+            "futileviewer-cli",
+            "export",
+            "sample.db",
+            "notes",
+            "--out",
+            "out.csv",
+            "--force",
+        ])
+        .expect("parse export with --force");
+        assert!(matches!(
+            with_force.command,
+            Command::Export { force: true, .. }
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "futileviewer_cli_glm20_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let exports_dir = dir.join("exports");
+        std::fs::create_dir_all(&exports_dir).unwrap();
+        let db_path = dir.join("sample.sqlite");
+        write_minimal_sqlite_db(&db_path);
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+        let info = open_source(&service, &db_path.to_string_lossy(), &open_options)
+            .expect("open source for export gate test");
+
+        // GLM-21 helper sanity: evidence dir vs separate exports dir.
+        assert!(is_output_in_evidence_dir(
+            &dir.join("new_export.csv"),
+            &info.path
+        ));
+        assert!(!is_output_in_evidence_dir(
+            &exports_dir.join("new_export.csv"),
+            &info.path
+        ));
+
+        let make_cmd = |out: PathBuf, force: bool| Command::Export {
+            path: db_path.to_string_lossy().into_owned(),
+            dataset: "notes".to_string(),
+            out,
+            format: FormatArg::Csv,
+            blob_mode: BlobModeArg::Hex,
+            filter: None,
+            sort: Vec::new(),
+            tz_offset: DEFAULT_TZ_OFFSET_SECS,
+            no_wait_hash: false,
+            hash_timeout: Some(15),
+            progress: false,
+            force,
+        };
+
+        let existing = exports_dir.join("existing.csv");
+        std::fs::write(&existing, "keep-existing-content").unwrap();
+        match run_command(&service, &info, &make_cmd(existing.clone(), false), true) {
+            Err(ServiceError::PermissionDenied(message)) => {
+                assert!(
+                    message.contains("--force"),
+                    "rejection should mention --force: {message}"
+                );
+            }
+            Err(other) => panic!("expected PermissionDenied without --force, got {other:?}"),
+            Ok(_) => panic!("expected existing export target to be rejected without --force"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "keep-existing-content",
+            "rejected export must not overwrite the existing target"
+        );
+
+        // Existing CSV sidecar `<out>.meta.json` alone also requires --force.
+        let meta_only_out = exports_dir.join("meta_only.csv");
+        std::fs::write(export_meta_path(&meta_only_out), "{}").unwrap();
+        assert!(matches!(
+            run_command(
+                &service,
+                &info,
+                &make_cmd(meta_only_out.clone(), false),
+                true
+            ),
+            Err(ServiceError::PermissionDenied(_))
+        ));
+        assert!(!meta_only_out.exists());
+
+        // With --force, overwriting a normal non-evidence output succeeds.
+        let overwritten = run_command(&service, &info, &make_cmd(existing.clone(), true), true)
+            .expect("--force should allow overwriting regular export output");
+        match overwritten {
+            Output::Export(result) => assert_eq!(result.row_count, 3),
+            _ => panic!("expected export output"),
+        }
+        assert_ne!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "keep-existing-content"
+        );
+
+        service.close(&info.id).expect("close GLM-20 source");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3713,5 +4099,504 @@ mod tests {
 
         let _ = send(serde_json::json!({"id": 14, "cmd": "close", "source_id": sid, "fast": true}));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn new_temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "futileviewer_cli_{prefix}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ds24_session_decode_blob_descriptor_argument_validation() {
+        assert!(parse_decode_blob_descriptor(
+            &serde_json::json!({"descriptor_path": 123, "message": "pkg.Msg"})
+        )
+        .is_err());
+        assert!(parse_decode_blob_descriptor(
+            &serde_json::json!({"descriptor_path": "d.binpb", "message": []})
+        )
+        .is_err());
+        assert!(parse_decode_blob_descriptor(
+            &serde_json::json!({"descriptor_path": "", "message": "pkg.Msg"})
+        )
+        .is_err());
+        assert!(
+            parse_decode_blob_descriptor(&serde_json::json!({"descriptor_path": "d.binpb"}))
+                .is_err()
+        );
+        assert!(parse_decode_blob_descriptor(&serde_json::json!({"message": "pkg.Msg"})).is_err());
+        assert!(parse_decode_blob_descriptor(
+            &serde_json::json!({"descriptor_path": "d.binpb", "message": "   "})
+        )
+        .is_err());
+        assert_eq!(
+            parse_decode_blob_descriptor(
+                &serde_json::json!({"descriptor": "d.binpb", "message_name": "pkg.Msg"})
+            )
+            .unwrap(),
+            Some(("d.binpb".to_string(), "pkg.Msg".to_string()))
+        );
+        assert_eq!(
+            parse_decode_blob_descriptor(&serde_json::json!({})).unwrap(),
+            None
+        );
+
+        // Session decode_blob must not silently ignore descriptor_path/message.
+        let dir = new_temp_dir("ds24");
+        let db_path = dir.join("sample.sqlite");
+        write_minimal_sqlite_db(&db_path);
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+        let mut opened = Vec::new();
+        let open_resp = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({"id": 1, "cmd": "open", "path": db_path.to_string_lossy()})
+                .to_string(),
+        );
+        let sid = match open_resp {
+            Some(SessionLineOutcome::Response(v)) => {
+                v["result"]["id"].as_str().unwrap().to_string()
+            }
+            _ => panic!("expected open response"),
+        };
+        let bad_resp = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({
+                "id": 2,
+                "cmd": "decode_blob",
+                "source_id": sid,
+                "descriptor_path": 123,
+                "message": "pkg.Msg"
+            })
+            .to_string(),
+        );
+        match bad_resp {
+            Some(SessionLineOutcome::Response(v)) => {
+                assert_eq!(v["ok"], false);
+                assert!(v["error"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("descriptor_path")));
+            }
+            _ => panic!("expected decode_blob response"),
+        }
+        for source in opened {
+            let _ = service.close_fast_on_exit(&source);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds25_session_open_honors_global_sqlcipher_options() {
+        let dir = new_temp_dir("ds25");
+        let db_path = dir.join("sample.sqlite");
+        write_minimal_sqlite_db(&db_path);
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let base = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+
+        // Non-key SQLCipher options without a key must fail explicitly, not open plaintext.
+        let mut preset_only = base.clone();
+        preset_only.sqlcipher.preset = Some("sqlcipher4".to_string());
+        let mut opened = Vec::new();
+        let resp = process_session_line(
+            &service,
+            &preset_only,
+            true,
+            &mut opened,
+            &serde_json::json!({"id": 1, "cmd": "open", "path": db_path.to_string_lossy()})
+                .to_string(),
+        );
+        match resp {
+            Some(SessionLineOutcome::Response(v)) => {
+                assert_eq!(v["ok"], false);
+                assert!(v["error"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("--sqlcipher-key is required")));
+            }
+            _ => panic!("expected explicit sqlcipher option error"),
+        }
+        assert!(opened.is_empty());
+        assert!(service.list_sources().unwrap().is_empty());
+
+        // A configured key must route through SQLCipher open rather than plaintext.
+        let mut with_key = base;
+        with_key.sqlcipher.key = Some("secret".to_string());
+        let mut opened = Vec::new();
+        let resp = process_session_line(
+            &service,
+            &with_key,
+            true,
+            &mut opened,
+            &serde_json::json!({"id": 2, "cmd": "open", "path": db_path.to_string_lossy()})
+                .to_string(),
+        );
+        match resp {
+            Some(SessionLineOutcome::Response(v)) => {
+                assert_eq!(
+                    v["ok"], false,
+                    "plaintext DB must not open via SQLCipher path"
+                );
+            }
+            _ => panic!("expected sqlcipher open failure"),
+        }
+        assert!(opened.is_empty());
+        assert!(service.list_sources().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds26_session_recover_deleted_returns_full_report_with_query() {
+        let dir = new_temp_dir("ds26");
+        let db_path = dir.join("sample.sqlite");
+        write_minimal_sqlite_db(&db_path);
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+        let mut opened = Vec::new();
+        let open_resp = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({"id": 1, "cmd": "open", "path": db_path.to_string_lossy()})
+                .to_string(),
+        );
+        let sid = match open_resp {
+            Some(SessionLineOutcome::Response(v)) => {
+                v["result"]["id"].as_str().unwrap().to_string()
+            }
+            _ => panic!("expected open response"),
+        };
+        let resp = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({
+                "id": 2,
+                "cmd": "recover_deleted",
+                "source_id": sid,
+                "max_pages": 8,
+                "max_results": 10,
+                "query": "alpha",
+                "records": true
+            })
+            .to_string(),
+        );
+        match resp {
+            Some(SessionLineOutcome::Response(v)) => {
+                assert_eq!(v["ok"], true, "recover_deleted failed: {v}");
+                let result = &v["result"];
+                assert!(result["fragments"].is_array());
+                assert!(result["records"].is_array());
+                assert!(result["pages_scanned"].is_number());
+                assert!(result["total_pages"].is_number());
+                assert_eq!(result["source_id"], sid);
+                assert_eq!(result["max_pages_budget"], 8);
+                assert_eq!(
+                    result["records_summary"]["record_count"],
+                    result["records_count"]
+                );
+            }
+            _ => panic!("expected recover_deleted response"),
+        }
+        let bad_query = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({
+                "id": 3,
+                "cmd": "recover_deleted",
+                "source_id": sid,
+                "query": 123
+            })
+            .to_string(),
+        );
+        match bad_query {
+            Some(SessionLineOutcome::Response(v)) => assert_eq!(v["ok"], false),
+            _ => panic!("expected recover_deleted error response"),
+        }
+        for source in opened {
+            let _ = service.close_fast_on_exit(&source);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds28_close_failure_keeps_source_in_opened_for_exit_retry() {
+        let dir = new_temp_dir("ds28");
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+        let mut opened = vec![SourceId::new("missing-source")];
+        let resp = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({
+                "id": 1,
+                "cmd": "close",
+                "source_id": "missing-source",
+                "fast": true
+            })
+            .to_string(),
+        );
+        match resp {
+            Some(SessionLineOutcome::Response(v)) => assert_eq!(v["ok"], false),
+            _ => panic!("expected close error response"),
+        }
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].as_str(), "missing-source");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glm09_session_jsonl_bounds_lines_and_reports_invalid_utf8_or_io_errors() {
+        let dir = new_temp_dir("glm09");
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+
+        let mut utf8_out = Vec::new();
+        let utf8_res = run_jsonl_session_stream_with_limit(
+            &service,
+            &open_options,
+            true,
+            1024,
+            std::io::Cursor::new(vec![0xff, b'\n']),
+            &mut utf8_out,
+        );
+        assert!(utf8_res.is_err());
+        let utf8_lines: Vec<Value> = String::from_utf8(utf8_out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(utf8_lines.len(), 1);
+        assert_eq!(utf8_lines[0]["ok"], false);
+        assert!(utf8_lines[0]["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("invalid UTF-8")));
+
+        let mut overlong_input = vec![b'x'; 64];
+        overlong_input.push(b'\n');
+        let mut overlong_out = Vec::new();
+        let overlong_res = run_jsonl_session_stream_with_limit(
+            &service,
+            &open_options,
+            true,
+            16,
+            std::io::Cursor::new(overlong_input),
+            &mut overlong_out,
+        );
+        assert!(overlong_res.is_err());
+        let overlong_lines: Vec<Value> = String::from_utf8(overlong_out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(overlong_lines.len(), 1);
+        assert_eq!(overlong_lines[0]["ok"], false);
+        assert!(overlong_lines[0]["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("exceeds maximum allowed size")));
+
+        struct FailingReader;
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        impl BufRead for FailingReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                Err(std::io::Error::other("boom"))
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+        let mut io_out = Vec::new();
+        let io_res = run_jsonl_session_stream_with_limit(
+            &service,
+            &open_options,
+            true,
+            1024,
+            FailingReader,
+            &mut io_out,
+        );
+        assert!(io_res.is_err());
+        let io_lines: Vec<Value> = String::from_utf8(io_out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(io_lines.len(), 1);
+        assert_eq!(io_lines[0]["ok"], false);
+        assert!(io_lines[0]["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("session input read error") && msg.contains("boom")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glm31_tz_offset_range_is_validated_for_cli_and_session() {
+        assert_eq!(
+            validate_tz_offset_secs(-86_400, "tz_offset").unwrap(),
+            -86_400
+        );
+        assert_eq!(
+            validate_tz_offset_secs(86_400, "tz_offset").unwrap(),
+            86_400
+        );
+        assert!(validate_tz_offset_secs(86_401, "tz_offset").is_err());
+        assert!(validate_tz_offset_secs(-86_401, "tz_offset").is_err());
+
+        let dir = new_temp_dir("glm31");
+        let db_path = dir.join("sample.sqlite");
+        write_minimal_sqlite_db(&db_path);
+        let service = CoreService::new(Some(dir.join("service"))).unwrap();
+        let open_options = OpenCliOptions {
+            zero_copy: false,
+            copy_dir: None,
+            auto_link_companions: true,
+            sqlcipher: SqlCipherCliOptions::default(),
+        };
+        let mut opened = Vec::new();
+        let open_resp = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({"id": 1, "cmd": "open", "path": db_path.to_string_lossy()})
+                .to_string(),
+        );
+        let sid = match open_resp {
+            Some(SessionLineOutcome::Response(v)) => {
+                v["result"]["id"].as_str().unwrap().to_string()
+            }
+            _ => panic!("expected open response"),
+        };
+        let bad_rows = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({
+                "id": 2,
+                "cmd": "rows",
+                "source_id": sid,
+                "dataset": "notes",
+                "tz_offset_secs": 86_401
+            })
+            .to_string(),
+        );
+        match bad_rows {
+            Some(SessionLineOutcome::Response(v)) => {
+                assert_eq!(v["ok"], false);
+                assert!(v["error"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("[-86400, 86400]")));
+            }
+            _ => panic!("expected tz_offset range error"),
+        }
+        let bound_rows = process_session_line(
+            &service,
+            &open_options,
+            true,
+            &mut opened,
+            &serde_json::json!({
+                "id": 3,
+                "cmd": "rows",
+                "source_id": sid,
+                "dataset": "notes",
+                "tz_offset_secs": -86_400
+            })
+            .to_string(),
+        );
+        match bound_rows {
+            Some(SessionLineOutcome::Response(v)) => assert_eq!(v["ok"], true),
+            _ => panic!("expected rows response"),
+        }
+        for source in opened {
+            let _ = service.close_fast_on_exit(&source);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glm30_cli_encodings_and_strip_ansi_alias_validation() {
+        assert!(parse_cli_encodings(" , , ").is_err());
+        assert_eq!(
+            parse_cli_encodings("utf-8, utf-16le").unwrap(),
+            vec!["utf-8".to_string(), "utf-16le".to_string()]
+        );
+        assert!(Cli::try_parse_from([
+            "futileviewer-cli",
+            "search-log",
+            "app.log",
+            "--query",
+            "x",
+            "--strip-ansi",
+            "--no-strip-ansi"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "futileviewer-cli",
+            "read-log-window",
+            "app.log",
+            "--offset",
+            "0",
+            "--strip-ansi",
+            "--no-strip-ansi"
+        ])
+        .is_err());
+        assert_eq!(
+            session_source_id(&serde_json::json!({"params": {"source_id": "s1"}})).as_str(),
+            "s1"
+        );
+    }
+
+    #[test]
+    fn glm34_error_json_fallback_escapes_quotes_and_newlines() {
+        let text = error_json_fallback(&ServiceError::Internal("bad \"quote\"\nline".to_string()));
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["kind"], "Internal");
+        assert_eq!(parsed["message"], "internal error: bad \"quote\"\nline");
     }
 }

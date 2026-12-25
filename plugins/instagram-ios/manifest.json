@@ -1,7 +1,7 @@
 {
   "id": "instagram-ios-timeline",
   "name": "Instagram iOS 语义与时间线插件",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "kind": "app_timeline",
   "license": "MIT",
   "command": "python",

@@ -1,6 +1,36 @@
 # Changelog
 
-All notable changes to ForensicDB Viewer are documented in this file.
+All notable changes to futileviewer (formerly ForensicDB Viewer) are documented in this file.
+
+## [0.4.0] - 2026-12-24
+
+### 变更与重命名（Changed / Removed）
+
+- **品牌与工程全面更名为 `futileviewer`**：桌面端二进制更名为 `futileviewer`，CLI 二进制更名为 `futileviewer-cli`，工作区 crate 前缀统一为 `futileviewer-*`，插件 SDK 更名为 `plugins/_sdk/futileviewer_host.py`，MCP Server 名改为 `futileviewer`，环境变量改为 `FUTILEVIEWER_SQLCIPHER_KEY`，SQLite 过滤 UDF 改为 `futileviewer_*`；不保留旧名称兼容别名。
+- **移除旧版 Electron 兼容端**：删除 `desktop/` 与 `core/crates/napi-bridge/`，并清理 CI/Release 流水线与文档中的 Electron/napi 构建步骤，主仓完全收敛为纯 Rust `egui` 桌面端 + Rust Core + `futileviewer-cli`。
+
+### 新增（Added）
+
+- **Protobuf 描述符 `.binpb` 导入 GUI**：`desktop-egui` 右侧检视器接入 `FileDescriptorSet` 选择器、消息类型下拉框与「按描述符解码」入口。
+- **通用时间线增强**：支持来源色板与别名展示、按日范围滑块缩放、带 UTF-8 BOM 与公式注入中和的 CSV/JSONL 导出，以及无头 `egui` UI 回归测试。
+- **命令面板、快捷键与本地历史记录**：新增 `Ctrl+K` 命令面板、`Ctrl+O`/`Ctrl+F` 快捷键、最近打开文件列表与插件运行历史（仅存本地 `eframe::Storage`）。
+- **跨表 / 主库 vs WAL 差异对比（Diff 视图）**：新增 `diff_view.rs` 并排字段高亮对比（支持同库两表按对齐键对比及主库现存行 vs WAL 旧帧/Freeblock 恢复记录对比）。
+- **BLOB 解码链扩展**：接入纯 Rust permissive `brotli-decompressor`（`br`）保守解压检测，并新增 Hex（前置避免被 Base64 误吞）、URL 百分号解码与 Unicode 转义（含 UTF-16 代理对）预览节点。
+- **结构化插件运行时状态与 Windows NTFS ADS 防护**：`PluginRuntimeInfo` 新增 `PluginRuntimeStatus` 枚举（`available` / `skipped_integrity_failed` / `path_invalid` / `unavailable`）；`resolve_command_path` 新增 Windows NTFS 备用数据流（`:`）拦截并补充 8.3 短名边界说明。
+- **MCP 超长行处理策略**：`futileviewer-cli mcp` 新增 `--on-overlong-line <disconnect|skip>`（默认 fail-closed `disconnect`），并修复 `read_line_bounded` 流式排空吞掉下一条请求字节的缺陷。
+- **公开文档**：新增 `docs/mcp-guide.md` 与 `docs/plugin-security.md` 并纳入 Git 跟踪。
+
+### 安全与正确性加固（Security & Correctness Hardening）
+
+- **导出全源守卫与原子写（`K-01`）**：所有导出路径统一经由 `export_guarded_text` 执行全源检查并原子落盘，避免原始证据被覆盖或产生半写文件。
+- **描述符读取与代际隔离（`K-05`、`K-06`）**：描述符与数据读取增加长度上界并异步执行，以代际标识隔离过期读取结果，避免界面切换或状态更新后回填陈旧数据。
+- **Diff 视图可靠性（`K-02`、`K-03`、`K-04`）**：跨表 / 主库 vs WAL 对比改为完整类型化比较，保留重复键对应行，并强化 Diff 请求失效与记录身份绑定。
+- **MCP 排空策略与协议文档（`K-07`）**：超长行处理采用显式排空策略（默认 fail-closed `disconnect` 不排空 / `skip` 流式排空），并补齐 MCP 协议与使用说明文档。
+- **插件运行时与路径防护（`K-11`）**：插件运行时状态结构化输出，Windows 下拦截 NTFS 备用数据流（ADS）路径，并对齐 `docs/plugin-security.md` 固定/未固定内联执行校验边界说明。
+- **时间线加载与排序（`K-08`、`K-09`）**：时间线支持异步有界加载、导出预算与缓存筛选，并按 RFC-3339 规范跨时区排序。
+- **插件历史脱敏（`K-10`）**：本地插件运行历史排除敏感参数，不落盘记录凭据类字段。
+- **模态切换清理（`K-12`）**：集中所有模态切换与快捷键入口，离开字节搜索时清理残留搜索与拖拽状态。
+- **许可证随包发布（`K-13`）**：仓库与发布产物随包附带 `LICENSE-MIT`、`LICENSE-APACHE` 与 `NOTICE`。
 
 ## [0.3.5] - 2026-12-21
 

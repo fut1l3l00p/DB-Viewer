@@ -3,17 +3,16 @@
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Byte range in an evidence file (offset + length).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ByteSpan {
     pub offset: u64,
     pub len: u64,
 }
 
 /// Lifecycle state of a forensic record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeletedStatus {
     Live,
     Deleted,
@@ -22,7 +21,7 @@ pub enum DeletedStatus {
 }
 
 /// Confidence level of a format detection or heuristic match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Confidence {
     Low,
     Medium,
@@ -31,7 +30,7 @@ pub enum Confidence {
 }
 
 /// Hint returned when a file appears to be encrypted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptionHint {
     pub scheme: String,
     pub message: String,
@@ -39,7 +38,7 @@ pub struct EncryptionHint {
 }
 
 /// Human- and machine-readable metadata for a detected file format.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormatMetadata {
     pub format_id: String,
     pub display_name: String,
@@ -49,7 +48,7 @@ pub struct FormatMetadata {
 }
 
 /// Result of running the three-stage format detection pipeline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormatDetectionResult {
     pub format_id: String,
     pub confidence: Confidence,
@@ -58,7 +57,7 @@ pub struct FormatDetectionResult {
 }
 
 /// Honest capability matrix declared by each format parser.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParserCapabilities {
     pub supports_tables: bool,
     pub supports_tree: bool,
@@ -72,19 +71,18 @@ pub struct ParserCapabilities {
 }
 
 /// A candidate timestamp interpretation produced by the shared timestamp engine.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimestampCandidate {
     pub epoch: String,
     pub label_zh: String,
     pub display_utc: String,
     pub display_local: String,
-    #[ts(type = "string")]
     pub unix_ns: i128,
     pub confidence: f32,
 }
 
 /// Typed value inside a unified forensic `Record`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value")]
 pub enum RecordValue {
     Null,
@@ -102,7 +100,7 @@ pub enum RecordValue {
 
 /// Unified forensic entity shared by cross-format export, streaming filters,
 /// and plugin timeline/correlation extensions.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub source_file: String,
     pub format: String,
@@ -115,7 +113,7 @@ pub struct Record {
 }
 
 /// Summary of a single page/block in a low-level page-accessible file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageSummary {
     pub page_number: u32,
     pub offset: u64,
@@ -127,7 +125,7 @@ pub struct PageSummary {
 }
 
 /// Raw bytes + parsed header summary of a single page/block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageData {
     pub summary: PageSummary,
     pub raw_bytes: Vec<u8>,

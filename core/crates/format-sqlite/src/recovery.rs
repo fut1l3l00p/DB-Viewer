@@ -22,7 +22,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futileviewer_model::{DeletedStatus, PageAccess};
 use futileviewer_service::{ServiceError, ViewMode};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::page::{read_sqlite_varint, SqlitePageReader};
 use crate::PageTableMap;
@@ -39,7 +38,7 @@ const MAX_INTACT_CHAIN_CANDIDATES: usize = 4096;
 const MAX_INTACT_CHAIN_DP_OPS: usize = 16_384;
 
 /// A carved fragment from SQLite unallocated space, freeblocks, freelist, or superseded WAL frames.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveredFragment {
     pub page_number: u32,
     pub file_offset: u64,
@@ -55,14 +54,14 @@ pub struct RecoveredFragment {
 }
 
 /// One decoded column value of a structured recovered SQLite record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveredRecordField {
     pub name: String,
     pub value: String,
 }
 
 /// A structured SQLite record decoded from a superseded WAL leaf table page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveredRecord {
     pub page_number: u32,
     pub wal_frame_index: Option<u32>,
@@ -74,7 +73,7 @@ pub struct RecoveredRecord {
 }
 
 /// Structured deleted-record recovery result with explicit coverage and truncation stats.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryReport {
     pub pages_scanned: u32,
     pub total_pages: u64,

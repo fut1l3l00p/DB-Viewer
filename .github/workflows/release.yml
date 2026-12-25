@@ -20,7 +20,7 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: '1.99.1'
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@5cb072d7354962be830356aa6b146f7612846014 # v2.7.5
@@ -35,6 +35,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev
 
+      - name: Verify release tag matches workspace version
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open("Cargo.toml", "rb") as fh:
+              version = tomllib.load(fh)["workspace"]["package"]["version"]
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = f"v{version}"
+          if tag != expected:
+              raise SystemExit(
+                  f"Release tag {tag!r} does not match workspace version {expected!r}"
+              )
+          print(f"Release tag {tag} matches workspace version {expected}")
+          PY
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
       - name: Run workspace tests & clippy
         run: |
           cargo test --workspace
@@ -46,7 +67,7 @@ jobs:
       - name: Audit licenses
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          command: check licenses
+          command: check
 
   verify-windows:
     name: Pre-Release Windows Test Gate
@@ -113,6 +134,7 @@ jobs:
         run: |
           Copy-Item -Force target\release\futileviewer-cli.exe "futileviewer-cli-${{ github.ref_name }}-windows-x64.exe"
           Copy-Item -Force target\release\futileviewer.exe "futileviewer-${{ github.ref_name }}-windows-x64.exe"
+          Compress-Archive -Path "target\release\futileviewer-cli.exe", "target\release\futileviewer.exe", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE" -DestinationPath "futileviewer-${{ github.ref_name }}-windows-x64-bundle.zip" -Force
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
@@ -121,6 +143,10 @@ jobs:
           path: |
             futileviewer-cli-*-windows-x64.exe
             futileviewer-*-windows-x64.exe
+            futileviewer-*-windows-x64-bundle.zip
+            LICENSE-MIT
+            LICENSE-APACHE
+            NOTICE
 
   build-linux:
     name: Build Linux CLI (with SQLCipher)
@@ -143,7 +169,7 @@ jobs:
 
       - name: Package Linux CLI
         run: |
-          tar -czf "futileviewer-cli-${{ github.ref_name }}-linux-x64-sqlcipher.tar.gz" -C target/release futileviewer-cli
+          tar -czf "futileviewer-cli-${{ github.ref_name }}-linux-x64-sqlcipher.tar.gz" -C target/release futileviewer-cli -C "$GITHUB_WORKSPACE" LICENSE-MIT LICENSE-APACHE NOTICE
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3

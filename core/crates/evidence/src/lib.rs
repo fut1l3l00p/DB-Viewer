@@ -34,6 +34,10 @@ const DEFAULT_COPY_WARN_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const OWNER_LEASE_FILE: &str = ".owner.json";
 const OWNER_LOCK_FILE: &str = ".owner.lock";
 const DEFAULT_ORPHAN_STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Bounded wait for any background SHA-256 worker during normal close.
+const DEFAULT_CLOSE_HASH_WAIT: Duration = Duration::from_secs(2);
+/// Bounded grace wait for a cancelled hash worker to release its file handles.
+const CANCELLED_HASH_GRACE_WAIT: Duration = Duration::from_millis(500);
 
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -381,6 +385,58 @@ impl HashSlot {
             }
         }
     }
+
+    /// Bounded wait for the background hash state. Returns `Ok(None)` if the
+    /// deadline expires while the worker is still `Pending`/`Computing`.
+    fn wait_timeout(&self, timeout: Duration) -> Result<Option<HashState>, ServiceError> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(24 * 60 * 60));
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ServiceError::Internal("hash state lock poisoned".to_string()))?;
+        loop {
+            match &*guard {
+                HashState::Ready { .. } | HashState::Failed { .. } => {
+                    return Ok(Some(guard.clone()))
+                }
+                HashState::Pending | HashState::Computing { .. } => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let (next_guard, _) =
+                        self.ready.wait_timeout(guard, remaining).map_err(|_| {
+                            ServiceError::Internal("hash state lock poisoned".to_string())
+                        })?;
+                    guard = next_guard;
+                }
+            }
+        }
+    }
+}
+
+fn wait_hash_done_bounded(done: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(24 * 60 * 60));
+    let Ok(mut guard) = done.0.lock() else {
+        return false;
+    };
+    while !*guard {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match done.1.wait_timeout(guard, remaining) {
+            Ok((next_guard, _)) => guard = next_guard,
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Intake snapshot of an opened evidence source.
@@ -924,6 +980,22 @@ impl EvidenceManager {
         rehash: bool,
     ) -> Result<VerifyReport, ServiceError> {
         let active = self.lookup_active(source_id)?;
+        let state = if rehash {
+            active.slot.wait()?
+        } else {
+            active.slot.snapshot()?
+        };
+        self.verify_original_with_state(source_id, &active, rehash, state, false)
+    }
+
+    fn verify_original_with_state(
+        &self,
+        source_id: &SourceId,
+        active: &ActiveEvidence,
+        rehash: bool,
+        state: HashState,
+        reuse_verified_background_hash: bool,
+    ) -> Result<VerifyReport, ServiceError> {
         let entry = &active.entry;
 
         let (current_size, current_mtime) = snapshot_metadata(&entry.original_path)?;
@@ -947,11 +1019,6 @@ impl EvidenceManager {
             ));
         }
 
-        let state = if rehash {
-            active.slot.wait()?
-        } else {
-            active.slot.snapshot()?
-        };
         let recorded_sha256 = match state {
             HashState::Ready { sha256 } => Some(sha256),
             _ => None,
@@ -959,35 +1026,52 @@ impl EvidenceManager {
 
         let mut current_sha256 = None;
         let mut hash_matches = None;
+        let mut reused_background_hash = false;
         if rehash {
-            match hash_file(&entry.original_path, |_| {}) {
-                Ok(current) => {
-                    let matches = recorded_sha256
-                        .as_ref()
-                        .map(|recorded| recorded == &current);
-                    hash_matches = matches;
-                    if matches == Some(false) {
-                        ok = false;
-                        warnings.push("original sha256 mismatch".to_string());
+            if reuse_verified_background_hash && ok && recorded_sha256.is_some() {
+                // DS-23: the background worker already computed and matched the
+                // original and working-copy SHA-256 during intake. When size and
+                // mtime are unchanged, reuse that verified digest instead of
+                // reading the full original again on close.
+                current_sha256 = recorded_sha256.clone();
+                hash_matches = Some(true);
+                reused_background_hash = true;
+            } else {
+                match hash_file(&entry.original_path, |_| {}) {
+                    Ok(current) => {
+                        let matches = recorded_sha256
+                            .as_ref()
+                            .map(|recorded| recorded == &current);
+                        hash_matches = matches;
+                        if matches == Some(false) {
+                            ok = false;
+                            warnings.push("original sha256 mismatch".to_string());
+                        }
+                        if recorded_sha256.is_none() {
+                            ok = false;
+                            warnings.push("recorded sha256 unavailable".to_string());
+                        }
+                        current_sha256 = Some(current);
                     }
-                    if recorded_sha256.is_none() {
+                    Err(error) => {
                         ok = false;
-                        warnings.push("recorded sha256 unavailable".to_string());
+                        warnings.push(format!(
+                            "failed to read original for sha256 verification: {error}"
+                        ));
                     }
-                    current_sha256 = Some(current);
-                }
-                Err(error) => {
-                    ok = false;
-                    warnings.push(format!(
-                        "failed to read original for sha256 verification: {error}"
-                    ));
                 }
             }
         }
 
         let mut meta = BTreeMap::new();
         meta.insert("ok".to_string(), ok.to_string());
-        meta.insert("rehash".to_string(), rehash.to_string());
+        meta.insert(
+            "rehash".to_string(),
+            (rehash && !reused_background_hash).to_string(),
+        );
+        if reused_background_hash {
+            meta.insert("reused_background_hash".to_string(), "true".to_string());
+        }
         meta.insert("mtime_unchanged".to_string(), mtime_unchanged.to_string());
         meta.insert("size_unchanged".to_string(), size_unchanged.to_string());
         meta.insert(
@@ -1060,7 +1144,36 @@ impl EvidenceManager {
         let active = self.lookup_active(source_id)?;
         let working_copy_dir = active.entry.working_copy_dir.clone();
         let original_path = active.entry.original_path.clone();
-        let verify_result = self.verify_original(source_id, true);
+
+        // DS-23: bound the wait for the background hash worker with a deadline
+        // so close can never block indefinitely. On timeout, skip close rehash
+        // instead of falling back to an unbounded synchronous hash_file or
+        // permanently poisoning `active.hash_cancel` if working-copy removal fails.
+        let initial_hash_state = active.slot.snapshot()?;
+        let (hash_state, hash_timed_out) = if matches!(
+            &initial_hash_state,
+            HashState::Pending | HashState::Computing { .. }
+        ) {
+            match active.slot.wait_timeout(DEFAULT_CLOSE_HASH_WAIT)? {
+                Some(state) => (state, false),
+                None => (active.slot.snapshot()?, true),
+            }
+        } else {
+            (initial_hash_state, false)
+        };
+        // Normal close ALWAYS re-reads the original file and verifies SHA-256
+        // against the recorded intake digest when the background hash finished
+        // in time (only explicit `close_evidence_fast` skips close re-read).
+        let mut verify_result =
+            self.verify_original_with_state(source_id, &active, !hash_timed_out, hash_state, false);
+        if hash_timed_out {
+            if let Ok(ref mut report) = verify_result {
+                report.warnings.push(
+                    "background intake hash timed out during close; close rehash skipped"
+                        .to_string(),
+                );
+            }
+        }
 
         // Temporarily release the OS owner lock before deleting files on Windows,
         // but keep `source_id` registered in `self.active` until removal succeeds.
@@ -1079,6 +1192,13 @@ impl EvidenceManager {
                     .log(Some(source_id.clone()), "close_failed", meta);
                 return Err(err);
             }
+        }
+
+        // Working copy is gone and the source is being unregistered: now it is
+        // safe to signal any still-running background hash worker to stop.
+        if hash_timed_out {
+            active.hash_cancel.store(true, Ordering::Relaxed);
+            let _ = wait_hash_done_bounded(&active.hash_done, CANCELLED_HASH_GRACE_WAIT);
         }
 
         let mut meta = BTreeMap::new();

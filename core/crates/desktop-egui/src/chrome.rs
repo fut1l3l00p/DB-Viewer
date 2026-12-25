@@ -210,22 +210,18 @@ fn render_action_and_tool_pills(ctx: &egui::Context, ui: &mut egui::Ui, app: &mu
         app.auto_link_companions = !single_only;
     }
 
-    // Compact tool pills
+    // Compact tool pills (all side-effect initialization runs inside `switch_modal`, K-12)
     let has_source = app.active_source_id.is_some();
     tool_pill(ui, app, "加密库", ModalKind::SqlCipher, true);
     tool_pill(ui, app, "字节搜索", ModalKind::ByteSearch, has_source);
-    if tool_pill(ui, app, "页与恢复", ModalKind::PageExplorer, has_source) {
-        app.load_pages(ctx, 1);
-    }
+    tool_pill(ui, app, "页与恢复", ModalKind::PageExplorer, has_source);
     tool_pill(ui, app, "SQL", ModalKind::SqlConsole, has_source);
-    if tool_pill(ui, app, "插件", ModalKind::Plugin, true) && app.plugins.is_empty() {
-        app.discover_plugins(ctx);
-    }
+    tool_pill(ui, app, "插件", ModalKind::Plugin, true);
     tool_pill(ui, app, "时间线", ModalKind::Timeline, true);
+    tool_pill(ui, app, "对比", ModalKind::Diff, has_source);
+    tool_pill(ui, app, "指令", ModalKind::CommandPalette, true);
     tool_pill(ui, app, "别名", ModalKind::Alias, true);
-    if tool_pill(ui, app, "审计链", ModalKind::SessionLog, true) {
-        app.load_session_log(ctx);
-    }
+    tool_pill(ui, app, "审计链", ModalKind::SessionLog, true);
     tool_pill(ui, app, "外观", ModalKind::Appearance, true);
 }
 
@@ -346,13 +342,8 @@ fn tool_pill(
     .corner_radius(CornerRadius::same(9));
 
     if ui.add_enabled(enabled, btn).clicked() {
-        let prev = app.active_modal;
-        // N-11 item 7: cancel byte search when toggling it off OR switching
-        // directly from ByteSearch to a different modal (`prev` was ByteSearch).
-        if prev == Some(ModalKind::ByteSearch) {
-            app.cancel_and_reset_byte_search();
-        }
-        app.active_modal = if active { None } else { Some(kind) };
+        let next = if active { None } else { Some(kind) };
+        app.switch_modal(ui.ctx(), next);
         return app.active_modal == Some(kind);
     }
     false

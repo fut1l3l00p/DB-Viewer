@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod chrome;
+mod diff_view;
 mod hex_view;
 mod inspector;
 mod log_view;
@@ -12,7 +13,7 @@ mod theme;
 mod timeline;
 
 use eframe::egui::{self, CornerRadius, RichText, ViewportCommand};
-use state::{CenterTab, FutileViewerApp};
+use state::{CenterTab, FutileViewerApp, ModalKind, HISTORY_STORAGE_KEY};
 use theme::{
     glass_panel_frame, paint_backdrop, STATUS_DANGER, TEXT_PRIMARY, TEXT_SECONDARY,
     THEME_STORAGE_KEY,
@@ -54,6 +55,9 @@ impl eframe::App for FutileViewerApp {
         if let Ok(json) = serde_json::to_string(&self.theme) {
             storage.set_string(THEME_STORAGE_KEY, json);
         }
+        if let Ok(json) = serde_json::to_string(&self.local_history) {
+            storage.set_string(HISTORY_STORAGE_KEY, json);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -67,6 +71,31 @@ impl eframe::App for FutileViewerApp {
         // Drain async worker results + run debounced filter validation (E-01)
         self.drain_results(&ctx);
         self.poll_debounced_filter_validation(&ctx);
+
+        // Global keyboard shortcuts (Ctrl+K command palette, Ctrl+O open, Ctrl+F byte search)
+        if !ctx.egui_wants_keyboard_input() {
+            let (open_palette, open_file, open_search) = ctx.input(|i| {
+                (
+                    i.modifiers.command && i.key_pressed(egui::Key::K),
+                    i.modifiers.command && i.key_pressed(egui::Key::O),
+                    i.modifiers.command && i.key_pressed(egui::Key::F),
+                )
+            });
+            if open_palette {
+                self.switch_modal(&ctx, Some(ModalKind::CommandPalette));
+            } else if open_file {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .set_title("选择取证数据库或证据文件（只读打开）")
+                    .pick_files()
+                {
+                    for p in paths {
+                        self.open_path(&ctx, p.to_string_lossy().into_owned());
+                    }
+                }
+            } else if open_search && self.active_source_id.is_some() {
+                self.switch_modal(&ctx, Some(ModalKind::ByteSearch));
+            }
+        }
 
         // E-12: Open ALL dropped files on multi-file drag-and-drop
         let dropped: Vec<String> = ctx.input(|i| {
@@ -781,5 +810,428 @@ mod tests {
         assert_eq!(r_min.height(), 200.0);
         assert_eq!(r_min.right(), 800.0);
         assert_eq!(r_min.bottom(), 500.0);
+    }
+
+    #[test]
+    fn k04_k06_k10_k12_state_guards_regression() {
+        use crate::diff_view::RecoveryRecordIdentity;
+        use crate::state::{BgResult, FutileViewerApp, LocalHistory, ModalKind};
+        use eframe::egui;
+        use futileviewer_service::DecodeNode;
+
+        let ctx = egui::Context::default();
+        let mut app = FutileViewerApp::new_headless_for_test();
+
+        // K-10: Plugin params must NEVER appear in persisted JSON history.
+        app.local_history.push_plugin_run(
+            "demo".to_string(),
+            "run".to_string(),
+            r#"{"token":"SUPER_SECRET_SENTINEL_12345"}"#.to_string(),
+            true,
+        );
+        let serialized = serde_json::to_string(&app.local_history).unwrap();
+        assert!(
+            !serialized.contains("SUPER_SECRET_SENTINEL_12345"),
+            "secret leaked into serialized LocalHistory: {serialized}"
+        );
+        let restored: LocalHistory = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored.plugin_history.len(), 1);
+        assert!(restored.plugin_history[0].params_json.is_empty());
+
+        // K-06: Stale descriptor decode result with old generation must be ignored.
+        app.pb_descriptor_gen = 2;
+        app.blob_decode_req_id = 10;
+        let target = RawTarget::SourceMain(SourceId::new("s1"));
+        app.blob_decode_target = Some(target.clone());
+        // Superseded earlier req_id must NOT clear loading while newer req_id=10 is in flight.
+        app.blob_decode_loading = true;
+        let _ = app.tx.send(BgResult::BlobDecoded {
+            req_id: 9,
+            descriptor_gen: Some(2),
+            msg_name: None,
+            target: target.clone(),
+            result: Ok(vec![]),
+        });
+        app.drain_results(&ctx);
+        assert!(app.blob_decode_loading);
+
+        // K-06: Stale descriptor decode result for active req_id=10 with old generation
+        // must be ignored AND end loading state (GLM-03).
+        let _ = app.tx.send(BgResult::BlobDecoded {
+            req_id: 10,
+            descriptor_gen: Some(1), // stale!
+            msg_name: None,
+            target: target.clone(),
+            result: Ok(vec![DecodeNode {
+                kind: "protobuf_typed".to_string(),
+                label: "stale".to_string(),
+                offset: 0,
+                len: 0,
+                preview: None,
+                value: None,
+                children: vec![],
+            }]),
+        });
+        app.drain_results(&ctx);
+        assert!(app.blob_decode_nodes.is_empty());
+        // GLM-03: receiving any decode response ends loading; stale one is dropped.
+        assert!(!app.blob_decode_loading);
+
+        // K-04: Stale RecordDiffLiveLoaded for a different recovery record identity must be ignored.
+        let sid = SourceId::new("s1");
+        app.active_source_id = Some(sid.clone());
+        app.diff_mode = 1;
+        app.diff_req_id = 5;
+        let id_new = RecoveryRecordIdentity {
+            page_number: 2,
+            file_offset: 8192,
+            wal_frame_index: Some(4),
+            table_name: Some("t".to_string()),
+            rowid: 9,
+        };
+        let id_old = RecoveryRecordIdentity {
+            page_number: 1,
+            file_offset: 4096,
+            wal_frame_index: Some(1),
+            table_name: Some("t".to_string()),
+            rowid: 9,
+        };
+        app.diff_selected_rec_identity = Some(id_new.clone());
+        let _ = app.tx.send(BgResult::RecordDiffLiveLoaded {
+            req_id: 5,
+            source_id: sid,
+            identity: id_old,
+            result: Ok(vec![(
+                "col".to_string(),
+                crate::diff_view::DiffValue::Text("wrong-row".to_string()),
+            )]),
+        });
+        app.drain_results(&ctx);
+        assert!(app.diff_record_live.is_empty());
+
+        // K-12: switch_modal cancels active ByteSearch state when replacing via Ctrl+K path.
+        app.active_modal = Some(ModalKind::ByteSearch);
+        app.search_req_id = 3;
+        app.search_hits.clear();
+        app.active_search_target = Some(target);
+        app.switch_modal(&ctx, Some(ModalKind::CommandPalette));
+        assert_eq!(app.active_modal, Some(ModalKind::CommandPalette));
+        assert!(app.active_search_target.is_none());
+        assert!(app.search_req_id > 3);
+
+        // DS-09: switching from ByteSearch to Export also runs cancel cleanup.
+        app.active_modal = Some(ModalKind::ByteSearch);
+        app.search_req_id = 7;
+        app.active_search_target = Some(RawTarget::SourceMain(SourceId::new("s1")));
+        app.switch_modal(&ctx, Some(ModalKind::Export));
+        assert_eq!(app.active_modal, Some(ModalKind::Export));
+        assert!(app.active_search_target.is_none());
+        assert!(app.search_req_id > 7);
+
+        // DS-04: changing diff table params invalidates displayed/selected diff state.
+        app.update_diff_table_params(
+            "left_old".to_string(),
+            "right_old".to_string(),
+            "id".to_string(),
+        );
+        let req_before = app.diff_req_id;
+        app.diff_record_live = vec![(
+            "col".to_string(),
+            crate::diff_view::DiffValue::Text("stale".to_string()),
+        )];
+        app.diff_selected_rec_idx = Some(0);
+        app.diff_selected_rec_identity = Some(id_new.clone());
+        app.update_diff_table_params(
+            "left_new".to_string(),
+            "right_new".to_string(),
+            "id".to_string(),
+        );
+        assert!(app.diff_req_id > req_before);
+        assert!(app.diff_record_live.is_empty());
+        assert!(app.diff_selected_rec_idx.is_none());
+        assert!(app.diff_selected_rec_identity.is_none());
+
+        // GLM-02: recovery report update invalidates selected diff identity/live rows.
+        app.recovery_req_id = 3;
+        app.diff_record_live = vec![(
+            "col".to_string(),
+            crate::diff_view::DiffValue::Text("old".to_string()),
+        )];
+        app.diff_selected_rec_identity = Some(id_new.clone());
+        let _ = app.tx.send(BgResult::RecoveryLoaded {
+            req_id: 3,
+            source_id: SourceId::new("s1"),
+            query: "where rowid = 1".to_string(),
+            result: Err("stale".to_string()),
+        });
+        app.drain_results(&ctx);
+        assert!(app.diff_record_live.is_empty());
+        assert!(app.diff_selected_rec_identity.is_none());
+    }
+
+    #[test]
+    fn batch_d_hex_row_timeline_and_descriptor_guards() {
+        use crate::state::{BgResult, CenterTab, FutileViewerApp};
+        use crate::timeline::{parse_timeline_events_with_truncation, TimelineParseResult};
+        use eframe::egui;
+        use futileviewer_service::{DatasetId, DecodeNode, LocateResult, RawTarget, SourceId};
+
+        let ctx = egui::Context::default();
+        let mut app = FutileViewerApp::new_headless_for_test();
+        let sid = SourceId::new("s1");
+        app.active_source_id = Some(sid.clone());
+        let tmain = RawTarget::SourceMain(sid.clone());
+
+        // DS-16: new offset load clears stale bytes immediately; Err clears bytes and
+        // never commits new offset/size; Ok commits all fields together.
+        app.hex_target = Some(tmain.clone());
+        app.hex_bytes = vec![1, 2, 3];
+        app.hex_total_size = 99;
+        app.load_hex(&ctx);
+        assert!(app.hex_bytes.is_empty());
+
+        app.hex_req_id = 7;
+        app.hex_offset = 0x10;
+        app.hex_bytes = vec![9];
+        app.hex_total_size = 123;
+        app.hex_loading = true;
+        let _ = app.tx.send(BgResult::LoadedHex {
+            req_id: 7,
+            target: tmain.clone(),
+            offset: 0x20,
+            total_size: 200,
+            bytes: Err("boom".to_string()),
+        });
+        app.drain_results(&ctx);
+        assert!(app.hex_bytes.is_empty());
+        assert_eq!(app.hex_offset, 0x10);
+        assert_eq!(app.hex_total_size, 123);
+        assert!(!app.hex_loading);
+
+        app.hex_req_id = 8;
+        app.hex_loading = true;
+        let _ = app.tx.send(BgResult::LoadedHex {
+            req_id: 8,
+            target: tmain.clone(),
+            offset: 0x20,
+            total_size: 200,
+            bytes: Ok(vec![0xaa, 0xbb]),
+        });
+        app.drain_results(&ctx);
+        assert_eq!(app.hex_offset, 0x20);
+        assert_eq!(app.hex_total_size, 200);
+        assert_eq!(app.hex_bytes, vec![0xaa, 0xbb]);
+
+        // Target switch clears both bytes and total size.
+        app.jump_to_hex(&ctx, RawTarget::SourceWal(sid.clone()), 0, None);
+        assert!(app.hex_bytes.is_empty());
+        assert_eq!(app.hex_total_size, 0);
+
+        // DS-17: RowLocated is bound to dataset_id; stale dataset response is ignored.
+        app.center_tab = CenterTab::Table;
+        app.active_dataset_id = Some(DatasetId::new("t1"));
+        app.hex_target = None;
+        app.hex_offset = 0;
+        app.row_locate_req_id = 11;
+        let loc_other = LocateResult {
+            offset: 0x1234,
+            page: 2,
+            page_size: 4096,
+            kind: "table".to_string(),
+            table: Some("t1".to_string()),
+            rowid: Some(1),
+            region: None,
+            description: None,
+        };
+        let _ = app.tx.send(BgResult::RowLocated {
+            req_id: 11,
+            source_id: sid.clone(),
+            dataset_id: DatasetId::new("other"),
+            result: Ok(loc_other),
+        });
+        app.drain_results(&ctx);
+        assert_eq!(app.center_tab, CenterTab::Table);
+        assert_eq!(app.hex_offset, 0);
+
+        app.row_locate_req_id = 12;
+        let loc_ok = LocateResult {
+            offset: 0x2222,
+            page: 3,
+            page_size: 4096,
+            kind: "table".to_string(),
+            table: Some("t1".to_string()),
+            rowid: Some(1),
+            region: None,
+            description: None,
+        };
+        let _ = app.tx.send(BgResult::RowLocated {
+            req_id: 12,
+            source_id: sid.clone(),
+            dataset_id: DatasetId::new("t1"),
+            result: Ok(loc_ok),
+        });
+        app.drain_results(&ctx);
+        assert_eq!(app.center_tab, CenterTab::Hex);
+        assert_eq!(app.hex_offset, 0x2222);
+
+        let rl_before = app.row_locate_req_id;
+        app.invalidate_dataset_state();
+        assert!(app.row_locate_req_id > rl_before);
+
+        // DS-10: stale TimelineFileLoaded response cannot overwrite cleared/new events;
+        // clear_timeline bumps request id.
+        let parsed = parse_timeline_events_with_truncation(&serde_json::json!({
+            "events": [{"timestamp": "2026-01-01T00:00:00Z", "summary": "new"}]
+        }))
+        .unwrap();
+        app.timeline_load_req_id = 20;
+        app.timeline_events.clear();
+        app.timeline_truncated = false;
+        let _ = app.tx.send(BgResult::TimelineFileLoaded {
+            req_id: 19,
+            result: Ok(TimelineParseResult {
+                events: parsed.events.clone(),
+                truncated: true,
+            }),
+        });
+        app.drain_results(&ctx);
+        assert!(app.timeline_events.is_empty());
+        let _ = app.tx.send(BgResult::TimelineFileLoaded {
+            req_id: 20,
+            result: Ok(parsed),
+        });
+        app.drain_results(&ctx);
+        assert_eq!(app.timeline_events.len(), 1);
+        assert!(!app.timeline_truncated);
+        app.clear_timeline();
+        let req_after_clear = app.timeline_load_req_id;
+        let _ = app.tx.send(BgResult::TimelineFileLoaded {
+            req_id: 20,
+            result: Ok(TimelineParseResult {
+                events: vec![],
+                truncated: false,
+            }),
+        });
+        app.drain_results(&ctx);
+        assert!(app.timeline_events.is_empty());
+        assert!(req_after_clear > 20);
+
+        // DS-07: clearing/loading descriptor invalidates blob decode state; message
+        // type switch bumps req_id; stale msg response resets loading and drops nodes.
+        let node = DecodeNode {
+            kind: "protobuf_typed".to_string(),
+            label: "old".to_string(),
+            offset: 0,
+            len: 0,
+            preview: None,
+            value: None,
+            children: vec![],
+        };
+        app.blob_decode_req_id = 30;
+        app.blob_decode_loading = true;
+        app.blob_decode_target = Some(tmain.clone());
+        app.blob_decode_nodes = vec![node.clone()];
+        app.clear_pb_descriptor();
+        assert!(!app.blob_decode_loading);
+        assert_eq!(app.blob_decode_req_id, 31);
+        assert!(app.blob_decode_target.is_none());
+        assert!(app.blob_decode_nodes.is_empty());
+
+        // Loading a new descriptor also purges old decode results immediately.
+        app.blob_decode_req_id = 35;
+        app.blob_decode_loading = true;
+        app.blob_decode_target = Some(tmain.clone());
+        app.blob_decode_nodes = vec![node.clone()];
+        let desc_gen_before = app.pb_descriptor_gen;
+        app.load_pb_descriptor(&ctx, "dummy.binpb".to_string());
+        assert!(!app.blob_decode_loading);
+        assert_eq!(app.blob_decode_req_id, 36);
+        assert!(app.blob_decode_target.is_none());
+        assert!(app.blob_decode_nodes.is_empty());
+        assert!(app.pb_descriptor_gen > desc_gen_before);
+
+        app.pb_descriptor_selected_msg = "A".to_string();
+        app.blob_decode_req_id = 40;
+        app.blob_decode_loading = true;
+        app.blob_decode_target = Some(tmain.clone());
+        app.blob_decode_nodes = vec![node.clone()];
+        app.set_pb_descriptor_message("B".to_string());
+        assert_eq!(app.pb_descriptor_selected_msg, "B");
+        assert!(app.blob_decode_nodes.is_empty());
+        assert_eq!(app.blob_decode_req_id, 41);
+
+        app.blob_decode_loading = true;
+        let _ = app.tx.send(BgResult::BlobDecoded {
+            req_id: 41,
+            descriptor_gen: None,
+            msg_name: Some("A".to_string()),
+            target: tmain,
+            result: Ok(vec![node]),
+        });
+        app.drain_results(&ctx);
+        assert!(app.blob_decode_nodes.is_empty());
+        assert!(!app.blob_decode_loading);
+    }
+
+    #[test]
+    fn batch_d_table_diff_error_clears_old_results_and_checks_snapshot() {
+        use crate::diff_view::{DiffRowEntry, DiffTableParams};
+        use crate::state::{BgResult, FutileViewerApp};
+        use eframe::egui;
+        use futileviewer_service::SourceId;
+
+        let ctx = egui::Context::default();
+        let mut app = FutileViewerApp::new_headless_for_test();
+        let sid = SourceId::new("s1");
+        app.active_source_id = Some(sid.clone());
+        app.diff_mode = 0;
+        app.diff_left_dataset = "l1".to_string();
+        app.diff_right_dataset = "r1".to_string();
+        app.diff_key_col = "rowid".to_string();
+        let params = DiffTableParams {
+            left_dataset: "l1".to_string(),
+            right_dataset: "r1".to_string(),
+            key_col: "rowid".to_string(),
+        };
+        app.diff_req_id = 50;
+        app.diff_loading = true;
+        app.diff_table_params = Some(params.clone());
+        app.diff_table_entries = vec![DiffRowEntry {
+            key: "rowid:1".to_string(),
+            kind: crate::diff_view::DiffKind::Modified,
+            fields: vec![],
+        }];
+        app.diff_table_warnings = (1, 2, 3);
+        app.diff_table_has_more = (true, false);
+
+        // Stale response for an old parameter snapshot is ignored.
+        let stale_params = DiffTableParams {
+            left_dataset: "old-left".to_string(),
+            right_dataset: "r1".to_string(),
+            key_col: "rowid".to_string(),
+        };
+        let _ = app.tx.send(BgResult::TableDiffLoaded {
+            req_id: 50,
+            source_id: sid.clone(),
+            params: stale_params,
+            left_has_more: false,
+            right_has_more: false,
+            result: Ok(crate::diff_view::TableDiffReport::default()),
+        });
+        // Matching response with error clears old entries/warnings/has_more.
+        let _ = app.tx.send(BgResult::TableDiffLoaded {
+            req_id: 50,
+            source_id: sid,
+            params,
+            left_has_more: true,
+            right_has_more: false,
+            result: Err("boom".to_string()),
+        });
+        app.drain_results(&ctx);
+        assert!(app.diff_table_entries.is_empty());
+        assert_eq!(app.diff_table_warnings, (0, 0, 0));
+        assert_eq!(app.diff_table_has_more, (false, false));
+        assert!(!app.diff_loading);
+        assert!(app.toast.as_ref().is_some_and(|t| t.is_error));
     }
 }

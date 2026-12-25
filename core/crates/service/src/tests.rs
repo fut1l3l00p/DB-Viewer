@@ -1,10 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use ts_rs::TS;
 
 use crate::*;
 
@@ -387,93 +384,4 @@ fn ids_serialize_transparently() {
     assert_json_roundtrip(&QueryId::new("q-1"), Some(r#""q-1""#));
     assert_json_roundtrip(&SearchId::new("s-1"), Some(r#""s-1""#));
     assert_json_roundtrip(&BlobRefId::new("b-1"), Some(r#""b-1""#));
-}
-
-fn temp_export_dir(label: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "futileviewer-service-{label}-{}-{nanos}",
-        std::process::id()
-    ))
-}
-
-#[test]
-fn ts_rs_exports_all_dtos_without_errors() {
-    let dir = temp_export_dir("ts");
-    fs::create_dir_all(&dir).expect("create temp export dir");
-
-    macro_rules! export {
-        ($ty:ty) => {{
-            <$ty>::export_all_to(&dir)
-                .unwrap_or_else(|e| panic!("ts-rs export failed for {}: {e}", stringify!($ty)));
-        }};
-    }
-
-    export!(SourceId);
-    export!(DatasetId);
-    export!(QueryId);
-    export!(SearchId);
-    export!(BlobRefId);
-    export!(Capabilities);
-    export!(OpenMode);
-    export!(ViewMode);
-    export!(HashState);
-    export!(SourceInfo);
-    export!(VerifyReport);
-    export!(DatasetKind);
-    export!(DatasetSummary);
-    export!(FieldSemantic);
-    export!(FieldSchema);
-    export!(DatasetSchema);
-    export!(CellValue);
-    export!(RowData);
-    export!(SortDir);
-    export!(SortSpec);
-    export!(QueryRequest);
-    export!(PageResult<RowData>);
-    export!(PageResult<ByteSearchHit>);
-    export!(CountResult);
-    export!(FilterDiagnostic);
-    export!(FilterValidation);
-    export!(RawTarget);
-    export!(ByteSearchMode);
-    export!(ByteSearchHit);
-    export!(ExportFormat);
-    export!(BlobExportMode);
-    export!(ExportOptions);
-    export!(ExportResult);
-    export!(SessionEvent);
-    export!(LocateResult);
-    export!(RegionSpan);
-    export!(TreeNode);
-    export!(DecodeNode);
-    export!(ServiceError);
-
-    let mut files: Vec<_> = fs::read_dir(&dir)
-        .expect("read temp export dir")
-        .map(|entry| entry.expect("entry").path())
-        .collect();
-    files.sort();
-    assert!(!files.is_empty(), "ts-rs produced no files");
-
-    let cell_ts =
-        fs::read_to_string(dir.join("CellValue.ts")).expect("CellValue.ts should be exported");
-    assert!(cell_ts.contains(r#""kind": "Null""#), "{cell_ts}");
-    assert!(cell_ts.contains(r#""kind": "BlobRef""#), "{cell_ts}");
-
-    let error_ts = fs::read_to_string(dir.join("ServiceError.ts"))
-        .expect("ServiceError.ts should be exported");
-    assert!(error_ts.contains("InvalidArgument"), "{error_ts}");
-
-    let source_id_ts =
-        fs::read_to_string(dir.join("SourceId.ts")).expect("SourceId.ts should be exported");
-    assert!(
-        source_id_ts.contains("export type SourceId = string;"),
-        "{source_id_ts}"
-    );
-
-    let _ = fs::remove_dir_all(&dir);
 }
