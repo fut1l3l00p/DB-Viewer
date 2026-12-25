@@ -4,7 +4,7 @@
 
 - **Project**: futileviewer — a local, read-only, extensible forensic database viewer (open-source, `MIT OR Apache-2.0` for the main repository).
 - **DSL Spec**: See [`docs/dsl-spec.md`](docs/dsl-spec.md) for the display filter DSL specification.
-- **Current Stage**: `v0.4.0` (Renamed from ForensicDB Viewer, legacy Electron removed, pure-Rust `egui` desktop UX polish, MCP/plugin docs & structured runtime status, Brotli/encoding decoders, and Diff view).
+- **Current Stage & Release History**: See [`CHANGELOG.md`](CHANGELOG.md) for the latest release version and milestone changes (pure-Rust `egui` desktop + `futileviewer-cli` + stdio MCP server).
 
 ## 2. Non-Negotiable Red Lines
 
@@ -27,14 +27,13 @@
 - **CLI (`core/crates/cli`)**: Shares `core-app` (`futileviewer-cli`), providing `--json`, interactive JSONL `session` mode, and read-only stdio MCP server (`futileviewer-cli mcp`) for scripts and AI Agents.
 - **Localization**: Chinese-first; shared DTOs/UI text are Chinese-first.
 
-## 4. Development Division & Two-Pass Review Workflow
+## 4. Review Checklist & Mandatory Verification
 
-- **Antigravity (Architect & Final Reviewer)**:
-  - Issues coarse-grained technical specification prompts per module/crate (defining input/output contracts, writable-directory allowlist, and acceptance commands).
-  - Performs final review against four red lines: (1) read-only / working-copy isolation preserved, (2) SQLite defensive hardening & zero panic leakage across boundaries, (3) zero copyleft dependencies, personal paths, or real evidence files, and (4) DTO/contract alignment. Executes local `git commit` once approved.
-- **OpenCode CLI (`opencode-go/deepseek-v4.1-flash`, Primary Implementer)**:
-  - Implements Rust core crates, CLI, synthetic fixtures, unit/differential/benchmark tests, and docs.
-  - Must not alter top-level contracts unilaterally, write outside the allowlisted directories, or run `git push`.
+- **Pre-Commit Review Red Lines**:
+  1. Read-only / working-copy isolation is preserved (original evidence SHA-256 and mtime remain unchanged).
+  2. SQLite defensive hardening is maintained with zero panic leakage across crate/FFI/IPC boundaries.
+  3. Zero copyleft dependencies, personal local paths, or real evidence files are introduced.
+  4. Shared DTOs and CLI/MCP/UI contracts remain aligned without unilateral breaking changes.
 - **Mandatory Verification Commands**:
   - `cargo test --workspace` (including assertions that original evidence SHA-256 and mtime remain unchanged)
   - `cargo clippy --workspace --all-targets -- -D warnings`
